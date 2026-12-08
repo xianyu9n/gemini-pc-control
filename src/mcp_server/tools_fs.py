@@ -24,6 +24,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .common import ToolDeps
@@ -370,7 +371,16 @@ def search_files(
 # MCP registration
 # ---------------------------------------------------------------------------
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    @server.tool(name="list_directory")
+    @server.tool(
+        name="list_directory",
+        annotations=ToolAnnotations(
+            title="目录列表",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_list_directory(path: str, max_depth: int = 3, max_entries: int = 200) -> dict:
         """列出目录树（自动跳过 .git / node_modules / .venv / __pycache__ 与符号链接/联接点）。"""
         arguments = {"path": path, "max_depth": max_depth, "max_entries": max_entries}
@@ -379,7 +389,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             lambda: asyncio.to_thread(list_directory, deps, path, max_depth, max_entries),
         )
 
-    @server.tool(name="read_file")
+    @server.tool(
+        name="read_file",
+        annotations=ToolAnnotations(
+            title="读取文本",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> dict:
         """按行分页读取 UTF-8 文本并附带行号；二进制文件会被拦截。"""
         arguments = {"path": path, "start_line": start_line, "end_line": end_line}
@@ -398,7 +417,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             return "critical", "写入工作区白名单外路径，需要 PIN 确认"
         return "reversible_write", "工作区内可逆文件写入（写前自动快照可一键撤销）"
 
-    @server.tool(name="write_file")
+    @server.tool(
+        name="write_file",
+        annotations=ToolAnnotations(
+            title="写入文本",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_write_file(path: str, content: str, overwrite: bool = False) -> dict:
         """新建或覆写 UTF-8 文本；overwrite=False 时目标已存在会报错。"""
         arguments = {"path": path, "content": content, "overwrite": overwrite}
@@ -408,7 +436,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _write_risk(path),
         )
 
-    @server.tool(name="edit_file")
+    @server.tool(
+        name="edit_file",
+        annotations=ToolAnnotations(
+            title="局部编辑",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+    )
     async def tool_edit_file(path: str, old_text: str, new_text: str) -> dict:
         """精准局部替换；old_text 必须唯一出现一次。"""
         arguments = {"path": path, "old_text": old_text, "new_text": new_text}
@@ -418,7 +455,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _write_risk(path),
         )
 
-    @server.tool(name="search_files")
+    @server.tool(
+        name="search_files",
+        annotations=ToolAnnotations(
+            title="全文搜索",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_search_files(query: str, path: str, is_regex: bool = False, max_results: int = 50) -> dict:
         """在目录内全文搜索，返回 file:line: snippet（跳过二进制、符号链接/联接点与大目录）。"""
         arguments = {"query": query, "path": path, "is_regex": is_regex, "max_results": max_results}

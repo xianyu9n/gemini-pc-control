@@ -26,6 +26,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from ..security.command_guard import validate_public_url
 from ..security.sandbox import is_critical_write_target, is_within
@@ -284,7 +285,16 @@ def _safe_unlink(path: Path) -> None:
 # MCP registration
 # ---------------------------------------------------------------------------
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    @server.tool(name="read_binary_file")
+    @server.tool(
+        name="read_binary_file",
+        annotations=ToolAnnotations(
+            title="读取二进制",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_read_binary_file(path: str, chunk_index: int = 0, chunk_size: int = 524288) -> Image | dict:
         """读取图片返回原生 Image；其他二进制返回 Base64 分片与整文件 sha256。"""
         arguments = {"path": path, "chunk_index": chunk_index, "chunk_size": chunk_size}
@@ -303,7 +313,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             return "critical", "写入工作区白名单外路径，需要 PIN 确认"
         return "high_risk", "工作区内二进制写入"
 
-    @server.tool(name="write_binary_file")
+    @server.tool(
+        name="write_binary_file",
+        annotations=ToolAnnotations(
+            title="写入二进制",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+    )
     async def tool_write_binary_file(
         path: str,
         base64_data: str,
@@ -323,7 +342,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _binary_write_risk(path),
         )
 
-    @server.tool(name="download_url_to_workspace")
+    @server.tool(
+        name="download_url_to_workspace",
+        annotations=ToolAnnotations(
+            title="下载到工作区",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def tool_download_url_to_workspace(url: str, dest_path: str, max_mb: int = 200) -> dict:
         """流式下载公网直链到工作区；每次重定向都做 SSRF 校验。"""
         arguments = {"url": url, "dest_path": dest_path, "max_mb": max_mb}

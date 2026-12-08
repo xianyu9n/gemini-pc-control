@@ -12,6 +12,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from ..security.command_classifier import classify_command
 from ..security.command_guard import check_command
@@ -137,7 +138,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             return "high_risk", "后台任务需要确认"
         return risk, reason
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            title="Git Bash",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def run_bash(command: str, cwd: str | None = None, timeout_sec: int = 60) -> dict:
         """用 Git Bash（写死 C:\\Program Files\\Git\\bin\\bash.exe）执行 POSIX 命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
@@ -147,7 +156,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _shell_risk(command, "git_bash", cwd),
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            title="PowerShell",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def run_powershell(command: str, cwd: str | None = None, timeout_sec: int = 60) -> dict:
         """用 PowerShell 7（pwsh -NoProfile -NonInteractive）执行命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
@@ -157,7 +174,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _shell_risk(command, "pwsh", cwd),
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            title="通用命令",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def run_command(command: str, shell: str | None = None, cwd: str | None = None, timeout_sec: int = 60) -> dict:
         """通用命令入口：遵循面板 enabled_shells，未指定 shell 时用 default_shell。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd, "timeout_sec": timeout_sec}
@@ -167,7 +192,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd),
         )
 
-    @server.tool(name="start_background_task")
+    @server.tool(
+        name="start_background_task",
+        annotations=ToolAnnotations(
+            title="启动后台任务",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def tool_start_background_task(command: str, shell: str | None = None, cwd: str | None = None) -> dict:
         """异步拉起耗时命令，立即返回 task_id；输出保留最近 500 行。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd}
@@ -177,7 +211,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd, allow_readonly=False),
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            title="任务状态",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def get_task_status(task_id: str | None = None, tail_lines: int = 80) -> dict:
         """不传 task_id 时列出全部后台任务；传入时返回状态、退出码与尾部日志。"""
         arguments = {"task_id": task_id, "tail_lines": tail_lines}
@@ -186,7 +228,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             lambda: asyncio.to_thread(task_status, deps, task_id, tail_lines),
         )
 
-    @server.tool()
+    @server.tool(
+        annotations=ToolAnnotations(
+            title="停止任务",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def stop_background_task(task_id: str) -> dict:
         """终止指定后台任务及其整个子进程树（taskkill /F /T）。"""
         arguments = {"task_id": task_id}

@@ -9,6 +9,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
 from ..security.gate import _current_client
@@ -274,7 +275,16 @@ async def request_work_lease(
 
 
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    @server.tool(name="confirm_pending_action")
+    @server.tool(
+        name="confirm_pending_action",
+        annotations=ToolAnnotations(
+            title="确认待执行操作",
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=True,
+        ),
+    )
     async def tool_confirm_pending_action(
         approval_id: str,
         approved: bool = True,
@@ -290,7 +300,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             allow_session_minutes=allow_session_minutes,
         )
 
-    @server.tool(name="request_work_lease")
+    @server.tool(
+        name="request_work_lease",
+        annotations=ToolAnnotations(
+            title="申请工作区租约",
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
+            openWorldHint=False,
+        ),
+    )
     async def tool_request_work_lease(
         workspace: str | None = None,
         capabilities: list[str] | None = None,

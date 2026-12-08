@@ -143,6 +143,89 @@ async def test_tools_list_returns_exactly_16(mcp: McpEnv) -> None:
         assert "inputSchema" in tool
 
 
+EXPECTED_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
+    # Pure read-only local tools (closed world, non-destructive, idempotent)
+    "list_directory": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "read_file": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "search_files": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "read_binary_file": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "get_task_status": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "get_system_status": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "take_screenshot": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    # Local mutating tools
+    "write_file": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False,
+    },
+    "edit_file": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False,
+    },
+    "write_binary_file": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False,
+    },
+    "stop_background_task": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False,
+    },
+    "request_work_lease": {
+        "readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False,
+    },
+    # Open-world / arbitrary execution / network tools
+    "download_url_to_workspace": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+    "run_bash": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+    "run_powershell": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+    "run_command": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+    "start_background_task": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+    "confirm_pending_action": {
+        "readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True,
+    },
+}
+
+
+async def test_tools_list_wire_annotations_cover_all_18_tools(mcp: McpEnv) -> None:
+    payload = await rpc(mcp, "tools/list")
+    tools = payload["result"]["tools"]
+    by_name = {tool["name"]: tool for tool in tools}
+
+    assert set(by_name) == set(EXPECTED_TOOL_ANNOTATIONS)
+    assert len(by_name) == 18
+
+    hint_keys = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+    for name, expected_hints in EXPECTED_TOOL_ANNOTATIONS.items():
+        wire_tool = by_name[name]
+        annotations = wire_tool.get("annotations")
+        assert isinstance(annotations, dict), f"{name} missing wire annotations"
+        assert isinstance(annotations.get("title"), str) and annotations["title"].strip(), f"{name} missing title"
+        for key in hint_keys:
+            assert key in annotations, f"{name} missing {key} in wire annotations"
+            assert type(annotations[key]) is bool, f"{name}.{key} must be bool"
+            assert annotations[key] is expected_hints[key], (
+                f"{name}.{key}: expected {expected_hints[key]}, got {annotations[key]}"
+            )
+
+
 async def test_write_read_edit_and_overwrite_guard(mcp: McpEnv) -> None:
     target = mcp.workspace / "notes.txt"
     written = await call_tool(mcp, "write_file", {"path": str(target), "content": "alpha\nbeta\n"})

@@ -15,6 +15,7 @@ from typing import Any
 import psutil
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from .common import ToolDeps
 
@@ -122,7 +123,16 @@ def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, qua
 # MCP registration
 # ---------------------------------------------------------------------------
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    @server.tool(name="get_system_status")
+    @server.tool(
+        name="get_system_status",
+        annotations=ToolAnnotations(
+            title="系统状态",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_get_system_status() -> dict:
         """返回 OS、CPU、内存、各磁盘余量与 Top 10 内存进程。"""
         return await deps.guard.run(
@@ -130,7 +140,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             lambda: asyncio.to_thread(get_system_status, deps),
         )
 
-    @server.tool(name="take_screenshot")
+    @server.tool(
+        name="take_screenshot",
+        annotations=ToolAnnotations(
+            title="截屏",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     async def tool_take_screenshot(monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Image | dict:
         """截屏并压缩为 JPEG 返回（隐私敏感，可在面板单独关闭）。"""
         arguments = {"monitor": monitor, "max_width": max_width, "quality": quality}
