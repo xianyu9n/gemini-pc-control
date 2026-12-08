@@ -48,6 +48,10 @@ ACCESS_TOKEN_TTL = 3600  # 1 hour
 REFRESH_TOKEN_TTL = 30 * 86400  # 30 days
 AUTH_CODE_TTL = 60  # seconds
 APPROVAL_TICKET_TTL = 300  # seconds
+MAX_DCR_CLIENTS = 64
+STALE_DCR_CLIENT_TTL = 3600  # 1 hour without any token -> eligible for eviction at cap
+MAX_ACTIVE_TICKETS = 128
+MAX_LIMITER_KEYS = 1024
 
 
 # ---------------------------------------------------------------------------
@@ -75,9 +79,25 @@ class AttemptLimiter:
         self._locked_until: dict[str, float] = {}
         self._lock = threading.RLock()
 
+    def _prune_locked(self, now: float) -> None:
+        if len(self._failures) < MAX_LIMITER_KEYS and len(self._locked_until) < MAX_LIMITER_KEYS:
+            return
+        for k, (_cnt, ts) in list(self._failures.items()):
+            if k != "*" and (now - ts) > self.window_seconds:
+                self._failures.pop(k, None)
+        for k, until in list(self._locked_until.items()):
+            if k != "*" and until <= now:
+                self._locked_until.pop(k, None)
+        while len(self._failures) > MAX_LIMITER_KEYS:
+            oldest = next((k for k in self._failures if k != "*"), None)
+            if oldest is None:
+                break
+            self._failures.pop(oldest, None)
+
     def remaining_lock(self, key: str, now: float | None = None) -> float:
         now = time.time() if now is None else now
         with self._lock:
+            self._prune_locked(now)
             remaining = 0.0
             for candidate in {key, "*"}:
                 until = self._locked_until.get(candidate, 0.0)
@@ -88,6 +108,7 @@ class AttemptLimiter:
     def record_failure(self, key: str, now: float | None = None) -> float:
         now = time.time() if now is None else now
         with self._lock:
+            self._prune_locked(now)
             for candidate, limit in ((key, self.max_failures), ("*", self.global_max_failures)):
                 count, first_ts = self._failures.get(candidate, (0, now))
                 if now - first_ts > self.window_seconds:
@@ -219,6 +240,31 @@ class OAuthStore:
             self._save()
         logger.info("已注册 OAuth 客户端 %s (%s)", client.client_id, client.client_name or "-")
 
+    def register_client_atomic(self, client: OAuthClientInformationFull, *, max_clients: int = MAX_DCR_CLIENTS) -> None:
+        """Atomically enforce the DCR client cap, evicting stale unused clients first."""
+        now = int(time.time())
+        with self._lock:
+            if client.client_id not in self._clients and len(self._clients) >= max_clients:
+                # Reclaim stale DCR clients that never obtained an active token
+                active_cids = {rec.client_id for rec in self._tokens.values() if rec.is_active(now)}
+                stale = [
+                    (int(payload.get("client_id_issued_at") or 0), cid)
+                    for cid, payload in self._clients.items()
+                    if cid not in active_cids
+                    and payload.get("client_name") != "静态客户端（.env）"
+                    and (now - int(payload.get("client_id_issued_at") or 0)) >= STALE_DCR_CLIENT_TTL
+                ]
+                stale.sort()
+                while len(self._clients) >= max_clients and stale:
+                    _, stale_cid = stale.pop(0)
+                    self._clients.pop(stale_cid, None)
+                    logger.info("已清理长期未使用的动态客户端: %s", stale_cid)
+                if len(self._clients) >= max_clients:
+                    raise RegistrationError("invalid_client_metadata", "已达到最大动态客户端注册上限")
+            self._clients[client.client_id] = client.model_dump(mode="json")
+            self._save()
+        logger.info("已注册 OAuth 客户端 %s (%s)", client.client_id, client.client_name or "-")
+
     def list_clients(self) -> list[dict[str, Any]]:
         with self._lock:
             return [
@@ -308,20 +354,25 @@ class OAuthStore:
     def exchange_authorization_code(self, code_model: AuthorizationCode) -> OAuthToken:
         with self._lock:
             record = self._codes.pop(self._digest(code_model.code), None)
+            if record is None:
+                raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
+            if record.expires_at < time.time():
+                self._save()
+                raise TokenError(error="invalid_grant", error_description="authorization code has expired")
+            if record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
+                self._save()
+                raise TokenError(error="invalid_grant", error_description="authorization code does not belong to this client")
+            token = self._issue_pair(
+                client_id=record.client_id,
+                scopes=record.scopes,
+                resource=record.resource,
+                subject=record.subject,
+                family_id=uuid.uuid4().hex,
+                save=False,
+            )
+            self._prune(time.time())
             self._save()
-        if record is None:
-            raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
-        if record.expires_at < time.time():
-            raise TokenError(error="invalid_grant", error_description="authorization code has expired")
-        if record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
-            raise TokenError(error="invalid_grant", error_description="authorization code does not belong to this client")
-        return self._issue_pair(
-            client_id=record.client_id,
-            scopes=record.scopes,
-            resource=record.resource,
-            subject=record.subject,
-            family_id=uuid.uuid4().hex,
-        )
+            return token
 
     # -- tokens ------------------------------------------------------------
     def _issue_pair(
@@ -406,9 +457,12 @@ class OAuthStore:
                 raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
             if record.expires_at is not None and record.expires_at < now:
                 raise TokenError(error="invalid_grant", error_description="refresh token has expired")
+            effective_scopes = list(scopes or record.scopes)
+            if scopes and not set(effective_scopes).issubset(set(record.scopes)):
+                raise TokenError(error="invalid_scope", error_description="requested scopes exceed original grant")
             token = self._issue_pair(
                 client_id=record.client_id,
-                scopes=list(scopes or record.scopes),
+                scopes=effective_scopes,
                 resource=record.resource,
                 subject=record.subject,
                 family_id=record.family_id,
@@ -425,20 +479,22 @@ class OAuthStore:
 
     def load_access_token(self, token: str) -> AccessToken | None:
         now = int(time.time())
-        record = self._tokens.get(self._digest(token))
-        if record is None or record.kind != "access" or record.revoked_at is not None:
-            return None
-        if record.expires_at is not None and record.expires_at < now:
-            return None
-        return AccessToken(
-            token=token,
-            client_id=record.client_id,
-            scopes=list(record.scopes),
-            expires_at=record.expires_at,
-            resource=record.resource,
-            subject=record.subject,
-            claims={"iss": self.issuer},
-        )
+        digest = self._digest(token)
+        with self._lock:
+            record = self._tokens.get(digest)
+            if record is None or record.kind != "access" or record.revoked_at is not None:
+                return None
+            if record.expires_at is not None and record.expires_at < now:
+                return None
+            return AccessToken(
+                token=token,
+                client_id=record.client_id,
+                scopes=list(record.scopes),
+                expires_at=record.expires_at,
+                resource=record.resource,
+                subject=record.subject,
+                claims={"iss": self.issuer},
+            )
 
     def revoke(self, token_model: AccessToken | RefreshToken) -> None:
         with self._lock:
@@ -457,10 +513,12 @@ class OAuthStore:
 
     def active_token_count(self) -> int:
         now = int(time.time())
-        return sum(1 for record in self._tokens.values() if record.is_active(now))
+        with self._lock:
+            return sum(1 for record in self._tokens.values() if record.is_active(now))
 
     def token_count(self) -> int:
-        return len(self._tokens)
+        with self._lock:
+            return len(self._tokens)
 
     def sweep(self, *, now: int | None = None) -> int:
         """Drop records that can no longer matter; returns the number removed."""
@@ -518,9 +576,8 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
             if not _is_acceptable_redirect(url):
                 raise RegistrationError("invalid_redirect_uri", "仅允许 https 或本机 loopback 回调: " + url)
         store = getattr(self, "store", None)
-        if store is not None and store.get_client(client_info.client_id) is None and len(store.list_clients()) >= 64:
-            raise RegistrationError("invalid_client_metadata", "已达到最大动态客户端注册上限")
-        self.store.save_client(client_info)
+        if store is not None:
+            store.register_client_atomic(client_info, max_clients=MAX_DCR_CLIENTS)
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         ticket = self._create_ticket(client, params)
@@ -568,6 +625,9 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
         )
         with self._ticket_lock:
             self._prune_tickets(now)
+            while len(self._tickets) >= MAX_ACTIVE_TICKETS:
+                oldest_key = next(iter(self._tickets))
+                del self._tickets[oldest_key]
             self._tickets[ticket.ticket] = ticket
         return ticket
 

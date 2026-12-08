@@ -57,7 +57,7 @@ def build_auth_settings(settings: Settings) -> AuthSettings:
         resource_server_url=settings.resource_url,
         client_registration_options=ClientRegistrationOptions(
             enabled=True,
-            valid_scopes=None,
+            valid_scopes=["mcp"],
             default_scopes=["mcp"],
         ),
         revocation_options=RevocationOptions(enabled=True),

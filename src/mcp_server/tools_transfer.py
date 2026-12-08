@@ -3,8 +3,10 @@
 read_binary_file, write_binary_file, download_url_to_workspace.
 
 Images are returned as native MCP Image content; other binaries are returned as
-Base64 chunks with a whole-file sha256. Downloads validate every redirect hop
-against the SSRF guard.
+O(chunk_size) seeked Base64 chunks with streaming SHA-256 (never loading whole
+multi-GB files into RAM). Writes verify expected_sha256 BEFORE mutating the
+target file. Downloads validate every redirect hop against the SSRF guard, pin
+the resolved IP, and offload file writes off the event loop.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import binascii
 import hashlib
 import math
 import os
+import secrets
 import time
 import uuid
 from pathlib import Path
@@ -38,8 +41,29 @@ IMAGE_FORMATS = {
 }
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_BINARY_WRITE_BYTES = 64 * 1024 * 1024
+MAX_BASE64_INPUT_CHARS = (MAX_BINARY_WRITE_BYTES * 4 // 3) + 64
+HASH_STREAM_CHUNK_BYTES = 1024 * 1024
+DOWNLOAD_WRITE_BATCH_BYTES = 256 * 1024
 REDIRECT_LIMIT = 5
 USER_AGENT = "gemini-pc-control/0.1"
+
+
+def _stream_sha256(path: Path, extra_tail: bytes = b"") -> tuple[str, int]:
+    """Compute whole-file SHA-256 in O(1) RAM via 1 MB streaming chunks."""
+    digest = hashlib.sha256()
+    total = 0
+    if path.exists():
+        with open(path, "rb") as handle:
+            while True:
+                buf = handle.read(HASH_STREAM_CHUNK_BYTES)
+                if not buf:
+                    break
+                total += len(buf)
+                digest.update(buf)
+    if extra_tail:
+        total += len(extra_tail)
+        digest.update(extra_tail)
+    return digest.hexdigest(), total
 
 
 def read_binary_file(
@@ -59,8 +83,6 @@ def read_binary_file(
             raise ToolError("图片超过 20MB，请改用分片 Base64 读取")
         return Image(data=target.read_bytes(), format=IMAGE_FORMATS[suffix])
 
-    data = target.read_bytes()
-    sha256 = hashlib.sha256(data).hexdigest()
     total_chunks = max(1, math.ceil(total_bytes / chunk_size))
     chunk_index = int(chunk_index)
     if chunk_index < 0 or chunk_index >= total_chunks:
@@ -68,8 +90,12 @@ def read_binary_file(
             "chunk_index 越界: " + str(chunk_index) + "（总片数 " + str(total_chunks) + "）"
         )
     start = chunk_index * chunk_size
-    end = min(start + chunk_size, total_bytes)
-    payload = base64.b64encode(data[start:end]).decode("ascii")
+    with open(target, "rb") as handle:
+        handle.seek(start)
+        chunk_bytes = handle.read(chunk_size)
+
+    sha256, _ = _stream_sha256(target)
+    payload = base64.b64encode(chunk_bytes).decode("ascii")
     return {
         "path": str(target),
         "chunk_index": chunk_index,
@@ -90,36 +116,58 @@ def write_binary_file(
     append: bool = False,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
+    raw_b64 = base64_data or ""
+    if len(raw_b64) > MAX_BASE64_INPUT_CHARS:
+        raise ToolError("base64_data 超过单次 64MB 写入上限，请分片 append=True 写入")
     try:
-        payload = base64.b64decode(base64_data or "", validate=True)
+        payload = base64.b64decode(raw_b64, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ToolError("base64_data 不是合法的 Base64: " + str(exc)) from exc
     if len(payload) > MAX_BINARY_WRITE_BYTES:
         raise ToolError("单次写入超过 64MB，请分片 append=True 写入")
     target = deps.sandbox.check_write(path)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        mode = "ab" if append else "wb"
-        with open(target, mode) as handle:
-            handle.write(payload)
-    except OSError as exc:
-        raise ToolError("写入失败: " + str(exc)) from exc
-    data = target.read_bytes()
-    sha256 = hashlib.sha256(data).hexdigest()
-    if expected_sha256:
-        expected = expected_sha256.strip().lower()
-        if sha256 != expected:
-            raise ToolError(
-                "sha256 校验失败: 期望 " + expected + "，实际 " + sha256
-            )
+    if target.exists() and target.is_dir():
+        raise ToolError("目标是目录，不能写入: " + str(target))
+
+    expected = expected_sha256.strip().lower() if expected_sha256 else None
+    if append:
+        # Verify final hash BEFORE appending so a mismatch never corrupts existing data
+        sha256, total_bytes = _stream_sha256(target, extra_tail=payload)
+        if expected and sha256 != expected:
+            raise ToolError("sha256 校验失败: 期望 " + expected + "，实际 " + sha256)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "ab") as handle:
+                handle.write(payload)
+        except OSError as exc:
+            raise ToolError("写入失败: " + str(exc)) from exc
+    else:
+        sha256 = hashlib.sha256(payload).hexdigest()
+        total_bytes = len(payload)
+        if expected and sha256 != expected:
+            raise ToolError("sha256 校验失败: 期望 " + expected + "，实际 " + sha256)
+        tmp = target.parent / (".binwrite-" + secrets.token_hex(6) + ".tmp")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "wb") as handle:
+                handle.write(payload)
+            os.replace(tmp, target)
+        except OSError as exc:
+            _safe_unlink(tmp)
+            raise ToolError("写入失败: " + str(exc)) from exc
+
     return {
         "path": str(target),
         "bytes_written": len(payload),
-        "total_bytes": len(data),
+        "total_bytes": total_bytes,
         "sha256": sha256,
         "append": bool(append),
-        "verified": bool(expected_sha256),
+        "verified": bool(expected),
     }
+
+
+def _write_batch(handle: Any, data: bytes) -> None:
+    handle.write(data)
 
 
 async def download_url_to_workspace(
@@ -159,7 +207,12 @@ async def download_url_to_workspace(
                 async with client.stream(
                     "GET",
                     pinned_url,
-                    headers={"Host": host_header, "User-Agent": USER_AGENT, "Accept": "*/*"},
+                    headers={
+                        "Host": host_header,
+                        "User-Agent": USER_AGENT,
+                        "Accept": "*/*",
+                        "Connection": "close",
+                    },
                     extensions={"sni_hostname": check.host},
                 ) as response:
                     if response.status_code in {301, 302, 303, 307, 308}:
@@ -176,13 +229,20 @@ async def download_url_to_workspace(
                     declared = response.headers.get("content-length")
                     if declared and declared.isdigit() and int(declared) > max_bytes:
                         raise ToolError("文件超过 max_mb 限制（Content-Length " + declared + " 字节）")
+                    batch = bytearray()
                     with open(tmp, "wb") as handle:
                         async for chunk in response.aiter_bytes(65536):
                             total += len(chunk)
                             if total > max_bytes:
                                 raise ToolError("下载超过 max_mb 限制（已中止于 " + str(total) + " 字节）")
                             sha256.update(chunk)
-                            handle.write(chunk)
+                            batch.extend(chunk)
+                            if len(batch) >= DOWNLOAD_WRITE_BATCH_BYTES:
+                                data_to_write = bytes(batch)
+                                batch.clear()
+                                await asyncio.to_thread(_write_batch, handle, data_to_write)
+                        if batch:
+                            await asyncio.to_thread(_write_batch, handle, bytes(batch))
                     content_type = response.headers.get("content-type", "")
                     break
         except ToolError:
@@ -192,15 +252,17 @@ async def download_url_to_workspace(
             _safe_unlink(tmp)
             raise ToolError("下载失败: " + type(exc).__name__ + ": " + str(exc)) from exc
 
+    # Re-verify sandbox target right before atomic replacement
     try:
-        os.replace(tmp, target)
-    except OSError as exc:
+        final_target = deps.sandbox.check_write(dest_path)
+        os.replace(tmp, final_target)
+    except Exception as exc:
         _safe_unlink(tmp)
         raise ToolError("写入目标文件失败: " + str(exc)) from exc
     return {
         "url": url,
         "final_url": current,
-        "path": str(target),
+        "path": str(final_target),
         "bytes": total,
         "sha256": sha256.hexdigest(),
         "content_type": content_type,
@@ -269,4 +331,3 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             "download_url_to_workspace", arguments, "critical",
             lambda: download_url_to_workspace(deps, url, dest_path, max_mb),
         )
-

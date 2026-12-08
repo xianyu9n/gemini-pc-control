@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -17,6 +18,7 @@ CREATE_NO_WINDOW = 0x08000000
 MAX_OUTPUT_CHARS = 200_000
 TIMEOUT_DEFAULT = 60
 TIMEOUT_MAX = 180
+_STREAM_READ_CHUNK = 16384
 
 #: Git Bash must be addressed by full path: PATH's bash.exe is WSL on this box.
 GIT_BASH_PATH = Path(os.environ.get("GIT_BASH_PATH", r"C:\Program Files\Git\bin\bash.exe"))
@@ -27,12 +29,22 @@ _SENSITIVE_ENV_KEYS = frozenset({
     "STATIC_CLIENT_SECRET",
     "APPROVAL_PIN",
     "ADMIN_API_TOKEN",
+    "ADMIN_TOKEN",
 })
 
 
 def sanitized_subprocess_env() -> dict[str, str]:
     """Return a copy of os.environ with server secrets stripped."""
     return {k: v for k, v in os.environ.items() if k.upper() not in _SENSITIVE_ENV_KEYS}
+
+
+def taskkill_executable() -> str:
+    """Resolve taskkill.exe from System32 to avoid PATH hijacking."""
+    if os.name == "nt":
+        candidate = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        if candidate.exists():
+            return str(candidate)
+    return "taskkill"
 
 
 def hidden_subprocess_kwargs() -> dict[str, Any]:
@@ -114,7 +126,7 @@ async def _taskkill_tree(pid: int) -> None:
     if os.name == "nt":
         try:
             process = await asyncio.create_subprocess_exec(
-                "taskkill", "/F", "/T", "/PID", str(pid),
+                taskkill_executable(), "/F", "/T", "/PID", str(pid),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 **hidden_subprocess_kwargs(),
@@ -158,6 +170,54 @@ async def terminate_process_tree(process: asyncio.subprocess.Process, grace: flo
     close_subprocess_transport(process)
 
 
+async def _read_stream_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> tuple[bytes, bool]:
+    """Drain *stream* completely while keeping at most *max_bytes* (head + rolling tail) in RAM."""
+    if stream is None:
+        return b"", False
+    head_limit = max(1024, max_bytes // 2)
+    tail_limit = max(1024, max_bytes - head_limit)
+    head = bytearray()
+    tail: deque[bytes] = deque()
+    tail_size = 0
+    truncated = False
+
+    while True:
+        chunk = await stream.read(_STREAM_READ_CHUNK)
+        if not chunk:
+            break
+        if not truncated:
+            remaining_head = head_limit - len(head)
+            if remaining_head >= len(chunk):
+                head.extend(chunk)
+                continue
+            if remaining_head > 0:
+                head.extend(chunk[:remaining_head])
+                chunk = chunk[remaining_head:]
+            truncated = True
+        # Rolling tail buffer bounded to tail_limit
+        if len(chunk) >= tail_limit:
+            tail.clear()
+            tail.append(chunk[-tail_limit:])
+            tail_size = tail_limit
+        else:
+            tail.append(chunk)
+            tail_size += len(chunk)
+            while tail_size > tail_limit and tail:
+                overflow = tail_size - tail_limit
+                oldest = tail[0]
+                if len(oldest) <= overflow:
+                    tail.popleft()
+                    tail_size -= len(oldest)
+                else:
+                    tail[0] = oldest[overflow:]
+                    tail_size -= overflow
+                    break
+
+    if not truncated:
+        return bytes(head), False
+    return bytes(head) + b"\n...[\xe8\xbe\x93\xe5\x87\xba\xe5\xb7\xb2\xe6\x88\xaa\xe6\x96\xad]...\n" + b"".join(tail), True
+
+
 async def run_process(
     args: Sequence[str],
     *,
@@ -165,8 +225,10 @@ async def run_process(
     timeout: int = TIMEOUT_DEFAULT,
     max_output_chars: int = MAX_OUTPUT_CHARS,
 ) -> ProcessResult:
-    """Run a command hidden, capture output, and kill the whole tree on timeout."""
+    """Run a command hidden, capture bounded output, and kill the whole tree on timeout."""
     started = time.perf_counter()
+    # Allow up to ~2x UTF-8 bytes of max_output_chars in bounded stream buffer (still small & OOM-safe)
+    max_stream_bytes = max(4096, max_output_chars * 2)
     process = await asyncio.create_subprocess_exec(
         *args,
         cwd=str(cwd) if cwd else None,
@@ -176,11 +238,23 @@ async def run_process(
         stderr=asyncio.subprocess.PIPE,
         **hidden_subprocess_kwargs(),
     )
+
+    async def _collect() -> tuple[bytes, bool, bytes, bool]:
+        (out_b, out_t), (err_b, err_t) = await asyncio.gather(
+            _read_stream_bounded(process.stdout, max_stream_bytes),
+            _read_stream_bounded(process.stderr, max_stream_bytes),
+        )
+        await process.wait()
+        return out_b, out_t, err_b, err_t
+
     try:
-        out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        out, out_trunc, err, err_trunc = await asyncio.wait_for(_collect(), timeout=timeout)
     except asyncio.TimeoutError:
         await terminate_process_tree(process)
         raise ToolError("命令执行超时（" + str(timeout) + "s），已强制结束进程树")
+    finally:
+        close_subprocess_transport(process)
+
     stdout = decode_console(out)
     stderr = decode_console(err)
     stdout, t1 = truncate_text(stdout, max_output_chars)
@@ -190,5 +264,5 @@ async def run_process(
         stdout=stdout,
         stderr=stderr,
         duration_ms=(time.perf_counter() - started) * 1000.0,
-        truncated=t1 or t2,
+        truncated=out_trunc or err_trunc or t1 or t2,
     )

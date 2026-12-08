@@ -2,6 +2,10 @@
 
 Commands start hidden (CREATE_NO_WINDOW) and are stopped with taskkill /F /T so
 no orphan child processes survive a panel stop or a window close.
+Hardening & reliability:
+* Reads stdout in fixed 8 KB chunks with manual line splitting and per-line
+  truncation (avoids asyncio StreamReader.readline() 64 KB ValueError deadlock).
+* Enforces max concurrent running tasks and bounded finished-task retention.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ from .proc import (
     hidden_subprocess_kwargs,
     sanitized_subprocess_env,
     spawn_hidden_subprocess,
+    taskkill_executable,
     terminate_process_tree,
     truncate_text,
 )
@@ -32,6 +37,9 @@ logger = logging.getLogger("src.mcp.tasks")
 
 MAX_RING_LINES = 500
 MAX_TAIL_CHARS = 120_000
+MAX_LINE_BYTES = 16384
+MAX_CONCURRENT_TASKS = 16
+MAX_STORED_TASKS = 50
 
 
 def _now_iso_from(epoch: float | None) -> str | None:
@@ -87,12 +95,24 @@ class TaskRecord:
 
 
 class BackgroundTaskManager:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = MAX_CONCURRENT_TASKS,
+        max_stored: int = MAX_STORED_TASKS,
+    ) -> None:
         self._tasks: dict[str, TaskRecord] = {}
         self._lock = asyncio.Lock()
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._max_stored = max(self._max_concurrent, int(max_stored))
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self, *, command: str, shell: str, cwd: str | None, argv: list[str]) -> TaskRecord:
+        async with self._lock:
+            if self.running_count() >= self._max_concurrent:
+                raise ToolError(f"并发后台任务已达上限 ({self._max_concurrent})，请先停止部分任务")
+            self._evict_finished_locked()
+
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=cwd,
@@ -111,23 +131,74 @@ class BackgroundTaskManager:
         )
         async with self._lock:
             self._tasks[record.id] = record
+            self._evict_finished_locked()
         record.reader_task = asyncio.create_task(self._read_output(record), name="task-reader-" + record.id)
         record.waiter_task = asyncio.create_task(self._wait(record), name="task-wait-" + record.id)
         logger.info("后台任务已启动 %s (%s) pid=%s", record.id, shell, process.pid)
         return record
 
+    def _evict_finished_locked(self) -> None:
+        if len(self._tasks) < self._max_stored:
+            return
+        finished = [
+            (rec.finished_at or rec.started_at, key)
+            for key, rec in self._tasks.items()
+            if rec.status != "running"
+        ]
+        finished.sort()
+        while len(self._tasks) >= self._max_stored and finished:
+            _, key = finished.pop(0)
+            self._tasks.pop(key, None)
+
     async def _read_output(self, record: TaskRecord) -> None:
+        """Read stdout in bounded chunks so lines > 64 KB never raise ValueError or deadlock."""
         stream = record.process.stdout
         if stream is None:  # pragma: no cover
             return
+        buf = bytearray()
+        line_truncated = False
         while True:
             try:
-                raw = await stream.readline()
+                chunk = await stream.read(8192)
             except (ValueError, OSError):  # pragma: no cover - closed stream
                 break
-            if not raw:
+            if not chunk:
                 break
-            record.append_line(decode_console(raw).rstrip("\r\n"))
+            start = 0
+            while True:
+                nl = chunk.find(b"\n", start)
+                if nl == -1:
+                    rem = chunk[start:]
+                    if not line_truncated:
+                        space = MAX_LINE_BYTES - len(buf)
+                        if len(rem) <= space:
+                            buf.extend(rem)
+                        else:
+                            if space > 0:
+                                buf.extend(rem[:space])
+                            line_truncated = True
+                    break
+                piece = chunk[start:nl]
+                if not line_truncated:
+                    space = MAX_LINE_BYTES - len(buf)
+                    if len(piece) <= space:
+                        buf.extend(piece)
+                    else:
+                        if space > 0:
+                            buf.extend(piece[:space])
+                        line_truncated = True
+                line_text = decode_console(bytes(buf)).rstrip("\r")
+                if line_truncated:
+                    line_text += "…[行过长已截断]"
+                record.append_line(line_text)
+                buf.clear()
+                line_truncated = False
+                start = nl + 1
+        if buf:
+            line_text = decode_console(bytes(buf)).rstrip("\r")
+            if line_truncated:
+                line_text += "…[行过长已截断]"
+            record.append_line(line_text)
 
     async def _wait(self, record: TaskRecord) -> None:
         code = await record.process.wait()
@@ -206,11 +277,12 @@ class BackgroundTaskManager:
     def kill_all_sync(self) -> int:
         """Best-effort synchronous kill used during window close / shutdown."""
         killed = 0
+        tk = taskkill_executable()
         for record in self._tasks.values():
             if record.process.returncode is None:
                 try:
                     spawn_hidden_subprocess(
-                        ["taskkill", "/F", "/T", "/PID", str(record.process.pid)],
+                        [tk, "/F", "/T", "/PID", str(record.process.pid)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     ).wait(timeout=5)

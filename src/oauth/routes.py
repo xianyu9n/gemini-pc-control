@@ -59,13 +59,14 @@ def build_callback_url(
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
-def _client_key(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        # The tunnel appends the real client address last; use that entry.
-        entries = [part.strip() for part in forwarded.split(",") if part.strip()]
-        if entries:
-            return entries[-1]
+def _client_key(request: Request, *, trust_proxy: bool = False) -> str:
+    if trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            # The tunnel appends the real client address last; use that entry.
+            entries = [part.strip() for part in forwarded.split(",") if part.strip()]
+            if entries:
+                return entries[-1]
     client = request.client
     return client.host if client and client.host else "unknown"
 
@@ -215,6 +216,8 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
             return await _handle_get(request)
         return await _handle_post(request)
 
+    trust_proxy = settings.tunnel_provider != "none"
+
     async def _handle_get(request: Request) -> Response:
         ticket_id = request.query_params.get("ticket", "")
         ticket = provider.get_ticket(ticket_id)
@@ -224,7 +227,7 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
                 "这张审批票据不存在或已过期（5 分钟）。请回到 Gemini 重新发起添加自定义 MCP。",
                 status=410,
             )
-        remaining = provider.limiter.remaining_lock(_client_key(request))
+        remaining = provider.limiter.remaining_lock(_client_key(request, trust_proxy=trust_proxy))
         if remaining > 0:
             return _locked_page(remaining)
         return _page("授权确认", _approval_body(ticket))
@@ -240,18 +243,24 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
                 "审批票据不存在或已过期。请回到 Gemini 重新发起。",
                 status=410,
             )
-        key = _client_key(request)
+        key = _client_key(request, trust_proxy=trust_proxy)
         remaining = provider.limiter.remaining_lock(key)
         if remaining > 0:
             return _locked_page(remaining)
 
         if action == "deny":
-            provider.consume_ticket(ticket_id)
-            logger.info("主人拒绝了 %s 的授权请求", ticket.client_id)
+            consumed = provider.consume_ticket(ticket_id)
+            if consumed is None:
+                return _error_page(
+                    "授权请求已失效",
+                    "审批票据已被处理或已过期。请回到 Gemini 重新发起。",
+                    status=410,
+                )
+            logger.info("主人拒绝了 %s 的授权请求", consumed.client_id)
             return RedirectResponse(
                 build_callback_url(
-                    ticket.redirect_uri,
-                    state=ticket.state,
+                    consumed.redirect_uri,
+                    state=consumed.state,
                     iss=settings.public_base_url,
                     error="access_denied",
                     error_description="owner rejected the authorization request",
@@ -268,15 +277,21 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
             logger.warning("审批密码错误（来源 %s）", key)
             return _page("授权确认", _approval_body(ticket, error="密码不正确，请重新输入。"), status=401)
 
+        consumed = provider.consume_ticket(ticket_id)
+        if consumed is None:
+            return _error_page(
+                "授权请求已失效",
+                "审批票据已被使用或已过期。请回到 Gemini 重新发起。",
+                status=410,
+            )
         provider.limiter.record_success(key)
-        provider.consume_ticket(ticket_id)
-        code = provider.issue_code(ticket)
-        logger.info("主人批准了 %s 的授权请求（scope=%s）", ticket.client_id, ticket.scopes)
+        code = provider.issue_code(consumed)
+        logger.info("主人批准了 %s 的授权请求（scope=%s）", consumed.client_id, consumed.scopes)
         return RedirectResponse(
             build_callback_url(
-                ticket.redirect_uri,
+                consumed.redirect_uri,
                 code=code,
-                state=ticket.state,
+                state=consumed.state,
                 iss=settings.public_base_url,
             ),
             status_code=302,

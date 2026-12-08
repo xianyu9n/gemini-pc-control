@@ -3,6 +3,11 @@
 list_directory, read_file, write_file, edit_file, search_files.
 
 Path safety is enforced by Sandbox; every call runs through ToolGuard.
+Hardening & efficiency:
+* Skips Windows NTFS Junctions and all reparse points via FILE_ATTRIBUTE_REPARSE_POINT.
+* Uses deque + context-managed os.scandir() to avoid O(N) pops and handle leaks.
+* Atomic sibling temp-file + os.replace() writes with pre-write UndoStore snapshots.
+* Hard time/file/byte/regex-length budgets in search_files to prevent ReDoS & disk scan DoS.
 """
 
 from __future__ import annotations
@@ -10,7 +15,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import secrets
+import stat as stat_mod
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +30,43 @@ from .common import ToolDeps
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 MAX_READ_BYTES = 8 * 1024 * 1024
+MAX_WRITE_BYTES = 8 * 1024 * 1024
 MAX_READ_LINES = 2000
+MAX_READ_OUTPUT_CHARS = 512 * 1024
 MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+MAX_SEARCH_QUERY_CHARS = 256
+MAX_SEARCH_FILES = 5000
+MAX_SEARCH_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_SEARCH_SECONDS = 10.0
 DEFAULT_TAIL_CHARS = 200
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_reparse_or_symlink(path: Path | str, *, st: os.stat_result | None = None) -> bool:
+    """True for POSIX symlinks AND Windows NTFS Junctions / mount points (Python 3.11 safe)."""
+    try:
+        info = st if st is not None else os.lstat(path)
+    except OSError:
+        return True
+    if stat_mod.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / (".write-" + secrets.token_hex(6) + ".tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -42,11 +84,12 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
     warnings: list[str] = []
     truncated = False
 
-    queue: list[tuple[Path, int]] = [(root, 0)]
+    queue: deque[tuple[Path, int]] = deque([(root, 0)])
     while queue and not truncated:
-        current, depth = queue.pop(0)
+        current, depth = queue.popleft()
         try:
-            items = sorted(os.scandir(current), key=lambda item: item.name.lower())
+            with os.scandir(current) as it:
+                items = sorted(it, key=lambda item: item.name.lower())
         except OSError as exc:
             warnings.append(str(exc))
             continue
@@ -55,16 +98,16 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
                 truncated = True
                 break
             try:
-                if item.is_symlink() or deps.sandbox.is_protected(item.path):
+                st = item.stat(follow_symlinks=False)
+                if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected(item.path):
                     continue
                 relative = os.path.relpath(item.path, root).replace(os.sep, "/")
-                is_dir = item.is_dir(follow_symlinks=False)
-                stat = item.stat(follow_symlinks=False)
+                is_dir = stat_mod.S_ISDIR(st.st_mode)
                 entry: dict[str, Any] = {
                     "path": relative,
                     "type": "dir" if is_dir else "file",
-                    "size": None if is_dir else stat.st_size,
-                    "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(stat.st_mtime)),
+                    "size": None if is_dir else st.st_size,
+                    "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime)),
                 }
                 entries.append(entry)
                 if is_dir and item.name not in SKIP_DIRS and depth < max_depth:
@@ -114,18 +157,39 @@ def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 20
     if end_line - start_line + 1 > MAX_READ_LINES:
         raise ToolError("单次最多读取 " + str(MAX_READ_LINES) + " 行，请缩小范围")
     end_line = min(end_line, total)
-    numbered = "\n".join(f"{number:>6} | {lines[number - 1]}" for number in range(start_line, end_line + 1))
+    out_lines: list[str] = []
+    char_budget = MAX_READ_OUTPUT_CHARS
+    truncated = False
+    actual_end = start_line - 1
+    for number in range(start_line, end_line + 1):
+        formatted = f"{number:>6} | {lines[number - 1]}"
+        if len(formatted) > char_budget and out_lines:
+            truncated = True
+            break
+        if len(formatted) > char_budget:
+            formatted = formatted[:char_budget] + "…[单行过长已截断]"
+            truncated = True
+        out_lines.append(formatted)
+        char_budget -= len(formatted) + 1
+        actual_end = number
+        if truncated:
+            break
+    numbered = "\n".join(out_lines)
     return {
         "path": str(target),
         "start_line": start_line,
-        "end_line": end_line,
+        "end_line": actual_end,
         "total_lines": total,
         "bytes": size,
+        "truncated": truncated,
         "content": numbered,
     }
 
 
 def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False) -> dict[str, Any]:
+    encoded = content.encode("utf-8")
+    if len(encoded) > MAX_WRITE_BYTES:
+        raise ToolError("写入文本超过 8MB 上限，请拆分或改用 write_binary_file")
     target = deps.sandbox.check_write(path)
     existed = target.exists()
     if existed and target.is_dir():
@@ -134,13 +198,12 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
         raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
     undo_entry = deps.undo.snapshot_before_write(target, tool="write_file")
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        _atomic_write_text(target, content)
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
-    result = {
+    result: dict[str, Any] = {
         "path": str(target),
-        "bytes": len(content.encode("utf-8")),
+        "bytes": len(encoded),
         "created": not existed,
     }
     if undo_entry is not None:
@@ -154,6 +217,11 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     target = deps.sandbox.check_write(path)
     if not target.exists():
         raise ToolError("文件不存在: " + str(target))
+    if not target.is_file():
+        raise ToolError("不是文件: " + str(target))
+    size = target.stat().st_size
+    if size > MAX_READ_BYTES:
+        raise ToolError("文件过大（" + str(size) + " 字节），超过 edit_file 8MB 上限")
     raw = target.read_bytes()
     if b"\x00" in raw[:1_000_000]:
         raise ToolError("检测到二进制文件，请改用 write_binary_file")
@@ -164,20 +232,31 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     if occurrences > 1:
         raise ToolError("old_text 在文件中出现 " + str(occurrences) + " 次，必须唯一才能替换")
     updated = text.replace(old_text, new_text, 1)
+    updated_bytes = updated.encode("utf-8")
+    if len(updated_bytes) > MAX_WRITE_BYTES:
+        raise ToolError("编辑后文件超过 8MB 上限")
     undo_entry = deps.undo.snapshot_before_write(target, tool="edit_file")
     try:
-        target.write_text(updated, encoding="utf-8")
+        _atomic_write_text(target, updated)
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
-    result = {
+    result: dict[str, Any] = {
         "path": str(target),
         "occurrences_before": occurrences,
         "bytes_before": len(raw),
-        "bytes_after": len(updated.encode("utf-8")),
+        "bytes_after": len(updated_bytes),
     }
     if undo_entry is not None:
         result["undo_id"] = undo_entry.id
     return result
+
+
+def _validate_regex_safety(query: str) -> None:
+    if len(query) > MAX_SEARCH_QUERY_CHARS:
+        raise ToolError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
+    # Reject classic nested quantifier patterns that cause catastrophic backtracking
+    if re.search(r"\([^)]*[+*][^)]*\)[+*?{]", query):
+        raise ToolError("检测到可能导致 ReDoS 的嵌套量词正则，已拒绝；请简化表达式或设 is_regex=False")
 
 
 def search_files(
@@ -189,6 +268,10 @@ def search_files(
 ) -> dict[str, Any]:
     if not query:
         raise ToolError("query 不能为空")
+    if len(query) > MAX_SEARCH_QUERY_CHARS:
+        raise ToolError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
+    if is_regex:
+        _validate_regex_safety(query)
     root = deps.sandbox.check_read(path)
     if not root.exists() or not root.is_dir():
         raise ToolError("搜索目录不存在: " + str(root))
@@ -200,22 +283,44 @@ def search_files(
 
     matches: list[dict[str, Any]] = []
     scanned = 0
+    total_read_bytes = 0
     truncated = False
+    truncate_reason: str | None = None
+    deadline = time.monotonic() + MAX_SEARCH_SECONDS
+
     for current, dir_names, file_names in os.walk(root, followlinks=False):
+        if time.monotonic() > deadline:
+            truncated = True
+            truncate_reason = "time_budget"
+            break
         dir_names[:] = [
             name for name in dir_names
             if name not in SKIP_DIRS
-            and not (Path(current) / name).is_symlink()
+            and not _is_reparse_or_symlink(Path(current) / name)
             and not deps.sandbox.is_protected(Path(current) / name)
         ]
         for name in sorted(file_names):
+            if time.monotonic() > deadline:
+                truncated = True
+                truncate_reason = "time_budget"
+                break
+            if scanned >= MAX_SEARCH_FILES:
+                truncated = True
+                truncate_reason = "max_files"
+                break
+            if total_read_bytes >= MAX_SEARCH_TOTAL_BYTES:
+                truncated = True
+                truncate_reason = "max_bytes"
+                break
             file_path = Path(current) / name
             try:
-                if file_path.is_symlink() or deps.sandbox.is_protected(file_path):
+                st = os.lstat(file_path)
+                if _is_reparse_or_symlink(file_path, st=st) or deps.sandbox.is_protected(file_path):
                     continue
-                if not file_path.is_file() or file_path.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
                     continue
                 raw = file_path.read_bytes()
+                total_read_bytes += len(raw)
                 if b"\x00" in raw[:65536]:
                     continue
                 try:
@@ -239,6 +344,7 @@ def search_files(
                         })
                         if len(matches) >= max_results:
                             truncated = True
+                            truncate_reason = "max_results"
                             break
                 if truncated:
                     break
@@ -246,7 +352,7 @@ def search_files(
                 continue
         if truncated:
             break
-    return {
+    payload: dict[str, Any] = {
         "query": query,
         "root": str(root),
         "is_regex": bool(is_regex),
@@ -255,6 +361,9 @@ def search_files(
         "truncated": truncated,
         "scanned_files": scanned,
     }
+    if truncate_reason:
+        payload["truncate_reason"] = truncate_reason
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +372,7 @@ def search_files(
 def register(server: MCPServer, deps: ToolDeps) -> None:
     @server.tool(name="list_directory")
     async def tool_list_directory(path: str, max_depth: int = 3, max_entries: int = 200) -> dict:
-        """列出目录树（自动跳过 .git / node_modules / .venv / __pycache__）。"""
+        """列出目录树（自动跳过 .git / node_modules / .venv / __pycache__ 与符号链接/联接点）。"""
         arguments = {"path": path, "max_depth": max_depth, "max_entries": max_entries}
         return await deps.guard.run(
             "list_directory", arguments, "read_only",
@@ -311,10 +420,9 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
 
     @server.tool(name="search_files")
     async def tool_search_files(query: str, path: str, is_regex: bool = False, max_results: int = 50) -> dict:
-        """在目录内全文搜索，返回 file:line: snippet（跳过二进制与大目录）。"""
+        """在目录内全文搜索，返回 file:line: snippet（跳过二进制、符号链接/联接点与大目录）。"""
         arguments = {"query": query, "path": path, "is_regex": is_regex, "max_results": max_results}
         return await deps.guard.run(
             "search_files", arguments, "read_only",
             lambda: asyncio.to_thread(search_files, deps, query, path, is_regex, max_results),
         )
-
