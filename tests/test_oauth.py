@@ -1,0 +1,463 @@
+"""Milestone 2 acceptance: OAuth 2.1 discovery, DCR, PKCE, approval page,
+refresh rotation, replay-driven family revocation and pure-ASGI bearer protection.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import secrets
+from typing import Any, AsyncIterator
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from src.config import Settings, StateStore
+from src.main_server import DualPortServer
+from src.mcp_server.server import MCPServer, build_service
+from src.oauth.store import AttemptLimiter, LocalOwnerProvider, OAuthStore
+
+REDIRECT_URI = "https://gemini.google.com/callback"
+STATE = "state-xyz"
+PASSWORD = "unit-test-password-123"
+
+
+def pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+    return verifier, challenge
+
+
+class LiveOAuth:
+    def __init__(self, settings: Settings, store: StateStore, service: Any, client: httpx.AsyncClient) -> None:
+        self.settings = settings
+        self.store = store
+        self.service = service
+        self.client = client
+
+
+@pytest.fixture
+async def oauth(settings: Settings, store: StateStore) -> AsyncIterator[LiveOAuth]:
+    service = build_service(settings, store)
+    server = DualPortServer.from_settings(
+        settings,
+        store,
+        mcp_app=service.mcp_app,
+        extra_public_routes=service.extra_routes,
+        public_middleware=service.middleware,
+    )
+    await server.start()
+    async with httpx.AsyncClient(
+        base_url=settings.public_base_url, timeout=15.0, trust_env=False
+    ) as client:
+        yield LiveOAuth(settings, store, service, client)
+    await server.stop()
+
+
+async def register(oauth: LiveOAuth, redirect_uri: str = REDIRECT_URI) -> dict[str, Any]:
+    response = await oauth.client.post(
+        "/register",
+        json={
+            "redirect_uris": [redirect_uri],
+            "client_name": "Gemini 探针",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "client_secret_post",
+        },
+    )
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["client_id"]
+    assert payload["client_secret"]
+    return payload
+
+
+async def authorize(oauth: LiveOAuth, client: dict[str, Any], challenge: str,
+                    redirect_uri: str = REDIRECT_URI, state: str = STATE) -> str:
+    response = await oauth.client.get(
+        "/authorize",
+        params={
+            "client_id": client["client_id"],
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code == 302, response.text
+    location = response.headers["location"]
+    assert "/approve?ticket=" in location, location
+    return parse_qs(urlsplit(location).query)["ticket"][0]
+
+
+async def approve(oauth: LiveOAuth, ticket: str, *, password: str = PASSWORD,
+                  action: str = "approve") -> httpx.Response:
+    return await oauth.client.post(
+        "/approve",
+        data={"ticket": ticket, "password": password, "action": action},
+        follow_redirects=False,
+    )
+
+
+async def token(oauth: LiveOAuth, client: dict[str, Any], **form: str) -> httpx.Response:
+    payload = {
+        "client_id": client["client_id"],
+        "client_secret": client["client_secret"],
+    }
+    payload.update(form)
+    return await oauth.client.post("/token", data=payload)
+
+
+async def full_token_flow(oauth: LiveOAuth, *, verifier: str | None = None) -> tuple[dict, dict, str | None]:
+    client = await register(oauth)
+    verifier_local, challenge = pkce_pair()
+    verifier = verifier or verifier_local
+    ticket = await authorize(oauth, client, challenge)
+    response = await approve(oauth, ticket)
+    assert response.status_code == 302
+    location = response.headers["location"]
+    query = parse_qs(urlsplit(location).query)
+    assert "code" in query, location
+    assert query["state"][0] == STATE
+    assert query["iss"][0] == oauth.settings.public_base_url
+    token_resp = await token(
+        oauth,
+        client,
+        grant_type="authorization_code",
+        code=query["code"][0],
+        redirect_uri=REDIRECT_URI,
+        code_verifier=verifier,
+    )
+    return client, token_resp.json(), query["code"][0]
+
+
+# ---------------------------------------------------------------------------
+# Discovery (RFC 8414 / RFC 9728)
+# ---------------------------------------------------------------------------
+async def test_authorization_server_metadata(oauth: LiveOAuth) -> None:
+    response = await oauth.client.get("/.well-known/oauth-authorization-server")
+    assert response.status_code == 200
+    meta = response.json()
+    assert meta["issuer"] == oauth.settings.public_base_url
+    assert meta["authorization_endpoint"].endswith("/authorize")
+    assert meta["token_endpoint"].endswith("/token")
+    assert meta["registration_endpoint"].endswith("/register")
+    assert meta["revocation_endpoint"].endswith("/revoke")
+    assert meta["code_challenge_methods_supported"] == ["S256"]
+    assert set(meta["grant_types_supported"]) == {"authorization_code", "refresh_token"}
+    assert meta["response_types_supported"] == ["code"]
+
+
+async def test_protected_resource_metadata_both_paths(oauth: LiveOAuth) -> None:
+    root = await oauth.client.get("/.well-known/oauth-protected-resource")
+    suffixed = await oauth.client.get("/.well-known/oauth-protected-resource/mcp")
+    for response in (root, suffixed):
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["resource"] == oauth.settings.resource_url
+        assert payload["authorization_servers"] == [oauth.settings.public_base_url]
+        assert payload["bearer_methods_supported"] == ["header"]
+
+
+# ---------------------------------------------------------------------------
+# Bearer protection
+# ---------------------------------------------------------------------------
+async def test_mcp_requires_bearer(oauth: LiveOAuth) -> None:
+    response = await oauth.client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert response.status_code == 401
+    challenge = response.headers["www-authenticate"]
+    assert 'error="invalid_token"' in challenge
+    assert 'resource_metadata="' + oauth.settings.protected_resource_url + '"' in challenge
+    assert response.json()["error_description"] == "Authentication required"
+
+
+async def test_mcp_rejects_bogus_token(oauth: LiveOAuth) -> None:
+    response = await oauth.client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        headers={"Authorization": "Bearer totally-invalid", "Accept": "application/json, text/event-stream"},
+    )
+    assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# DCR + approval page
+# ---------------------------------------------------------------------------
+async def test_dcr_returns_client_secret(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    assert client["token_endpoint_auth_method"] == "client_secret_post"
+    assert client["grant_types"] == ["authorization_code", "refresh_token"]
+    assert client["redirect_uris"] == [REDIRECT_URI]
+
+
+async def test_dcr_rejects_non_https_public_redirect(oauth: LiveOAuth) -> None:
+    response = await oauth.client.post(
+        "/register",
+        json={
+            "redirect_uris": ["http://evil.example/callback"],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_redirect_uri"
+
+
+async def test_authorize_redirects_to_chinese_approval_page(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    page = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert page.status_code == 200
+    assert "text/html" in page.headers["content-type"]
+    assert "允许 Gemini 连接这台电脑" in page.text
+    assert "批准授权" in page.text
+    assert "拒绝" in page.text
+    assert "Gemini 探针" in page.text
+    assert "OWNER_APPROVAL_PASSWORD" in page.text
+    assert page.headers["cache-control"] == "no-store"
+
+
+async def test_authorize_rejects_unregistered_redirect(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    response = await oauth.client.get(
+        "/authorize",
+        params={
+            "client_id": client["client_id"],
+            "redirect_uri": "https://evil.example/steal",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": STATE,
+        },
+        follow_redirects=False,
+    )
+    assert response.status_code in {400, 302}
+    if response.status_code == 400:
+        assert response.json()["error"] == "invalid_request"
+
+
+async def test_deny_redirects_with_access_denied(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    response = await approve(oauth, ticket, password="", action="deny")
+    assert response.status_code == 302
+    location = response.headers["location"]
+    query = parse_qs(urlsplit(location).query)
+    assert query["error"][0] == "access_denied"
+    assert query["state"][0] == STATE
+    assert query["iss"][0] == oauth.settings.public_base_url
+
+
+async def test_wrong_password_five_times_locks_429(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    for attempt in range(1, 6):
+        response = await approve(oauth, ticket, password="wrong-password")
+        if attempt < 5:
+            assert response.status_code == 401, response.text
+            assert "密码不正确" in response.text
+        else:
+            assert response.status_code == 429
+            assert "Retry-After" in response.headers
+            assert "尝试次数过多" in response.text
+    locked_page = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert locked_page.status_code == 429
+    blocked = await approve(oauth, ticket)
+    assert blocked.status_code == 429
+
+
+async def test_ticket_is_single_use(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    first = await approve(oauth, ticket)
+    assert first.status_code == 302
+    second = await approve(oauth, ticket)
+    assert second.status_code == 410
+    assert "授权请求已失效" in second.text
+
+
+async def test_unknown_ticket_is_410(oauth: LiveOAuth) -> None:
+    response = await oauth.client.get("/approve", params={"ticket": "not-a-ticket"})
+    assert response.status_code == 410
+
+
+# ---------------------------------------------------------------------------
+# Token endpoint
+# ---------------------------------------------------------------------------
+async def test_authorization_code_with_pkce(oauth: LiveOAuth) -> None:
+    client, tokens, _code = await full_token_flow(oauth)
+    assert tokens["token_type"] == "Bearer"
+    assert tokens["expires_in"] == 3600
+    assert tokens["refresh_token"]
+    assert "mcp" in (tokens.get("scope") or "")
+
+
+async def test_wrong_pkce_verifier_rejected(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    response = await approve(oauth, ticket)
+    code = parse_qs(urlsplit(response.headers["location"]).query)["code"][0]
+    bad = await token(
+        oauth, client, grant_type="authorization_code", code=code,
+        redirect_uri=REDIRECT_URI, code_verifier="wrong-verifier",
+    )
+    assert bad.status_code == 400
+    assert bad.json()["error"] == "invalid_grant"
+    assert "incorrect code_verifier" in bad.json()["error_description"]
+
+
+async def test_code_is_single_use(oauth: LiveOAuth) -> None:
+    client, _tokens, code = await full_token_flow(oauth)
+    _v2, _c2 = pkce_pair()
+    # The verifier of the original exchange is unknown here; a replay is rejected
+    # before PKCE by the missing code record.
+    replay = await token(
+        oauth, client, grant_type="authorization_code", code=code,
+        redirect_uri=REDIRECT_URI, code_verifier="anything",
+    )
+    assert replay.status_code == 400
+    assert replay.json()["error"] == "invalid_grant"
+
+
+async def test_bearer_token_calls_mcp(oauth: LiveOAuth) -> None:
+    _client, tokens, _code = await full_token_flow(oauth)
+    headers = {
+        "Authorization": "Bearer " + tokens["access_token"],
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+    init = await oauth.client.post(
+        "/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "pytest", "version": "1"}},
+        },
+    )
+    assert init.status_code == 200
+    assert "protocolVersion" in init.text or "result" in init.text
+    tools = await oauth.client.post(
+        "/mcp", headers=headers,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    assert tools.status_code == 200
+    assert "result" in tools.text
+
+
+async def test_refresh_rotation_then_replay_revokes_family(oauth: LiveOAuth) -> None:
+    client, tokens, _code = await full_token_flow(oauth)
+    rotated = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens["refresh_token"])
+    assert rotated.status_code == 200
+    new_tokens = rotated.json()
+    assert new_tokens["refresh_token"] != tokens["refresh_token"]
+    assert new_tokens["access_token"] != tokens["access_token"]
+
+    stale = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens["refresh_token"])
+    assert stale.status_code == 400
+    assert stale.json()["error"] == "invalid_grant"
+
+    replay_again = await token(oauth, client, grant_type="refresh_token", refresh_token=new_tokens["refresh_token"])
+    assert replay_again.status_code == 400
+    assert replay_again.json()["error"] == "invalid_grant"
+
+    headers = {"Authorization": "Bearer " + new_tokens["access_token"]}
+    check = await oauth.client.post(
+        "/mcp", headers=headers,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+    )
+    assert check.status_code == 401
+
+
+async def test_revocation_endpoint(oauth: LiveOAuth) -> None:
+    client, tokens, _code = await full_token_flow(oauth)
+    response = await oauth.client.post(
+        "/revoke",
+        data={"token": tokens["access_token"], "client_id": client["client_id"], "client_secret": client["client_secret"]},
+    )
+    assert response.status_code == 200
+    check = await oauth.client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer " + tokens["access_token"]},
+        json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}},
+    )
+    assert check.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Store / limiter unit tests
+# ---------------------------------------------------------------------------
+def test_store_persists_hashes_only(tmp_path) -> None:
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    code = store.issue_authorization_code(
+        client_id="cid", scopes=["mcp"], code_challenge="challenge",
+        redirect_uri=REDIRECT_URI, redirect_uri_provided_explicitly=True, resource="http://127.0.0.1:18765/mcp",
+    )
+    raw = (tmp_path / "oauth_store.json").read_text(encoding="utf-8")
+    assert code not in raw
+    client_id = "cid"
+    assert client_id in raw
+    assert json.loads(raw)["version"] == 1
+
+
+def test_store_family_revocation(tmp_path) -> None:
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    refresh = store.load_refresh_token("cid", tokens.refresh_token)
+    assert refresh is not None
+    rotated = store.exchange_refresh_token(refresh, ["mcp"])
+    assert store.load_access_token(rotated.access_token) is not None
+    # Replay the old refresh token: the whole family is revoked.
+    assert store.load_refresh_token("cid", tokens.refresh_token) is None
+    assert store.load_access_token(rotated.access_token) is None
+
+
+def test_attempt_limiter_locks_and_recovers() -> None:
+    limiter = AttemptLimiter(max_failures=3, lock_seconds=120.0, window_seconds=60.0, global_max_failures=100)
+    key = "127.0.0.1"
+    for _ in range(2):
+        assert limiter.record_failure(key) == 0.0
+    remaining = limiter.record_failure(key)
+    assert remaining > 100.0
+    assert limiter.remaining_lock(key) > 100.0
+    limiter.reset()
+    assert limiter.remaining_lock(key) == 0.0
+
+
+def test_provider_rejects_http_public_redirect() -> None:
+    from mcp.server.auth.provider import RegistrationError
+
+    class FakeSettings:
+        public_base_url = "http://127.0.0.1:18765"
+        resource_url = "http://127.0.0.1:18765/mcp"
+
+    provider = LocalOwnerProvider.__new__(LocalOwnerProvider)
+    provider.settings = FakeSettings()  # type: ignore[assignment]
+    from pydantic import AnyUrl
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    info = OAuthClientInformationFull(
+        client_id="cid",
+        redirect_uris=[AnyUrl("http://evil.example/cb")],
+        grant_types=["authorization_code"],
+        response_types=["code"],
+    )
+    import asyncio
+
+    with pytest.raises(RegistrationError):
+        asyncio.run(LocalOwnerProvider.register_client(provider, info))

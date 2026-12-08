@@ -1,0 +1,620 @@
+"""OAuth persistence, token rotation and the SDK provider adapter.
+
+Security model
+--------------
+* Tokens and authorization codes are random (>= 256 bit) and stored only as
+  HMAC-SHA256 digests keyed by OAUTH_SIGNING_SECRET.  A stolen oauth_store.json
+  does not yield usable credentials.
+* Refresh tokens rotate on every use; the previous token is revoked and
+  recorded as "rotated".  Replaying it revokes the whole token family.
+* Clients are stored verbatim (SDK model dump); DCR clients carry a secret that
+  the SDK's ClientAuthenticator verifies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import secrets
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+from mcp.server.auth.provider import (
+    AccessToken,
+    AuthorizationCode,
+    AuthorizationParams,
+    OAuthAuthorizationServerProvider,
+    RefreshToken,
+    RegistrationError,
+    TokenError,
+)
+from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl, ValidationError
+
+from ..config import Settings
+from .models import ApprovalTicket, CodeRecord, TokenRecord
+
+logger = logging.getLogger("src.oauth.store")
+
+ACCESS_TOKEN_TTL = 3600  # 1 hour
+REFRESH_TOKEN_TTL = 30 * 86400  # 30 days
+AUTH_CODE_TTL = 60  # seconds
+APPROVAL_TICKET_TTL = 300  # seconds
+
+
+# ---------------------------------------------------------------------------
+# Bruteforce limiter
+# ---------------------------------------------------------------------------
+class AttemptLimiter:
+    """Per-source failure limiter: N failures within a window locks for M seconds.
+
+    A global bucket (key "*") is also enforced so that a tunnel which hides the
+    real client IP still cannot be brute-forced from many connections.
+    """
+
+    def __init__(
+        self,
+        max_failures: int = 5,
+        lock_seconds: float = 300.0,
+        window_seconds: float = 600.0,
+        global_max_failures: int = 20,
+    ) -> None:
+        self.max_failures = max_failures
+        self.lock_seconds = lock_seconds
+        self.window_seconds = window_seconds
+        self.global_max_failures = global_max_failures
+        self._failures: dict[str, tuple[int, float]] = {}
+        self._locked_until: dict[str, float] = {}
+        self._lock = threading.RLock()
+
+    def remaining_lock(self, key: str, now: float | None = None) -> float:
+        now = time.time() if now is None else now
+        with self._lock:
+            remaining = 0.0
+            for candidate in {key, "*"}:
+                until = self._locked_until.get(candidate, 0.0)
+                if until > now:
+                    remaining = max(remaining, until - now)
+            return remaining
+
+    def record_failure(self, key: str, now: float | None = None) -> float:
+        now = time.time() if now is None else now
+        with self._lock:
+            for candidate, limit in ((key, self.max_failures), ("*", self.global_max_failures)):
+                count, first_ts = self._failures.get(candidate, (0, now))
+                if now - first_ts > self.window_seconds:
+                    count, first_ts = 0, now
+                count += 1
+                if count >= limit:
+                    self._locked_until[candidate] = now + self.lock_seconds
+                    self._failures[candidate] = (0, now)
+                    logger.warning("审批密码连错 %s 次，来源 %s 锁定 %ss", count, candidate, self.lock_seconds)
+                else:
+                    self._failures[candidate] = (count, first_ts)
+            return self.remaining_lock(key, now)
+
+    def record_success(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._locked_until.clear()
+
+
+# ---------------------------------------------------------------------------
+# Store
+# ---------------------------------------------------------------------------
+class OAuthStore:
+    """JSON-backed OAuth store with hashed credentials and family revocation."""
+
+    def __init__(
+        self,
+        path: Path | str,
+        signing_secret: str,
+        issuer: str,
+        *,
+        access_ttl: int = ACCESS_TOKEN_TTL,
+        refresh_ttl: int = REFRESH_TOKEN_TTL,
+        code_ttl: int = AUTH_CODE_TTL,
+    ) -> None:
+        self._path = Path(path).resolve(strict=False)
+        self._key = signing_secret.encode("utf-8")
+        self.issuer = issuer
+        self.access_ttl = access_ttl
+        self.refresh_ttl = refresh_ttl
+        self.code_ttl = code_ttl
+        self._lock = threading.RLock()
+        self._clients: dict[str, dict[str, Any]] = {}
+        self._codes: dict[str, CodeRecord] = {}
+        self._tokens: dict[str, TokenRecord] = {}
+        self._load()
+
+    # -- persistence -------------------------------------------------------
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("oauth_store.json 无法读取（%s），已备份并重建", exc)
+            self._backup_corrupt()
+            return
+        clients = raw.get("clients") or {}
+        if isinstance(clients, Mapping):
+            for client_id, payload in clients.items():
+                try:
+                    OAuthClientInformationFull.model_validate(payload)
+                    self._clients[str(client_id)] = dict(payload)
+                except ValidationError:
+                    logger.warning("跳过损坏的 client 记录: %s", client_id)
+        for key, payload in (raw.get("codes") or {}).items():
+            try:
+                self._codes[str(key)] = CodeRecord.model_validate(payload)
+            except ValidationError:
+                logger.warning("跳过损坏的授权码记录")
+        for key, payload in (raw.get("tokens") or {}).items():
+            try:
+                self._tokens[str(key)] = TokenRecord.model_validate(payload)
+            except ValidationError:
+                logger.warning("跳过损坏的 token 记录")
+        logger.info(
+            "已载入 OAuth 存储: %s 个客户端 / %s 个有效 token",
+            len(self._clients), self.active_token_count(),
+        )
+
+    def _backup_corrupt(self) -> None:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        try:
+            self._path.replace(self._path.with_suffix(".corrupt-" + stamp + ".json"))
+        except OSError:  # pragma: no cover - best effort
+            pass
+
+    def _save(self) -> None:
+        payload = {
+            "version": 1,
+            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "clients": self._clients,
+            "codes": {key: record.model_dump(mode="json") for key, record in self._codes.items()},
+            "tokens": {key: record.model_dump(mode="json") for key, record in self._tokens.items()},
+        }
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as exc:  # pragma: no cover - disk full / permissions
+            logger.error("写入 oauth_store.json 失败: %s", exc)
+
+    def _digest(self, value: str) -> str:
+        return hmac.new(self._key, value.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    # -- clients -----------------------------------------------------------
+    def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        with self._lock:
+            payload = self._clients.get(client_id)
+        if not payload:
+            return None
+        try:
+            return OAuthClientInformationFull.model_validate(payload)
+        except ValidationError:  # pragma: no cover - defensive
+            return None
+
+    def save_client(self, client: OAuthClientInformationFull) -> None:
+        with self._lock:
+            self._clients[client.client_id] = client.model_dump(mode="json")
+            self._save()
+        logger.info("已注册 OAuth 客户端 %s (%s)", client.client_id, client.client_name or "-")
+
+    def list_clients(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                {
+                    "client_id": client_id,
+                    "client_name": payload.get("client_name"),
+                    "redirect_uris": payload.get("redirect_uris") or [],
+                    "issued_at": payload.get("client_id_issued_at"),
+                }
+                for client_id, payload in self._clients.items()
+            ]
+
+    def ensure_static_client(
+        self,
+        client_id: str,
+        client_secret: str,
+        redirect_uris: list[str],
+    ) -> None:
+        if not client_id or not client_secret:
+            return
+        if self.get_client(client_id) is not None:
+            return
+        info = OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=client_secret,
+            client_name="静态客户端（.env）",
+            redirect_uris=[AnyUrl(url) for url in redirect_uris] if redirect_uris else None,
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+            token_endpoint_auth_method="client_secret_post",
+            client_id_issued_at=int(time.time()),
+            client_secret_expires_at=0,
+            issuer=self.issuer,
+        )
+        self.save_client(info)
+
+    # -- authorization codes ----------------------------------------------
+    def issue_authorization_code(
+        self,
+        client_id: str,
+        scopes: list[str],
+        code_challenge: str,
+        redirect_uri: str,
+        redirect_uri_provided_explicitly: bool,
+        resource: str | None,
+        subject: str | None = "owner",
+    ) -> str:
+        code = secrets.token_urlsafe(32)
+        now = time.time()
+        record = CodeRecord(
+            code_hash=self._digest(code),
+            client_id=client_id,
+            scopes=list(scopes),
+            expires_at=now + self.code_ttl,
+            code_challenge=code_challenge,
+            redirect_uri=str(redirect_uri),
+            redirect_uri_provided_explicitly=bool(redirect_uri_provided_explicitly),
+            resource=resource,
+            subject=subject,
+            issued_at=now,
+        )
+        with self._lock:
+            self._prune(now)
+            self._codes[record.code_hash] = record
+            self._save()
+        return code
+
+    def load_authorization_code(self, client_id: str, code: str) -> AuthorizationCode | None:
+        with self._lock:
+            record = self._codes.get(self._digest(code))
+        if record is None or record.client_id != client_id:
+            return None
+        if record.expires_at < time.time():
+            return None
+        return AuthorizationCode(
+            code=code,
+            scopes=list(record.scopes),
+            expires_at=record.expires_at,
+            client_id=record.client_id,
+            code_challenge=record.code_challenge,
+            redirect_uri=AnyUrl(record.redirect_uri),
+            redirect_uri_provided_explicitly=record.redirect_uri_provided_explicitly,
+            resource=record.resource,
+            subject=record.subject,
+        )
+
+    def exchange_authorization_code(self, code_model: AuthorizationCode) -> OAuthToken:
+        with self._lock:
+            record = self._codes.pop(self._digest(code_model.code), None)
+            self._save()
+        if record is None:
+            raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
+        if record.expires_at < time.time():
+            raise TokenError(error="invalid_grant", error_description="authorization code has expired")
+        if record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
+            raise TokenError(error="invalid_grant", error_description="authorization code does not belong to this client")
+        return self._issue_pair(
+            client_id=record.client_id,
+            scopes=record.scopes,
+            resource=record.resource,
+            subject=record.subject,
+            family_id=uuid.uuid4().hex,
+        )
+
+    # -- tokens ------------------------------------------------------------
+    def _issue_pair(
+        self,
+        client_id: str,
+        scopes: list[str],
+        resource: str | None,
+        subject: str | None,
+        family_id: str,
+        *,
+        save: bool = True,
+    ) -> OAuthToken:
+        now = int(time.time())
+        access_token = secrets.token_urlsafe(32)
+        refresh_token = secrets.token_urlsafe(32)
+        access_record = TokenRecord(
+            token_hash=self._digest(access_token),
+            kind="access",
+            client_id=client_id,
+            scopes=list(scopes),
+            expires_at=now + self.access_ttl,
+            resource=resource,
+            subject=subject,
+            family_id=family_id,
+            issued_at=now,
+        )
+        refresh_record = TokenRecord(
+            token_hash=self._digest(refresh_token),
+            kind="refresh",
+            client_id=client_id,
+            scopes=list(scopes),
+            expires_at=now + self.refresh_ttl,
+            resource=resource,
+            subject=subject,
+            family_id=family_id,
+            issued_at=now,
+        )
+        with self._lock:
+            self._tokens[access_record.token_hash] = access_record
+            self._tokens[refresh_record.token_hash] = refresh_record
+            if save:
+                self._prune(now)
+                self._save()
+        return OAuthToken(
+            access_token=access_token,
+            token_type="Bearer",
+            expires_in=self.access_ttl,
+            scope=" ".join(scopes) if scopes else None,
+            refresh_token=refresh_token,
+        )
+
+    def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
+        now = int(time.time())
+        digest = self._digest(token)
+        with self._lock:
+            record = self._tokens.get(digest)
+            if record is None or record.kind != "refresh" or record.client_id != client_id:
+                return None
+            if record.revoked_at is not None:
+                # Replay of a rotated/revoked refresh token: kill the family.
+                self._revoke_family(record.family_id, reason="refresh_replay", now=now)
+                self._save()
+                logger.warning("检测到 refresh token 重放，已吊销 token 家族 %s", family_id_short(record.family_id))
+                return None
+            if record.expires_at is not None and record.expires_at < now:
+                return None
+        return RefreshToken(
+            token=token,
+            client_id=record.client_id,
+            scopes=list(record.scopes),
+            expires_at=record.expires_at,
+            resource=record.resource,
+            subject=record.subject,
+        )
+
+    def exchange_refresh_token(self, refresh_model: RefreshToken, scopes: list[str]) -> OAuthToken:
+        now = int(time.time())
+        digest = self._digest(refresh_model.token)
+        with self._lock:
+            record = self._tokens.get(digest)
+            if record is None or record.revoked_at is not None:
+                raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
+            if record.expires_at is not None and record.expires_at < now:
+                raise TokenError(error="invalid_grant", error_description="refresh token has expired")
+            token = self._issue_pair(
+                client_id=record.client_id,
+                scopes=list(scopes or record.scopes),
+                resource=record.resource,
+                subject=record.subject,
+                family_id=record.family_id,
+                save=False,
+            )
+            record.revoked_at = now
+            record.reason = "rotated"
+            new_refresh = token.refresh_token or ""
+            record.replaced_by = self._digest(new_refresh)
+            self._prune(now)
+            self._save()
+        logger.info("refresh token 已轮换（家族 %s）", family_id_short(record.family_id))
+        return token
+
+    def load_access_token(self, token: str) -> AccessToken | None:
+        now = int(time.time())
+        record = self._tokens.get(self._digest(token))
+        if record is None or record.kind != "access" or record.revoked_at is not None:
+            return None
+        if record.expires_at is not None and record.expires_at < now:
+            return None
+        return AccessToken(
+            token=token,
+            client_id=record.client_id,
+            scopes=list(record.scopes),
+            expires_at=record.expires_at,
+            resource=record.resource,
+            subject=record.subject,
+            claims={"iss": self.issuer},
+        )
+
+    def revoke(self, token_model: AccessToken | RefreshToken) -> None:
+        with self._lock:
+            record = self._tokens.get(self._digest(token_model.token))
+            if record is None:
+                return
+            self._revoke_family(record.family_id, reason="revoked")
+            self._save()
+
+    def _revoke_family(self, family_id: str, *, reason: str, now: int | None = None) -> None:
+        now = int(time.time()) if now is None else now
+        for record in self._tokens.values():
+            if record.family_id == family_id and record.revoked_at is None:
+                record.revoked_at = now
+                record.reason = reason
+
+    def active_token_count(self) -> int:
+        now = int(time.time())
+        return sum(1 for record in self._tokens.values() if record.is_active(now))
+
+    def token_count(self) -> int:
+        return len(self._tokens)
+
+    def sweep(self, *, now: int | None = None) -> int:
+        """Drop records that can no longer matter; returns the number removed."""
+        now = int(time.time()) if now is None else now
+        with self._lock:
+            return self._prune(now)
+
+    def _prune(self, now: float | int) -> int:
+        removed = 0
+        for key, code in list(self._codes.items()):
+            if code.expires_at + 5 < now:
+                del self._codes[key]
+                removed += 1
+        retention = self.refresh_ttl + 86400
+        for key, record in list(self._tokens.items()):
+            if record.expires_at is not None and record.expires_at + retention < now:
+                del self._tokens[key]
+                removed += 1
+        return removed
+
+
+def family_id_short(family_id: str) -> str:
+    return family_id[:8]
+
+
+# ---------------------------------------------------------------------------
+# SDK provider adapter
+# ---------------------------------------------------------------------------
+class LocalOwnerProvider(OAuthAuthorizationServerProvider):
+    """Bridges the SDK's authorization server to OAuthStore.
+
+    The SDK hosts every RFC 8414 / 9728 / 7591 endpoint; this class supplies the
+    persistence callbacks plus the short-lived approval tickets that the Chinese
+    approval page consumes.
+    """
+
+    def __init__(self, settings: Settings, store: OAuthStore, *, ticket_ttl: float = APPROVAL_TICKET_TTL) -> None:
+        self.settings = settings
+        self.store = store
+        self.ticket_ttl = ticket_ttl
+        self.limiter = AttemptLimiter()
+        self._tickets: dict[str, ApprovalTicket] = {}
+        self._ticket_lock = threading.RLock()
+        self.required_scopes = ["mcp"]
+
+    # -- SDK callbacks -----------------------------------------------------
+    async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
+        return self.store.get_client(client_id)
+
+    async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        redirects = [str(url) for url in (client_info.redirect_uris or [])]
+        if not redirects:
+            raise RegistrationError("invalid_redirect_uri", "redirect_uris 不能为空")
+        for url in redirects:
+            if not _is_acceptable_redirect(url):
+                raise RegistrationError("invalid_redirect_uri", "仅允许 https 或本机 loopback 回调: " + url)
+        store = getattr(self, "store", None)
+        if store is not None and store.get_client(client_info.client_id) is None and len(store.list_clients()) >= 64:
+            raise RegistrationError("invalid_client_metadata", "已达到最大动态客户端注册上限")
+        self.store.save_client(client_info)
+
+    async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        ticket = self._create_ticket(client, params)
+        return self.settings.public_base_url + "/approve?ticket=" + ticket.ticket
+
+    async def load_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: str
+    ) -> AuthorizationCode | None:
+        return self.store.load_authorization_code(client.client_id, authorization_code)
+
+    async def exchange_authorization_code(
+        self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
+    ) -> OAuthToken:
+        return self.store.exchange_authorization_code(authorization_code)
+
+    async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
+        return self.store.load_refresh_token(client.client_id, refresh_token)
+
+    async def exchange_refresh_token(
+        self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
+    ) -> OAuthToken:
+        return self.store.exchange_refresh_token(refresh_token, scopes)
+
+    async def load_access_token(self, token: str) -> AccessToken | None:
+        return self.store.load_access_token(token)
+
+    async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
+        self.store.revoke(token)
+
+    # -- approval tickets --------------------------------------------------
+    def _create_ticket(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> ApprovalTicket:
+        now = time.time()
+        ticket = ApprovalTicket(
+            ticket=secrets.token_urlsafe(24),
+            client_id=client.client_id,
+            client_name=client.client_name or ("客户端 " + client.client_id[:8]),
+            scopes=list(params.scopes or []),
+            code_challenge=params.code_challenge,
+            redirect_uri=str(params.redirect_uri),
+            redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
+            state=params.state,
+            resource=self.settings.resource_url,
+            created_at=now,
+            expires_at=now + self.ticket_ttl,
+        )
+        with self._ticket_lock:
+            self._prune_tickets(now)
+            self._tickets[ticket.ticket] = ticket
+        return ticket
+
+    def get_ticket(self, ticket_id: str) -> ApprovalTicket | None:
+        now = time.time()
+        with self._ticket_lock:
+            self._prune_tickets(now)
+            return self._tickets.get(ticket_id)
+
+    def consume_ticket(self, ticket_id: str) -> ApprovalTicket | None:
+        now = time.time()
+        with self._ticket_lock:
+            self._prune_tickets(now)
+            return self._tickets.pop(ticket_id, None)
+
+    def _prune_tickets(self, now: float) -> None:
+        for key, ticket in list(self._tickets.items()):
+            if ticket.is_expired(now):
+                del self._tickets[key]
+
+    def ticket_count(self) -> int:
+        with self._ticket_lock:
+            return len(self._tickets)
+
+    # -- approval actions --------------------------------------------------
+    def granted_scopes(self, ticket: ApprovalTicket) -> list[str]:
+        granted = {scope for scope in ticket.scopes if scope}
+        granted.update(self.required_scopes)
+        return sorted(granted)
+
+    def issue_code(self, ticket: ApprovalTicket) -> str:
+        return self.store.issue_authorization_code(
+            client_id=ticket.client_id,
+            scopes=self.granted_scopes(ticket),
+            code_challenge=ticket.code_challenge,
+            redirect_uri=ticket.redirect_uri,
+            redirect_uri_provided_explicitly=ticket.redirect_uri_provided_explicitly,
+            resource=ticket.resource or self.settings.resource_url,
+            subject="owner",
+        )
+
+
+def _is_acceptable_redirect(url: str) -> bool:
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        return False
+    if parts.scheme == "https":
+        return True
+    host = (parts.hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}

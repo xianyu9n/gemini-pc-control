@@ -1,0 +1,26 @@
+# 运行时与本地数据
+.env
+data/
+logs/
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 打包产物
+build/build/
+build/pyinstaller/
+build/dist/
+dist/
+*.spec.bak
+
+# 探查产物
+.probe/probe.crt
+.probe/probe.key
+.probe/*.err
+.probe/*.out

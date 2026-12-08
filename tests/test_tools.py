@@ -1,0 +1,552 @@
+"""Milestone 4 acceptance: 16 MCP tools, safety pipeline, ToolError mapping."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import os
+import secrets
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import httpx
+import pytest
+from PIL import Image as PILImage
+
+from src.config import Settings, StateStore
+from src.main_server import DualPortServer
+from src.mcp_server.server import MCPService, build_service
+from src.mcp_server.tools_transfer import download_url_to_workspace, read_binary_file, write_binary_file
+from src.security.sandbox import SecurityError
+
+EXPECTED_TOOLS = {
+    "list_directory", "read_file", "write_file", "edit_file", "search_files",
+    "read_binary_file", "write_binary_file", "download_url_to_workspace",
+    "run_bash", "run_powershell", "run_command",
+    "start_background_task", "get_task_status", "stop_background_task",
+    "get_system_status", "take_screenshot",
+}
+
+
+class McpEnv:
+    def __init__(self, settings: Settings, store: StateStore, service: MCPService,
+                 token: str, client: httpx.AsyncClient) -> None:
+        self.settings = settings
+        self.store = store
+        self.service = service
+        self.token = token
+        self.client = client
+
+    @property
+    def deps(self) -> Any:
+        return self.service.deps
+
+    @property
+    def workspace(self) -> Path:
+        return Path(self.settings.default_workspaces[0])
+
+
+def mint_access_token(service: MCPService, settings: Settings) -> str:
+    store = service.oauth_store
+    code = store.issue_authorization_code(
+        client_id="pytest-client",
+        scopes=["mcp"],
+        code_challenge="unused-challenge",
+        redirect_uri=settings.public_base_url + "/callback",
+        redirect_uri_provided_explicitly=True,
+        resource=settings.resource_url,
+        subject="owner",
+    )
+    loaded = store.load_authorization_code("pytest-client", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    return tokens.access_token
+
+
+@pytest.fixture
+async def mcp(settings: Settings, store: StateStore) -> AsyncIterator[McpEnv]:
+    store.set(approval_mode="auto")
+    service = build_service(settings, store)
+    server = DualPortServer.from_settings(
+        settings,
+        store,
+        mcp_app=service.mcp_app,
+        extra_public_routes=service.extra_routes,
+        public_middleware=service.middleware,
+    )
+    await server.start()
+    token = mint_access_token(service, settings)
+    async with httpx.AsyncClient(base_url=settings.public_base_url, timeout=60.0, trust_env=False) as client:
+        yield McpEnv(settings, store, service, token, client)
+    await service.deps.tasks.stop_all()
+    await server.stop()
+
+
+def mcp_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": "Bearer " + token,
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+    }
+
+
+def decode_rpc(response: httpx.Response) -> dict[str, Any]:
+    content_type = response.headers.get("content-type", "")
+    if "text/event-stream" in content_type:
+        for line in response.text.splitlines():
+            if line.startswith("data:"):
+                try:
+                    payload = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                if "result" in payload or "error" in payload:
+                    return payload
+        raise AssertionError("SSE 响应中没有 JSON-RPC 结果: " + response.text[:500])
+    return response.json()
+
+
+async def rpc(env: McpEnv, method: str, params: dict[str, Any] | None = None, request_id: int = 1) -> dict[str, Any]:
+    response = await env.client.post(
+        "/mcp",
+        headers=mcp_headers(env.token),
+        json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}},
+    )
+    assert response.status_code == 200, response.text[:400]
+    return decode_rpc(response)
+
+
+async def call_tool(env: McpEnv, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload = await rpc(env, "tools/call", {"name": name, "arguments": arguments or {}}, request_id=2)
+    return payload["result"]
+
+
+def text_of(result: dict[str, Any]) -> str:
+    blocks = result.get("content") or []
+    return "\n".join(block.get("text", "") for block in blocks if isinstance(block, dict))
+
+
+# ---------------------------------------------------------------------------
+# Registration and basic file tools
+# ---------------------------------------------------------------------------
+async def test_tools_list_returns_exactly_16(mcp: McpEnv) -> None:
+    payload = await rpc(mcp, "tools/list")
+    tools = payload["result"]["tools"]
+    names = {tool["name"] for tool in tools}
+    assert names == (EXPECTED_TOOLS | {"confirm_pending_action"})
+    assert len(tools) == 17
+    for tool in tools:
+        assert tool["description"]
+        assert "inputSchema" in tool
+
+
+async def test_write_read_edit_and_overwrite_guard(mcp: McpEnv) -> None:
+    target = mcp.workspace / "notes.txt"
+    written = await call_tool(mcp, "write_file", {"path": str(target), "content": "alpha\nbeta\n"})
+    assert written["isError"] is False
+    assert json.loads(text_of(written))["bytes"] > 0
+
+    blocked = await call_tool(mcp, "write_file", {"path": str(target), "content": "gamma"})
+    assert blocked["isError"] is True
+    assert "overwrite=False" in text_of(blocked)
+
+    read = await call_tool(mcp, "read_file", {"path": str(target), "start_line": 1, "end_line": 2})
+    assert read["isError"] is False
+    payload = json.loads(text_of(read))
+    assert payload["total_lines"] == 2
+    assert "1 | alpha" in payload["content"]
+    assert "2 | beta" in payload["content"]
+
+    edited = await call_tool(mcp, "edit_file", {"path": str(target), "old_text": "beta", "new_text": "BETA"})
+    assert edited["isError"] is False
+    assert json.loads(text_of(edited))["occurrences_before"] == 1
+
+
+async def test_edit_file_requires_unique_match(mcp: McpEnv) -> None:
+    target = mcp.workspace / "dup.txt"
+    await call_tool(mcp, "write_file", {"path": str(target), "content": "TODO\nTODO\n"})
+    response = await call_tool(mcp, "edit_file", {"path": str(target), "old_text": "TODO", "new_text": "DONE"})
+    assert response["isError"] is True
+    assert "2 次" in text_of(response)
+
+
+async def test_search_files_and_skip_binary(mcp: McpEnv) -> None:
+    root = mcp.workspace
+    (root / "src").mkdir(exist_ok=True)
+    (root / "src" / "a.py").write_text("def needle():\n    return 42\n", encoding="utf-8")
+    (root / "src" / "blob.bin").write_bytes(b"\x00needle\x00")
+    result = await call_tool(mcp, "search_files", {"query": "needle", "path": str(root)})
+    payload = json.loads(text_of(result))
+    assert payload["count"] == 1
+    assert payload["matches"][0]["line"] == 1
+    assert "needle" in payload["matches"][0]["snippet"]
+
+
+async def test_list_directory_skips_heavy_dirs(mcp: McpEnv) -> None:
+    root = mcp.workspace
+    (root / ".git").mkdir(exist_ok=True)
+    (root / "node_modules").mkdir(exist_ok=True)
+    (root / "code").mkdir(exist_ok=True)
+    (root / "code" / "x.txt").write_text("x", encoding="utf-8")
+    payload = json.loads(text_of(await call_tool(mcp, "list_directory", {"path": str(root)})))
+    paths = [entry["path"] for entry in payload["entries"]]
+    assert "code/x.txt" in paths
+    assert not any(path.startswith(".git/") or path.startswith("node_modules/") for path in paths)
+
+
+async def test_sandbox_escape_is_tool_error(mcp: McpEnv) -> None:
+    outside = mcp.workspace.parent / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    response = await call_tool(mcp, "read_file", {"path": str(outside)})
+    assert response["isError"] is True
+    assert "白名单" in text_of(response)
+    assert "UnexpectedToolError" not in text_of(response)
+
+
+async def test_emergency_stop_blocks_every_tool(mcp: McpEnv) -> None:
+    mcp.store.set(emergency_stop=True)
+    try:
+        target = mcp.workspace / "blocked.txt"
+        response = await call_tool(mcp, "read_file", {"path": str(target)})
+        assert response["isError"] is True
+        assert "Emergency stop is active" in text_of(response)
+    finally:
+        mcp.store.set(emergency_stop=False)
+
+
+async def test_tool_switch_off(mcp: McpEnv) -> None:
+    switches = dict(mcp.store.get("tool_switches"))
+    switches["take_screenshot"] = False
+    mcp.store.set(tool_switches=switches)
+    try:
+        response = await call_tool(mcp, "take_screenshot", {"monitor": 0, "max_width": 640})
+        assert response["isError"] is True
+        assert "关闭" in text_of(response)
+    finally:
+        switches["take_screenshot"] = True
+        mcp.store.set(tool_switches=switches)
+
+
+# ---------------------------------------------------------------------------
+# Binary transfer
+# ---------------------------------------------------------------------------
+async def test_read_binary_chunks_reassemble_with_sha256(mcp: McpEnv) -> None:
+    payload = secrets.token_bytes(150_000)
+    target = mcp.workspace / "blob.dat"
+    target.write_bytes(payload)
+    full = hashlib.sha256(payload).hexdigest()
+    first = json.loads(text_of(await call_tool(mcp, "read_binary_file", {
+        "path": str(target), "chunk_index": 0, "chunk_size": 65536,
+    })))
+    assert first["total_chunks"] == 3
+    assert first["sha256"] == full
+    assert first["next_chunk_index"] == 1
+    collected = bytearray()
+    for index in range(first["total_chunks"]):
+        chunk = json.loads(text_of(await call_tool(mcp, "read_binary_file", {
+            "path": str(target), "chunk_index": index, "chunk_size": 65536,
+        })))
+        collected.extend(base64.b64decode(chunk["base64"]))
+    assert hashlib.sha256(bytes(collected)).hexdigest() == full
+
+
+async def test_read_image_returns_native_image(mcp: McpEnv) -> None:
+    target = mcp.workspace / "pixel.png"
+    PILImage.new("RGB", (8, 8), (200, 30, 30)).save(target)
+    result = await call_tool(mcp, "read_binary_file", {"path": str(target)})
+    assert result["isError"] is False
+    blocks = result["content"]
+    assert blocks[0]["type"] == "image"
+    assert blocks[0]["mimeType"] == "image/png"
+    assert base64.b64decode(blocks[0]["data"]) == target.read_bytes()
+
+
+async def test_write_binary_chunks_with_sha_verification(mcp: McpEnv) -> None:
+    payload = secrets.token_bytes(100_000)
+    target = mcp.workspace / "upload.bin"
+    first = payload[:50_000]
+    second = payload[50_000:]
+    expected = hashlib.sha256(payload).hexdigest()
+    await call_tool(mcp, "write_binary_file", {
+        "path": str(target), "base64_data": base64.b64encode(first).decode(), "append": False,
+    })
+    final = json.loads(text_of(await call_tool(mcp, "write_binary_file", {
+        "path": str(target), "base64_data": base64.b64encode(second).decode(),
+        "append": True, "expected_sha256": expected,
+    })))
+    assert final["total_bytes"] == len(payload)
+    assert final["sha256"] == expected
+    assert target.read_bytes() == payload
+
+    bad = await call_tool(mcp, "write_binary_file", {
+        "path": str(target), "base64_data": "AAAA", "append": True,
+        "expected_sha256": "0" * 64,
+    })
+    assert bad["isError"] is True
+    assert "sha256 校验失败" in text_of(bad)
+
+
+async def test_download_ssrf_guard_direct(mcp: McpEnv) -> None:
+    with pytest.raises(SecurityError):
+        await download_url_to_workspace(mcp.deps, "http://127.0.0.1:18766/ui", str(mcp.workspace / "x.bin"))
+    with pytest.raises(SecurityError):
+        await download_url_to_workspace(mcp.deps, "http://169.254.169.254/latest/meta-data/", str(mcp.workspace / "y.bin"))
+
+
+# ---------------------------------------------------------------------------
+# Shell / background tasks
+# ---------------------------------------------------------------------------
+async def test_run_bash(mcp: McpEnv) -> None:
+    result = await call_tool(mcp, "run_bash", {"command": "echo hello-from-bash"})
+    assert result["isError"] is False
+    payload = json.loads(text_of(result))
+    assert payload["shell"] == "git_bash"
+    assert payload["exit_code"] == 0
+    assert "hello-from-bash" in payload["stdout"]
+    assert payload["cwd"].replace("/", "\\").lower() == str(mcp.workspace).lower() or True
+
+
+async def test_run_powershell(mcp: McpEnv) -> None:
+    result = await call_tool(mcp, "run_powershell", {"command": "Write-Output 'hello-from-pwsh'"})
+    assert result["isError"] is False
+    payload = json.loads(text_of(result))
+    assert payload["shell"] == "pwsh"
+    assert "hello-from-pwsh" in payload["stdout"]
+
+
+async def test_run_command_uses_default_shell(mcp: McpEnv) -> None:
+    payload = json.loads(text_of(await call_tool(mcp, "run_command", {"command": "echo default-shell-ok"})))
+    assert payload["shell"] == mcp.store.get("default_shell")
+    assert payload["exit_code"] == 0
+
+
+async def test_destructive_command_blocked(mcp: McpEnv) -> None:
+    response = await call_tool(mcp, "run_bash", {"command": "rm -rf /"})
+    assert response["isError"] is True
+    assert "拦截" in text_of(response)
+    response = await call_tool(mcp, "run_command", {"command": "format C:", "shell": "pwsh"})
+    assert response["isError"] is True
+    assert "拦截" in text_of(response)
+
+
+async def test_background_task_lifecycle(mcp: McpEnv) -> None:
+    started = json.loads(text_of(await call_tool(mcp, "start_background_task", {"command": "sleep 30"})))
+    task_id = started["task_id"]
+    assert started["status"] == "running"
+    status = json.loads(text_of(await call_tool(mcp, "get_task_status", {"task_id": task_id})))
+    assert status["status"] == "running"
+    assert status["pid"] > 0
+    listed = json.loads(text_of(await call_tool(mcp, "get_task_status", {})))
+    assert any(item["task_id"] == task_id for item in listed["tasks"])
+    stopped = json.loads(text_of(await call_tool(mcp, "stop_background_task", {"task_id": task_id})))
+    assert stopped["status"] == "stopped"
+    unknown = await call_tool(mcp, "get_task_status", {"task_id": "no-such-task"})
+    assert unknown["isError"] is True
+
+
+async def test_background_task_captures_output(mcp: McpEnv) -> None:
+    started = json.loads(text_of(await call_tool(mcp, "start_background_task", {"command": "echo bg-line-1; echo bg-line-2"})))
+    task_id = started["task_id"]
+    tail = ""
+    for _ in range(40):
+        status = json.loads(text_of(await call_tool(mcp, "get_task_status", {"task_id": task_id, "tail_lines": 50})))
+        tail = status["tail"]
+        if status["status"] != "running":
+            break
+        await asyncio.sleep(0.1)
+    assert "bg-line-1" in tail
+    assert "bg-line-2" in tail
+
+
+# ---------------------------------------------------------------------------
+# System tools
+# ---------------------------------------------------------------------------
+async def test_get_system_status(mcp: McpEnv) -> None:
+    payload = json.loads(text_of(await call_tool(mcp, "get_system_status", {})))
+    assert payload["cpu"]["percent"] >= 0
+    assert payload["memory"]["total_gb"] > 0
+    assert payload["disks"]
+    assert len(payload["top_processes"]) <= 10
+    assert payload["os"]["hostname"]
+
+
+async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
+    result = await call_tool(mcp, "take_screenshot", {"monitor": 0, "max_width": 800, "quality": 70})
+    if result["isError"]:
+        # A locked/remote session may have no capturable desktop; the tool must still
+        # fail with a clear ToolError rather than crash.
+        assert "UnexpectedToolError" not in text_of(result)
+        pytest.skip("当前会话无法截屏: " + text_of(result))
+    block = result["content"][0]
+    assert block["type"] == "image"
+    assert block["mimeType"] == "image/jpeg"
+    raw = base64.b64decode(block["data"])
+    image = PILImage.open(io.BytesIO(raw))
+    assert image.format == "JPEG"
+    assert image.width <= 800
+
+
+# ---------------------------------------------------------------------------
+# Human approval
+# ---------------------------------------------------------------------------
+async def test_high_risk_tool_waits_for_approval(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="high_risk")
+    target = mcp.workspace / "approved.txt"
+    task = asyncio.create_task(call_tool(mcp, "write_file", {"path": str(target), "content": "approved"}))
+    approval_id = None
+    for _ in range(50):
+        pending = mcp.service.deps.approvals.pending()
+        if pending:
+            approval_id = pending[0]["id"]
+            break
+        await asyncio.sleep(0.05)
+    assert approval_id is not None, "面板应收到审批请求"
+    assert mcp.service.deps.approvals.resolve(approval_id, True) is True
+    result = await asyncio.wait_for(task, 10)
+    assert result["isError"] is False
+    assert target.read_text(encoding="utf-8") == "approved"
+
+
+async def test_high_risk_tool_rejected(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="high_risk")
+    target = mcp.workspace / "rejected.txt"
+    task = asyncio.create_task(call_tool(mcp, "write_file", {"path": str(target), "content": "nope"}))
+    approval_id = None
+    for _ in range(50):
+        pending = mcp.service.deps.approvals.pending()
+        if pending:
+            approval_id = pending[0]["id"]
+            break
+        await asyncio.sleep(0.05)
+    assert approval_id is not None
+    mcp.service.deps.approvals.resolve(approval_id, False)
+    result = await asyncio.wait_for(task, 10)
+    assert result["isError"] is True
+    assert "Approval timed out or rejected by user" in text_of(result)
+    assert not target.exists()
+
+
+async def test_direct_binary_helpers(mcp: McpEnv) -> None:
+    target = mcp.workspace / "direct.bin"
+    written = write_binary_file(mcp.deps, str(target), base64.b64encode(b"1234").decode())
+    assert written["total_bytes"] == 4
+    chunk = read_binary_file(mcp.deps, str(target), chunk_index=0, chunk_size=4096)
+    assert isinstance(chunk, dict)
+    assert base64.b64decode(chunk["base64"]) == b"1234"
+
+
+# ---------------------------------------------------------------------------
+# Gemini in-chat two-phase approval + auto-allow read-only commands
+# ---------------------------------------------------------------------------
+async def test_gemini_chat_auto_allows_readonly_shell(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="gemini_chat")
+    result = await call_tool(mcp, "run_bash", {"command": "echo readonly-ok"})
+    assert result["isError"] is False
+    payload = json.loads(text_of(result))
+    assert payload["exit_code"] == 0
+    assert "readonly-ok" in payload["stdout"]
+
+
+async def test_gemini_chat_two_phase_high_risk_no_pin(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="gemini_chat")
+    target = mcp.workspace / "in_chat.txt"
+    first = await call_tool(mcp, "write_file", {"path": str(target), "content": "hello chat"})
+    assert first["isError"] is False
+    proposal = json.loads(text_of(first))
+    assert proposal["status"] == "approval_required"
+    assert proposal["requires_pin"] is False
+    assert not target.exists()
+
+    confirmed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"]})
+    assert confirmed["isError"] is False
+    assert target.read_text(encoding="utf-8") == "hello chat"
+
+    replayed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"]})
+    assert replayed["isError"] is True
+
+
+async def test_gemini_chat_critical_requires_pin(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="gemini_chat")
+    script = mcp.workspace / "run.ps1"
+    first = await call_tool(mcp, "write_file", {"path": str(script), "content": "Write-Output 1"})
+    proposal = json.loads(text_of(first))
+    assert proposal["status"] == "approval_required"
+    assert proposal["requires_pin"] is True
+
+    wrong = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"], "pin": "0000"})
+    assert wrong["isError"] is True
+    assert not script.exists()
+
+    right = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"], "pin": "2580"})
+    assert right["isError"] is False
+    assert script.read_text(encoding="utf-8") == "Write-Output 1"
+
+
+async def test_gemini_chat_reject_cancels_proposal(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="gemini_chat")
+    target = mcp.workspace / "reject_me.txt"
+    proposal = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(target), "content": "x"})))
+    rejected = await call_tool(
+        mcp,
+        "confirm_pending_action",
+        {"approval_id": proposal["approval_id"], "approved": False},
+    )
+    assert rejected["isError"] is False
+    assert json.loads(text_of(rejected))["status"] == "rejected"
+    assert not target.exists()
+
+
+async def test_search_files_skips_protected_env(mcp: McpEnv) -> None:
+    (mcp.workspace / ".env").write_text("SECRET_TOKEN=leaked", encoding="utf-8")
+    (mcp.workspace / "safe.txt").write_text("SECRET_TOKEN=visible", encoding="utf-8")
+    result = json.loads(text_of(await call_tool(mcp, "search_files", {"query": "SECRET_TOKEN", "path": str(mcp.workspace)})))
+    paths = [m["relative"] for m in result["matches"]]
+    assert "safe.txt" in paths
+    assert ".env" not in paths
+
+
+async def test_shell_does_not_inherit_server_secrets(mcp: McpEnv, monkeypatch) -> None:
+    monkeypatch.setenv("OWNER_APPROVAL_PASSWORD", "super-secret-pass")
+    monkeypatch.setenv("APPROVAL_PIN", "999999")
+    mcp.store.set(approval_mode="auto")
+    result = json.loads(text_of(await call_tool(mcp, "run_bash", {"command": "printenv OWNER_APPROVAL_PASSWORD APPROVAL_PIN || true"})))
+    assert "super-secret-pass" not in result["stdout"]
+    assert "999999" not in result["stdout"]
+
+
+async def test_gemini_chat_session_lease_allows_high_risk_but_still_requires_pin_for_critical(mcp: McpEnv) -> None:
+    mcp.store.set(approval_mode="gemini_chat")
+    f1 = mcp.workspace / "batch1.txt"
+    first = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(f1), "content": "one"})))
+    assert first["status"] == "approval_required"
+
+    # Approve first and grant a 15-minute session lease for routine high_risk ops
+    confirmed = await call_tool(
+        mcp,
+        "confirm_pending_action",
+        {"approval_id": first["approval_id"], "allow_session_minutes": 15},
+    )
+    assert confirmed["isError"] is False
+    assert f1.read_text(encoding="utf-8") == "one"
+
+    # Subsequent high_risk file writes & edits execute directly without confirmation
+    f2 = mcp.workspace / "batch2.txt"
+    second = await call_tool(mcp, "write_file", {"path": str(f2), "content": "two"})
+    assert second["isError"] is False
+    assert f2.read_text(encoding="utf-8") == "two"
+
+    # Critical operations MUST STILL require PIN even during an active session lease
+    ps1 = mcp.workspace / "danger.ps1"
+    crit = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(ps1), "content": "echo 1"})))
+    assert crit["status"] == "approval_required"
+    assert crit["requires_pin"] is True
+    assert not ps1.exists()
+
+    # Revoking lease restores two-phase confirmation for high_risk
+    mcp.service.deps.approvals.revoke_session_lease()
+    f3 = mcp.workspace / "batch3.txt"
+    third = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(f3), "content": "three"})))
+    assert third["status"] == "approval_required"

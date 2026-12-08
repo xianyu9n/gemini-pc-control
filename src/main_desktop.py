@@ -1,0 +1,374 @@
+"""pywebview desktop entry point.
+
+Window lifecycle owns everything:
+
+    close window -> stop public tunnel -> stop background tasks -> stop uvicorn
+    -> process exits
+
+The dual-port server and the tunnel run inside an asyncio loop in a background
+thread; pywebview (and therefore the WebView2 message loop) stays on the main
+thread.  A single-instance probe focuses an already running window instead of
+sharing the WebView2 user-data directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+import logging
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+import httpx
+
+from .config import Settings, StateStore, load_settings, project_root, resource_path
+from .desktop.ui_routes import build_admin_routes
+from .main_server import DualPortServer
+from .mcp_server.server import build_service
+from .tunnel.base import TunnelController, build_tunnel
+
+logger = logging.getLogger("src.desktop")
+
+LOG_FILENAME = "desktop.log"
+WINDOW_TITLE = "Gemini PC Control"
+
+# ---------------------------------------------------------------------------
+# Thread-safe window focus (Win32)
+# ---------------------------------------------------------------------------
+# pywebview's WinForms backend does not marshal calls to the GUI thread:
+# winforms.set_on_top assigns BrowserView.TopMost directly, and show()/restore()
+# likewise touch the form from the calling thread.  Approval notifications and
+# the single-instance focus probe invoke this from the asyncio/server thread,
+# which intermittently deadlocks the WinForms message loop: the window stops
+# pumping messages and the whole process freezes until Windows reports
+# "not responding" (observed AppHangB1 on GeminiPCControl.exe and pythonw.exe).
+# Raw Win32 calls are thread-safe, so window activation goes through ctypes and
+# never through the pywebview Window object.
+_SW_RESTORE = 9
+_FLASHW_ALL = 0x00000003
+_FLASHW_TIMERNOFG = 0x0000000C
+_win32_configured = False
+
+
+if sys.platform == "win32":  # pragma: no branch - Windows is the supported target
+    class _FLASHWINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint),
+            ("hwnd", ctypes.c_void_p),
+            ("dwFlags", ctypes.c_uint),
+            ("uCount", ctypes.c_uint),
+            ("dwTimeout", ctypes.c_uint),
+        ]
+
+
+def _user32() -> "ctypes.CDLL | None":
+    """Return user32 with explicit signatures (no-op off Windows)."""
+    if sys.platform != "win32":
+        return None
+    global _win32_configured
+    lib = ctypes.windll.user32
+    if not _win32_configured:
+        lib.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        lib.FindWindowW.restype = ctypes.c_void_p
+        lib.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        lib.GetWindowThreadProcessId.restype = ctypes.c_ulong
+        lib.ShowWindowAsync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.ShowWindowAsync.restype = ctypes.c_bool
+        lib.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        lib.SetForegroundWindow.restype = ctypes.c_bool
+        lib.FlashWindowEx.argtypes = [ctypes.POINTER(_FLASHWINFO)]
+        lib.FlashWindowEx.restype = ctypes.c_bool
+        _win32_configured = True
+    return lib
+
+
+def find_app_window(title: str = WINDOW_TITLE, pid: int | None = None) -> int | None:
+    """Find the HWND of the app window without touching pywebview objects."""
+    user32 = _user32()
+    if user32 is None:
+        return None
+    hwnd = user32.FindWindowW(None, title)
+    if not hwnd:
+        return None
+    if pid is not None:
+        owner = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if int(owner.value) != int(pid):
+            return None
+    return int(hwnd)
+
+
+def activate_window(hwnd: int) -> bool:
+    """Restore, foreground and flash *hwnd* from any thread."""
+    user32 = _user32()
+    if user32 is None or not hwnd:
+        return False
+    try:
+        user32.ShowWindowAsync(hwnd, _SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+        info = _FLASHWINFO()
+        info.cbSize = ctypes.sizeof(_FLASHWINFO)
+        info.hwnd = ctypes.c_void_p(hwnd)
+        info.dwFlags = _FLASHW_ALL | _FLASHW_TIMERNOFG
+        info.uCount = 3
+        user32.FlashWindowEx(ctypes.byref(info))
+        return True
+    except (OSError, ValueError):  # pragma: no cover - defensive
+        logger.debug("窗口激活失败 hwnd=%s", hwnd, exc_info=True)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Logging (no-console PyInstaller build safe)
+# ---------------------------------------------------------------------------
+def configure_desktop_logging(log_dir: Path, level: str = "INFO") -> Path:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / LOG_FILENAME
+    had_console = sys.stderr is not None
+    if sys.stdout is None:
+        sys.stdout = open(log_path, "a", encoding="utf-8", buffering=1)
+    if sys.stderr is None:
+        sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)
+
+    root = logging.getLogger()
+    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+    # In a windowed (pythonw / PyInstaller console=False) run we replaced stderr
+    # with the log file above; adding a stream handler as well would double every line.
+    if had_console and sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(formatter)
+        root.addHandler(stream_handler)
+    logging.getLogger("uvicorn.error").setLevel(logging.INFO)
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    return log_path
+
+
+# ---------------------------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------------------------
+class DesktopRuntime:
+    def __init__(self, settings: Settings, store: StateStore, *, start_tunnel: bool = True,
+                 auto_stop_seconds: float = 0.0) -> None:
+        self.settings = settings
+        self.store = store
+        self.start_tunnel = start_tunnel
+        self.auto_stop_seconds = auto_stop_seconds
+        self.window = None
+        self.thread: threading.Thread | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.stop_event: asyncio.Event | None = None
+        self.service = build_service(settings, store)
+        self.tunnel: TunnelController = build_tunnel(settings, store)
+        self.server: DualPortServer | None = None
+        self._unsubscribe = None
+        self._stop_requested = threading.Event()
+
+    # -- lifecycle ---------------------------------------------------------
+    async def run(self) -> None:
+        self.loop = asyncio.get_running_loop()
+        self.stop_event = asyncio.Event()
+        if self._stop_requested.is_set():
+            return
+        routes = build_admin_routes(
+            self.settings,
+            self.store,
+            self.service.deps,
+            self.tunnel,
+            self.service,
+            focus=self.focus_window,
+        )
+        self.server = DualPortServer.from_settings(
+            self.settings,
+            self.store,
+            mcp_app=self.service.mcp_app,
+            extra_public_routes=self.service.extra_routes,
+            extra_admin_routes=routes,
+            public_middleware=self.service.middleware,
+        )
+        await self.server.start()
+        self._unsubscribe = self.service.deps.approvals.subscribe(self._on_approval)
+        if self.start_tunnel and self.settings.tunnel_provider != "none":
+            try:
+                await asyncio.wait_for(self.tunnel.start(), timeout=180)
+            except Exception:  # noqa: BLE001 - a tunnel failure must not kill the window
+                logger.exception("公网隧道启动失败，仍以本地模式运行")
+        logger.info("MCP 地址: %s", self.settings.mcp_url)
+        if self.auto_stop_seconds > 0:
+            logger.info("联调模式：%.0f 秒后自动停止", self.auto_stop_seconds)
+            self.loop.call_later(self.auto_stop_seconds, self.stop_event.set)
+        try:
+            await self.stop_event.wait()
+        finally:
+            await self.shutdown()
+
+    async def shutdown(self) -> None:
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+        try:
+            await self.tunnel.stop()
+        except Exception:  # noqa: BLE001
+            logger.exception("关闭隧道时出错")
+        try:
+            await self.service.deps.tasks.stop_all()
+        except Exception:  # noqa: BLE001
+            logger.exception("清理后台任务时出错")
+        if self.server is not None:
+            await self.server.stop()
+            self.server = None
+        logger.info("已关闭：隧道已停止 / 后台任务已清理 / 双端口已释放")
+
+    def request_stop(self) -> None:
+        self._stop_requested.set()
+        loop = self.loop
+        event = self.stop_event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:  # pragma: no cover - loop already closed
+                pass
+
+    # -- window focus ------------------------------------------------------
+    def _on_approval(self, event: dict) -> None:
+        if event.get("type") == "approval_request":
+            self.focus_window()
+
+    def focus_window(self) -> bool:
+        """Ask Windows to restore/flash the window (safe from any thread).
+
+        Runs on the asyncio/server thread; the pywebview Window object must not
+        be touched here (see the Win32 comment above).
+        """
+        if self.window is None:
+            return False
+        hwnd = find_app_window(pid=os.getpid())
+        if hwnd is None:
+            logger.debug("窗口尚未创建，跳过聚焦")
+            return False
+        return activate_window(hwnd)
+
+
+def _run_runtime(runtime: DesktopRuntime) -> None:
+    runtime.thread = threading.current_thread()
+    try:
+        asyncio.run(runtime.run())
+    except Exception:  # pragma: no cover - fatal GUI thread error
+        logger.exception("桌面运行时异常退出")
+    finally:
+        if sys.stdout is not None:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Single instance
+# ---------------------------------------------------------------------------
+async def focus_existing_instance(settings: Settings) -> bool:
+    """Probe the admin port; if another instance is alive, ask it to focus."""
+    base = "http://127.0.0.1:" + str(settings.admin_port)
+    try:
+        async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+            response = await client.get(base + "/api/ping")
+            if response.status_code != 200:
+                return False
+            await client.post(base + "/api/focus")
+            return True
+    except (httpx.HTTPError, OSError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Entry points
+# ---------------------------------------------------------------------------
+def _headless(settings: Settings, store: StateStore, *, start_tunnel: bool,
+              auto_stop_seconds: float = 0.0) -> int:
+    runtime = DesktopRuntime(settings, store, start_tunnel=start_tunnel, auto_stop_seconds=auto_stop_seconds)
+
+    def _stop(*_: object) -> None:
+        runtime.request_stop()
+
+    try:
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+    except (ValueError, OSError):  # pragma: no cover - non main thread
+        pass
+    try:
+        asyncio.run(runtime.run())
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        runtime.request_stop()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m src.main_desktop", description="Gemini PC Control 桌面控制台")
+    parser.add_argument("--headless", action="store_true", help="不打开窗口，只跑服务与隧道（用于联调）")
+    parser.add_argument("--no-tunnel", action="store_true", help="本次不启动公网隧道")
+    parser.add_argument("--run-seconds", type=float, default=0.0, help="联调：运行 N 秒后自动干净退出（0=一直运行）")
+    parser.add_argument("--log-level", default="info", help="日志级别")
+    args = parser.parse_args(argv)
+
+    settings = load_settings()
+    log_path = configure_desktop_logging(settings.log_dir, args.log_level)
+    logger.info("桌面启动 | 配置=%s | 日志=%s", settings.public_base_url, log_path)
+    store = StateStore.create(settings.data_dir / "state.json", settings.default_workspaces)
+
+    if args.headless:
+        return _headless(settings, store, start_tunnel=not args.no_tunnel, auto_stop_seconds=args.run_seconds)
+
+    if asyncio.run(focus_existing_instance(settings)):
+        logger.info("检测到已运行的实例，已请求聚焦并退出本进程")
+        return 0
+
+    try:
+        import webview
+    except ImportError as exc:  # pragma: no cover - dependency is locked
+        logger.error("pywebview 不可用: %s", exc)
+        return 2
+
+    runtime = DesktopRuntime(settings, store, start_tunnel=not args.no_tunnel,
+                              auto_stop_seconds=args.run_seconds)
+    window = webview.create_window(
+        WINDOW_TITLE,
+        "http://127.0.0.1:" + str(settings.admin_port) + "/ui",
+        width=1220,
+        height=900,
+        min_size=(980, 700),
+        background_color="#080d16",
+    )
+    runtime.window = window
+    window.events.closed += runtime.request_stop
+    icon_path = resource_path("assets/app.ico")
+    webview.start(
+        _run_runtime,
+        (runtime,),
+        icon=str(icon_path) if icon_path.exists() else None,
+        private_mode=False,
+    )
+    # webview.start() returns as soon as the window closes; the runtime thread
+    # still has to stop the tunnel, kill background tasks and close both
+    # uvicorns. Without this join the process could exit first and leave the
+    # public Funnel running (observed: tunnel still on after closing the window).
+    runtime.request_stop()
+    thread = runtime.thread
+    if thread is not None:
+        thread.join(60)
+        if thread.is_alive():
+            logger.warning("桌面运行时在 60 秒内未完全退出（可能仍在关闭隧道）")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
