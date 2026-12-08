@@ -9,6 +9,7 @@ from ..security.approval import ApprovalQueue
 from ..security.audit import AuditLog
 from ..security.gate import ToolGuard
 from ..security.sandbox import Sandbox
+from ..security.undo import UndoStore
 from .proc import (
     CREATE_NO_WINDOW,
     GIT_BASH_PATH,
@@ -40,6 +41,7 @@ class ToolDeps:
     approvals: ApprovalQueue
     tasks: BackgroundTaskManager
     guard: ToolGuard
+    undo: UndoStore
 
     @classmethod
     def build(cls, settings: Settings, state: StateStore) -> "ToolDeps":
@@ -51,6 +53,7 @@ class ToolDeps:
         )
         tasks = BackgroundTaskManager()
         guard = ToolGuard(settings, state, audit=audit, approvals=approvals)
+        undo = UndoStore(settings.data_dir / "undo")
         return cls(
             settings=settings,
             state=state,
@@ -59,4 +62,5 @@ class ToolDeps:
             approvals=approvals,
             tasks=tasks,
             guard=guard,
+            undo=undo,
         )

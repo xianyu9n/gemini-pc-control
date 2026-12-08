@@ -121,11 +121,18 @@ td.right { text-align:right; }
 
     <section class="card">
       <h2><span class="dot"></span>安全模式（热切换）</h2>
+      <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+        <button id="preset-dev" class="small primary" type="button">开发畅行</button>
+        <button id="preset-mobile" class="small" type="button">手机遥控</button>
+        <button id="preset-strict" class="small" type="button">严格审慎</button>
+      </div>
       <label class="opt"><input type="radio" name="sandbox" value="whitelist"><span>白名单沙盒（推荐）</span></label>
       <label class="opt"><input type="radio" name="sandbox" value="full_disk"><span>全盘访问（仍硬保护凭证与系统目录）</span></label>
       <label class="opt"><input type="radio" name="approval" value="gemini_chat"><span>Gemini 对话内两阶段确认（推荐，常规直批 + 极高危 PIN）</span></label>
       <label class="opt"><input type="radio" name="approval" value="high_risk"><span>高危操作需电脑前弹窗审批</span></label>
       <label class="opt"><input type="radio" name="approval" value="auto"><span>自动执行（出门手机遥控时）</span></label>
+      <div class="row"><span class="k">工作区可逆写免确认</span><span class="v"><label style="display:inline-flex;gap:6px"><input id="chk-rev-auto" type="checkbox"> 写前自动备份</label></span></div>
+      <div class="row"><span class="k">弹窗超时转对话审批</span><span class="v"><label style="display:inline-flex;gap:6px"><input id="chk-timeout-chat" type="checkbox"> 自动无缝降级</label></span></div>
       <div class="row"><span class="k">Shell 引擎</span><span class="v">
         <label style="display:inline-flex;gap:6px;margin-right:10px"><input id="chk-git-bash" type="checkbox"> Git Bash</label>
         <label style="display:inline-flex;gap:6px"><input id="chk-pwsh" type="checkbox"> PowerShell 7</label>
@@ -171,6 +178,20 @@ td.right { text-align:right; }
     </section>
 
     <section class="card span2">
+      <h2><span class="dot"></span>活跃作用域租约与一键撤销快照</h2>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+        <div>
+          <div class="opt-note" style="margin-bottom:6px">生效中的免确认租约（急停可一键清空）</div>
+          <div id="lease-list" class="list"><div class="empty">暂无生效租约</div></div>
+        </div>
+        <div>
+          <div class="opt-note" style="margin-bottom:6px">最近文件修改快照（点击即可回滚）</div>
+          <div id="undo-list" class="list"><div class="empty">暂无快照记录</div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card span2">
       <h2><span class="dot"></span>审计日志（data/audit.jsonl）</h2>
       <div id="audit-list" class="audit"><div class="empty">暂无记录</div></div>
     </section>
@@ -186,7 +207,8 @@ td.right { text-align:right; }
     <pre id="approval-args">-</pre>
     <div class="actions">
       <button class="deny" id="btn-approval-deny">拒绝</button>
-      <button class="approve" id="btn-approval-approve">批准执行</button>
+      <button class="approve" id="btn-approval-approve">仅本次批准</button>
+      <button class="primary" id="btn-approval-lease">15 分钟同类放行</button>
     </div>
   </div>
 </div>
@@ -238,12 +260,17 @@ td.right { text-align:right; }
     refreshTasks();
     refreshAudit();
     refreshApprovals();
+    refreshLeases();
+    refreshUndo();
     bindControls();
     bindStream();
-    setInterval(refreshSystem, 3000);
-    setInterval(refreshTasks, 2000);
-    setInterval(refreshTunnel, 5000);
-    setInterval(function () { text('footer-clock', new Date().toLocaleTimeString()); }, 1000);
+    setInterval(function () { if (!document.hidden) refreshSystem(); }, 3000);
+    setInterval(function () { if (!document.hidden) { refreshTasks(); refreshLeases(); } }, 2500);
+    setInterval(function () { if (!document.hidden) { refreshTunnel(); refreshUndo(); } }, 5000);
+    setInterval(function () { if (!document.hidden) text('footer-clock', new Date().toLocaleTimeString()); }, 1000);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { refreshSystem(); refreshTasks(); refreshLeases(); refreshUndo(); }
+    });
     text('footer-clock', new Date().toLocaleTimeString());
   }
 
@@ -276,6 +303,8 @@ td.right { text-align:right; }
     el('chk-git-bash').checked = shells.indexOf('git_bash') >= 0;
     el('chk-pwsh').checked = shells.indexOf('pwsh') >= 0;
     el('select-shell').value = next.default_shell || 'git_bash';
+    el('chk-rev-auto').checked = Boolean(next.reversible_workspace_auto);
+    el('chk-timeout-chat').checked = next.desktop_timeout_fallback_to_chat !== false;
   }
 
   function renderEmergency(active) {
@@ -362,6 +391,8 @@ td.right { text-align:right; }
     payload.enabled_shells = shells.length ? shells : ['git_bash'];
     var defaultShell = el('select-shell').value;
     payload.default_shell = shells.indexOf(defaultShell) >= 0 ? defaultShell : payload.enabled_shells[0];
+    payload.reversible_workspace_auto = el('chk-rev-auto').checked;
+    payload.desktop_timeout_fallback_to_chat = el('chk-timeout-chat').checked;
     return payload;
   }
 
@@ -432,6 +463,17 @@ td.right { text-align:right; }
     el('chk-git-bash').addEventListener('change', function () { patchState(collectModes(), 'Shell 设置已保存'); });
     el('chk-pwsh').addEventListener('change', function () { patchState(collectModes(), 'Shell 设置已保存'); });
     el('select-shell').addEventListener('change', function () { patchState(collectModes(), '默认 Shell 已保存'); });
+    el('chk-rev-auto').addEventListener('change', function () { patchState(collectModes(), '可逆写入策略已保存'); });
+    el('chk-timeout-chat').addEventListener('change', function () { patchState(collectModes(), '超时降级策略已保存'); });
+    el('preset-dev').addEventListener('click', function () {
+      patchState({ sandbox_mode: 'whitelist', approval_mode: 'gemini_chat', reversible_workspace_auto: true, desktop_timeout_fallback_to_chat: true }, '已切换：开发畅行模式');
+    });
+    el('preset-mobile').addEventListener('click', function () {
+      patchState({ sandbox_mode: 'whitelist', approval_mode: 'gemini_chat', reversible_workspace_auto: false, desktop_timeout_fallback_to_chat: true }, '已切换：手机遥控模式');
+    });
+    el('preset-strict').addEventListener('click', function () {
+      patchState({ sandbox_mode: 'whitelist', approval_mode: 'high_risk', reversible_workspace_auto: false, desktop_timeout_fallback_to_chat: false }, '已切换：严格审慎模式');
+    });
     el('btn-ws-add').addEventListener('click', function () {
       var value = el('ws-input').value.trim();
       if (!value) return;
@@ -441,8 +483,9 @@ td.right { text-align:right; }
       patchState({ workspaces: current }, '已添加工作区').then(function () { el('ws-input').value = ''; });
     });
     el('ws-input').addEventListener('keydown', function (event) { if (event.key === 'Enter') el('btn-ws-add').click(); });
-    el('btn-approval-deny').addEventListener('click', function () { decide(false); });
-    el('btn-approval-approve').addEventListener('click', function () { decide(true); });
+    el('btn-approval-deny').addEventListener('click', function () { decide(false, 0); });
+    el('btn-approval-approve').addEventListener('click', function () { decide(true, 0); });
+    el('btn-approval-lease').addEventListener('click', function () { decide(true, 15); });
   }
 
   // ---------- tunnel ----------
@@ -628,22 +671,100 @@ td.right { text-align:right; }
       state.current = state.pending[0];
     }
     var current = state.current;
+    var isChatProposal = current.mode === 'gemini_chat';
     text('approval-tool', current.tool);
     el('approval-args').textContent = JSON.stringify(current.arguments || {}, null, 2);
-    el('approval-lead').textContent = '云端 Gemini 请求执行「' + current.tool + '」。请在确认参数后批准；' +
-      '批准后本机将立即执行，拒绝则工具返回错误。';
+    el('approval-lead').textContent = isChatProposal
+      ? ('该操作正在 Gemini 对话中等待你确认（' + (current.requires_pin ? '需 PIN' : '对话确认') + '）。你也可以在此直接取消该提案。')
+      : ('云端 Gemini 请求执行「' + current.tool + '」。请在确认参数后批准；批准后本机将立即执行，拒绝则工具返回错误。');
+    el('btn-approval-approve').style.display = isChatProposal ? 'none' : '';
+    el('btn-approval-lease').style.display = isChatProposal ? 'none' : '';
+    el('btn-approval-deny').textContent = isChatProposal ? '取消提案' : '拒绝';
     el('approval-overlay').className = 'overlay show';
   }
 
-  function decide(approved) {
+  function decide(approved, grantLeaseMinutes) {
     var current = state.current;
     if (!current) return;
-    postJson(API + '/approvals/' + current.id, { approved: approved }).then(function () {
+    postJson(API + '/approvals/' + encodeURIComponent(current.id), {
+      approved: approved,
+      grant_lease_minutes: grantLeaseMinutes || 0
+    }).then(function () {
       state.pending = state.pending.filter(function (item) { return item.id !== current.id; });
       state.current = null;
-      toast(approved ? '已批准' : '已拒绝');
+      toast(approved ? (grantLeaseMinutes ? ('已批准并放行同类 ' + grantLeaseMinutes + ' 分钟') : '已批准') : '已拒绝');
       renderApprovals();
+      refreshLeases();
     }).catch(function (err) { toast(err.message); });
+  }
+
+  function refreshLeases() {
+    fetchJson(API + '/leases').then(function (data) {
+      var container = el('lease-list');
+      container.textContent = '';
+      var leases = data.leases || [];
+      if (!leases.length) {
+        var empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '暂无生效租约';
+        container.appendChild(empty);
+        return;
+      }
+      leases.forEach(function (lease) {
+        var row = document.createElement('div');
+        row.className = 'ws-item';
+        var label = document.createElement('span');
+        label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
+        label.title = JSON.stringify(lease);
+        var btn = document.createElement('button');
+        btn.className = 'small ghost';
+        btn.textContent = '撤销';
+        btn.addEventListener('click', function () {
+          postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
+            toast('已撤销租约');
+            refreshLeases();
+          }).catch(function (err) { toast(err.message); });
+        });
+        row.appendChild(label);
+        row.appendChild(btn);
+        container.appendChild(row);
+      });
+    }).catch(function () {});
+  }
+
+  function refreshUndo() {
+    fetchJson(API + '/undo').then(function (data) {
+      var container = el('undo-list');
+      container.textContent = '';
+      var entries = (data.entries || []).slice(0, 8);
+      if (!entries.length) {
+        var empty = document.createElement('div');
+        empty.className = 'empty';
+        empty.textContent = '暂无快照记录';
+        container.appendChild(empty);
+        return;
+      }
+      entries.forEach(function (entry) {
+        var row = document.createElement('div');
+        row.className = 'ws-item';
+        var label = document.createElement('span');
+        label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
+        label.title = entry.path;
+        var btn = document.createElement('button');
+        btn.className = 'small ghost';
+        btn.textContent = '撤销';
+        btn.disabled = Boolean(entry.restored);
+        btn.addEventListener('click', function () {
+          postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
+            toast('已回滚文件修改');
+            refreshUndo();
+          }).catch(function (err) { toast(err.message); });
+        });
+        row.appendChild(label);
+        row.appendChild(btn);
+        container.appendChild(row);
+      });
+    }).catch(function () {});
   }
 
   function handleApprovalEvent(event) {

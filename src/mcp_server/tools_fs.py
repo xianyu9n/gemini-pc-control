@@ -132,16 +132,20 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
         raise ToolError("目标是目录，不能写入: " + str(target))
     if existed and not overwrite:
         raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
+    undo_entry = deps.undo.snapshot_before_write(target, tool="write_file")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
-    return {
+    result = {
         "path": str(target),
         "bytes": len(content.encode("utf-8")),
         "created": not existed,
     }
+    if undo_entry is not None:
+        result["undo_id"] = undo_entry.id
+    return result
 
 
 def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[str, Any]:
@@ -160,16 +164,20 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     if occurrences > 1:
         raise ToolError("old_text 在文件中出现 " + str(occurrences) + " 次，必须唯一才能替换")
     updated = text.replace(old_text, new_text, 1)
+    undo_entry = deps.undo.snapshot_before_write(target, tool="edit_file")
     try:
         target.write_text(updated, encoding="utf-8")
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
-    return {
+    result = {
         "path": str(target),
         "occurrences_before": occurrences,
         "bytes_before": len(raw),
         "bytes_after": len(updated.encode("utf-8")),
     }
+    if undo_entry is not None:
+        result["undo_id"] = undo_entry.id
+    return result
 
 
 def search_files(
@@ -279,7 +287,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         workspaces = [Path(w) for w in deps.state.get("workspaces")]
         if not any(is_within(target, w) for w in workspaces):
             return "critical", "写入工作区白名单外路径，需要 PIN 确认"
-        return "high_risk", "工作区内文件写入"
+        return "reversible_write", "工作区内可逆文件写入（写前自动快照可一键撤销）"
 
     @server.tool(name="write_file")
     async def tool_write_file(path: str, content: str, overwrite: bool = False) -> dict:

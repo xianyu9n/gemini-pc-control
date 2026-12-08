@@ -1,4 +1,6 @@
-"""Human-in-the-loop approval queue: desktop SSE mode + Gemini in-chat 2-phase proposals."""
+"""Human-in-the-loop approval queue: desktop SSE mode, Gemini in-chat 2-phase proposals,
+and fine-grained Scoped Leases with idle TTL.
+"""
 
 from __future__ import annotations
 
@@ -6,17 +8,35 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
 
 from ..oauth.store import AttemptLimiter
+from .sandbox import is_within
 
 logger = logging.getLogger("src.security.approval")
 
 MAX_PREVIEW_CHARS = 400
 MAX_PROPOSAL_PREVIEW_CHARS = 2000
+MAX_ACTIVE_PROPOSALS = 32
+MAX_PROPOSAL_CACHE_BYTES = 32 * 1024 * 1024
+DEFAULT_LEASE_IDLE_SECONDS = 600.0
+
+VALID_LEASE_CAPABILITIES = frozenset({
+    "workspace_write",
+    "dev_commands",
+    "background_tasks",
+    "all_high_risk",
+})
+
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_binary_file"})
+_SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command"})
+_TASK_TOOLS = frozenset({"start_background_task", "stop_background_task"})
 
 
 @dataclass(frozen=True)
@@ -24,6 +44,7 @@ class ApprovalResult:
     approved: bool
     reason: str  # approved | rejected | timeout | cancelled
     approval_id: str
+    grant_lease_minutes: int = 0
 
 
 @dataclass
@@ -33,7 +54,7 @@ class PendingApproval:
     arguments: dict[str, Any]
     created_at: float
     expires_at: float
-    future: asyncio.Future[bool] = field(repr=False)
+    future: asyncio.Future[tuple[bool, int]] = field(repr=False)
 
     def public_view(self) -> dict[str, Any]:
         return {
@@ -42,6 +63,7 @@ class PendingApproval:
             "arguments": self.arguments,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
+            "mode": "desktop",
         }
 
 
@@ -60,6 +82,9 @@ class PendingProposal:
     created_at: float
     expires_at: float
     action: Callable[[], Awaitable[Any]] = field(repr=False)
+    client_id: str | None = None
+    from_desktop_timeout: bool = False
+    estimated_bytes: int = 0
 
     def is_expired(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -79,9 +104,122 @@ class PendingProposal:
         }
 
 
+@dataclass
+class ScopedLease:
+    """Least-privilege temporary authorization bound to workspaces, capabilities, and idle TTL."""
+
+    lease_id: str
+    workspaces: tuple[str, ...]
+    capabilities: frozenset[str]
+    command_prefixes: frozenset[str]
+    created_at: float
+    expires_at: float
+    idle_timeout_sec: float
+    last_used_at: float
+    client_id: str | None = None
+    summary: str = ""
+
+    def is_active(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        if now >= self.expires_at:
+            return False
+        if self.idle_timeout_sec > 0 and (now - self.last_used_at) >= self.idle_timeout_sec:
+            return False
+        return True
+
+    def matches(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        if not self.is_active(now):
+            return False
+        # Client isolation: if lease is bound to a client_id, require match
+        if self.client_id and client_id and self.client_id != client_id:
+            return False
+        # Capability check
+        if "all_high_risk" not in self.capabilities:
+            if tool in _WRITE_TOOLS and "workspace_write" not in self.capabilities:
+                return False
+            elif tool in _SHELL_TOOLS and "dev_commands" not in self.capabilities:
+                return False
+            elif tool in _TASK_TOOLS and "background_tasks" not in self.capabilities:
+                return False
+            elif tool not in (_WRITE_TOOLS | _SHELL_TOOLS | _TASK_TOOLS):
+                return False
+        # Command prefix check (if restricted)
+        if self.command_prefixes and tool in (_SHELL_TOOLS | {"start_background_task"}):
+            cmd_text = str(arguments.get("command") or "").strip()
+            first = cmd_text.split(None, 1)[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() if cmd_text else ""
+            if first.endswith(".exe"):
+                first = first[:-4]
+            if first not in self.command_prefixes:
+                return False
+        # Workspace scope check (if restricted)
+        if self.workspaces:
+            target_path = arguments.get("path") or arguments.get("dest_path") or arguments.get("cwd")
+            if target_path:
+                try:
+                    resolved = Path(os.path.realpath(os.path.expanduser(str(target_path).strip())))
+                except OSError:
+                    return False
+                if not any(is_within(resolved, ws) for ws in self.workspaces):
+                    return False
+        return True
+
+    def touch(self, now: float | None = None) -> None:
+        self.last_used_at = time.time() if now is None else now
+
+    def public_view(self, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        hard_rem = max(0, int(self.expires_at - now))
+        idle_rem = max(0, int(self.idle_timeout_sec - (now - self.last_used_at))) if self.idle_timeout_sec > 0 else hard_rem
+        return {
+            "lease_id": self.lease_id,
+            "workspaces": list(self.workspaces),
+            "capabilities": sorted(self.capabilities),
+            "command_prefixes": sorted(self.command_prefixes),
+            "remaining_sec": min(hard_rem, idle_rem),
+            "hard_remaining_sec": hard_rem,
+            "summary": self.summary,
+        }
+
+
+def _estimate_arguments_bytes(arguments: Mapping[str, Any]) -> int:
+    total = 0
+    for key, value in arguments.items():
+        total += len(str(key))
+        if isinstance(value, (str, bytes, bytearray)):
+            total += len(value)
+        else:
+            total += 64
+    return total
+
+
 def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
-    encoded = json.dumps({"tool": tool, "arguments": dict(arguments)}, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    """Compute canonical SHA-256 incrementally without duplicating giant string payloads."""
+    digest = hashlib.sha256()
+    digest.update(tool.encode("utf-8"))
+    digest.update(b"\x00")
+    for key in sorted(arguments.keys(), key=str):
+        digest.update(str(key).encode("utf-8"))
+        digest.update(b"=")
+        val = arguments[key]
+        if isinstance(val, str):
+            digest.update(b"s:")
+            digest.update(val.encode("utf-8", errors="surrogatepass"))
+        elif isinstance(val, (bytes, bytearray)):
+            digest.update(b"b:")
+            digest.update(val)
+        else:
+            encoded = json.dumps(val, sort_keys=True, ensure_ascii=False, default=str)
+            digest.update(b"j:")
+            digest.update(encoded.encode("utf-8"))
+        digest.update(b"\x1e")
+    return digest.hexdigest()
 
 
 def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVIEW_CHARS) -> dict[str, Any]:
@@ -92,24 +230,25 @@ def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVI
         if any(token in name.lower() for token in ("password", "secret", "token", "key", "pin")):
             redacted[name] = "[已隐藏]"
             continue
-        text = str(value)
-        if len(text) > max_chars:
-            text = text[:max_chars] + "…(" + str(len(str(value))) + " 字符)"
+        text = value if isinstance(value, str) else str(value)
+        total_len = len(text)
+        if total_len > max_chars:
+            text = text[:max_chars] + "…(" + str(total_len) + " 字符)"
         redacted[name] = text
     return redacted
 
 
 class ApprovalQueue:
-    """In-memory, single-owner approval queue supporting both desktop modal & in-chat 2-phase proposals."""
+    """In-memory, single-owner approval queue supporting desktop modals, chat proposals, and scoped leases."""
 
     def __init__(self, *, timeout_seconds: float = 90.0, proposal_ttl_seconds: float = 180.0) -> None:
         self.timeout_seconds = timeout_seconds
         self.proposal_ttl_seconds = proposal_ttl_seconds
         self._pending: dict[str, PendingApproval] = {}
         self._proposals: dict[str, PendingProposal] = {}
+        self._leases: dict[str, ScopedLease] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._closed = False
-        self._session_lease_until: float = 0.0
         self.pin_limiter = AttemptLimiter(
             max_failures=5,
             lock_seconds=300.0,
@@ -147,7 +286,7 @@ class ApprovalQueue:
         approval_id = uuid.uuid4().hex
         now = time.time()
         timeout = self.timeout_seconds if timeout is None else timeout
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[tuple[bool, int]] = asyncio.get_running_loop().create_future()
         pending = PendingApproval(
             id=approval_id,
             tool=tool,
@@ -159,8 +298,9 @@ class ApprovalQueue:
         self._pending[approval_id] = pending
         self._notify({"type": "approval_request", "approval": pending.public_view()})
         logger.info("等待主人审批: %s (%s)", tool, approval_id[:8])
+        grant_lease_minutes = 0
         try:
-            approved = await asyncio.wait_for(future, timeout=timeout)
+            approved, grant_lease_minutes = await asyncio.wait_for(future, timeout=timeout)
             reason = "approved" if approved else "rejected"
         except asyncio.TimeoutError:
             approved = False
@@ -180,14 +320,20 @@ class ApprovalQueue:
             "approved": approved,
             "reason": reason,
         })
-        return ApprovalResult(approved=approved, reason=reason, approval_id=approval_id)
+        return ApprovalResult(
+            approved=approved,
+            reason=reason,
+            approval_id=approval_id,
+            grant_lease_minutes=grant_lease_minutes,
+        )
 
-    def resolve(self, approval_id: str, approved: bool) -> bool:
+    def resolve(self, approval_id: str, approved: bool, *, grant_lease_minutes: int = 0) -> bool:
         pending = self._pending.get(approval_id)
         if pending is not None and not pending.future.done():
-            pending.future.set_result(bool(approved))
+            minutes = max(0, min(int(grant_lease_minutes), 60)) if approved else 0
+            pending.future.set_result((bool(approved), minutes))
             return True
-        # Also allow desktop panel to reject a pending chat proposal if desired
+        # Desktop panel can reject a pending chat proposal if desired
         proposal = self._proposals.get(approval_id)
         if proposal is not None and not approved:
             self.reject_proposal(approval_id)
@@ -215,14 +361,18 @@ class ApprovalQueue:
         reason: str,
         action: Callable[[], Awaitable[Any]],
         ttl: float | None = None,
+        client_id: str | None = None,
+        from_desktop_timeout: bool = False,
     ) -> PendingProposal:
         if self._closed:
             raise RuntimeError("审批队列已关闭")
         now = time.time()
         self._prune_proposals(now)
-        ttl_sec = self.proposal_ttl_seconds if ttl is None else ttl
-        proposal_id = "apr_" + uuid.uuid4().hex[:12]
         args_dict = dict(arguments)
+        est_bytes = _estimate_arguments_bytes(args_dict)
+        self._enforce_proposal_bounds(est_bytes)
+        ttl_sec = self.proposal_ttl_seconds if ttl is None else ttl
+        proposal_id = "apr_" + secrets.token_urlsafe(16)
         proposal = PendingProposal(
             id=proposal_id,
             tool=tool,
@@ -235,11 +385,24 @@ class ApprovalQueue:
             created_at=now,
             expires_at=now + ttl_sec,
             action=action,
+            client_id=client_id,
+            from_desktop_timeout=from_desktop_timeout,
+            estimated_bytes=est_bytes,
         )
         self._proposals[proposal_id] = proposal
         self._notify({"type": "proposal_created", "approval": proposal.public_view()})
         logger.info("已生成对话内待确认提案: %s (%s, requires_pin=%s)", tool, proposal_id, requires_pin)
         return proposal
+
+    def _enforce_proposal_bounds(self, incoming_bytes: int) -> None:
+        while len(self._proposals) >= MAX_ACTIVE_PROPOSALS:
+            oldest_key = next(iter(self._proposals))
+            del self._proposals[oldest_key]
+        total = sum(p.estimated_bytes for p in self._proposals.values()) + incoming_bytes
+        while total > MAX_PROPOSAL_CACHE_BYTES and self._proposals:
+            oldest_key = next(iter(self._proposals))
+            removed = self._proposals.pop(oldest_key)
+            total -= removed.estimated_bytes
 
     def get_proposal(self, proposal_id: str) -> PendingProposal | None:
         self._prune_proposals()
@@ -275,33 +438,118 @@ class ApprovalQueue:
             if item.is_expired(now):
                 del self._proposals[key]
 
-    # -- session lease (batch approval for high_risk in gemini_chat) -------
-    def grant_session_lease(self, minutes: int) -> float:
+    # -- scoped leases (least-privilege batch authorization) ---------------
+    def grant_scoped_lease(
+        self,
+        *,
+        minutes: int,
+        workspaces: list[str] | tuple[str, ...] = (),
+        capabilities: set[str] | frozenset[str] | list[str] = ("all_high_risk",),
+        command_prefixes: set[str] | frozenset[str] | list[str] = (),
+        idle_timeout_sec: float = DEFAULT_LEASE_IDLE_SECONDS,
+        client_id: str | None = None,
+        summary: str = "",
+    ) -> ScopedLease:
+        now = time.time()
+        self._prune_leases(now)
         clamped = max(1, min(int(minutes), 60))
-        until = time.time() + clamped * 60.0
-        self._session_lease_until = max(self._session_lease_until, until)
-        logger.info("已开启常规操作对话租约放行: %s 分钟", clamped)
-        return self._session_lease_until
+        norm_caps = frozenset(c for c in capabilities if c in VALID_LEASE_CAPABILITIES) or frozenset({"all_high_risk"})
+        norm_ws = tuple(str(Path(os.path.realpath(os.path.expanduser(str(w))))) for w in workspaces if str(w).strip())
+        norm_cmds = frozenset(str(c).strip().lower() for c in command_prefixes if str(c).strip())
+        lease = ScopedLease(
+            lease_id="lse_" + secrets.token_hex(6),
+            workspaces=norm_ws,
+            capabilities=norm_caps,
+            command_prefixes=norm_cmds,
+            created_at=now,
+            expires_at=now + clamped * 60.0,
+            idle_timeout_sec=max(60.0, min(float(idle_timeout_sec), clamped * 60.0)),
+            last_used_at=now,
+            client_id=client_id,
+            summary=summary or f"{clamped} 分钟作用域租约",
+        )
+        self._leases[lease.lease_id] = lease
+        self._notify({"type": "lease_updated", "leases": self.list_leases(now)})
+        logger.info(
+            "已签发作用域租约 %s: %s 分钟 caps=%s workspaces=%s",
+            lease.lease_id, clamped, sorted(norm_caps), norm_ws or ("*",),
+        )
+        return lease
+
+    def match_lease(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+        now: float | None = None,
+    ) -> ScopedLease | None:
+        now = time.time() if now is None else now
+        self._prune_leases(now)
+        for lease in self._leases.values():
+            if lease.matches(tool, arguments, client_id=client_id, now=now):
+                lease.touch(now)
+                return lease
+        return None
+
+    def list_leases(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        self._prune_leases(now)
+        return [lease.public_view(now) for lease in self._leases.values()]
+
+    def revoke_lease(self, lease_id: str) -> bool:
+        removed = self._leases.pop(lease_id, None)
+        if removed is not None:
+            self._notify({"type": "lease_updated", "leases": self.list_leases()})
+            logger.info("已撤销作用域租约 %s", lease_id)
+            return True
+        return False
+
+    def revoke_all_leases(self) -> int:
+        count = len(self._leases)
+        if count:
+            self._leases.clear()
+            self._notify({"type": "lease_updated", "leases": []})
+            logger.info("已撤销全部作用域租约 (%s 条)", count)
+        return count
+
+    def _prune_leases(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        for key, lease in list(self._leases.items()):
+            if not lease.is_active(now):
+                del self._leases[key]
+
+    # -- backward-compatible session lease helpers -------------------------
+    def grant_session_lease(self, minutes: int, *, client_id: str | None = None) -> float:
+        lease = self.grant_scoped_lease(
+            minutes=minutes,
+            capabilities=("all_high_risk",),
+            client_id=client_id,
+            summary=f"{minutes} 分钟常规操作会话租约",
+        )
+        return lease.expires_at
 
     def has_session_lease(self, now: float | None = None) -> bool:
         now = time.time() if now is None else now
-        return now < self._session_lease_until
+        self._prune_leases(now)
+        return bool(self._leases)
 
     def session_lease_remaining(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
-        return max(0, int(self._session_lease_until - now))
+        self._prune_leases(now)
+        if not self._leases:
+            return 0
+        return max(lease.public_view(now)["remaining_sec"] for lease in self._leases.values())
 
     def revoke_session_lease(self) -> None:
-        if self._session_lease_until > 0:
-            self._session_lease_until = 0.0
-            logger.info("已撤销常规操作对话租约")
+        self.revoke_all_leases()
 
     async def aclose(self, reason: str = "cancelled") -> None:
         self._closed = True
-        self._session_lease_until = 0.0
+        self._leases.clear()
         for pending in list(self._pending.values()):
             if not pending.future.done():
-                pending.future.set_result(False)
+                pending.future.set_result((False, 0))
         self._pending.clear()
         self._proposals.clear()
         self._notify({"type": "approval_cleared", "reason": reason})

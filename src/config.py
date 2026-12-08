@@ -228,7 +228,7 @@ class Settings(BaseModel):
     owner_approval_password: SecretStr = SecretStr("")
     oauth_signing_secret: SecretStr = SecretStr("")
     approval_pin: SecretStr = SecretStr("")
-    admin_token: str = Field(default_factory=lambda: secrets.token_urlsafe(24))
+    admin_token: SecretStr = Field(default_factory=lambda: SecretStr(secrets.token_urlsafe(24)))
     static_client_id: str = ""
     static_client_secret: SecretStr | None = None
     static_client_redirect_uris: list[str] = Field(default_factory=list)
@@ -355,6 +355,10 @@ class Settings(BaseModel):
         return self.approval_pin.get_secret_value()
 
     @property
+    def admin_token_value(self) -> str:
+        return self.admin_token.get_secret_value()
+
+    @property
     def static_client_secret_value(self) -> str:
         return self.static_client_secret.get_secret_value() if self.static_client_secret else ""
 
@@ -476,6 +480,8 @@ class RuntimeState(BaseModel):
     enabled_shells: list[ShellName] = Field(default_factory=lambda: ["git_bash", "pwsh"])
     default_shell: ShellName = "git_bash"
     tool_switches: dict[str, bool] = Field(default_factory=default_tool_switches)
+    reversible_workspace_auto: bool = False
+    desktop_timeout_fallback_to_chat: bool = True
 
     @field_validator("workspaces")
     @classmethod
@@ -546,18 +552,23 @@ class StateStore:
     def create(cls, path: Path | str, workspaces: list[str] | None = None) -> "StateStore":
         path = Path(path)
         raw: Mapping[str, Any] | None = None
+        corrupted = False
         if path.exists():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
-                logger.warning("state.json 损坏（%s），已备份并重建", exc)
+                logger.warning("state.json 损坏（%s），已备份并启用急停保护重建", exc)
+                corrupted = True
                 backup = path.with_suffix(".corrupt-%s.json" % datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S"))
                 try:
                     path.replace(backup)
                 except OSError:  # pragma: no cover - best effort
                     pass
                 raw = None
-        return cls(path, RuntimeState.from_partial(raw, workspaces=workspaces))
+        state = RuntimeState.from_partial(raw, workspaces=workspaces)
+        if corrupted:
+            state = state.model_copy(update={"emergency_stop": True})
+        return cls(path, state)
 
     # -- accessors ---------------------------------------------------------
     @property

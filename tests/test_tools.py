@@ -136,8 +136,8 @@ async def test_tools_list_returns_exactly_16(mcp: McpEnv) -> None:
     payload = await rpc(mcp, "tools/list")
     tools = payload["result"]["tools"]
     names = {tool["name"] for tool in tools}
-    assert names == (EXPECTED_TOOLS | {"confirm_pending_action"})
-    assert len(tools) == 17
+    assert names == (EXPECTED_TOOLS | {"confirm_pending_action", "request_work_lease"})
+    assert len(tools) == 18
     for tool in tools:
         assert tool["description"]
         assert "inputSchema" in tool
@@ -523,11 +523,20 @@ async def test_gemini_chat_session_lease_allows_high_risk_but_still_requires_pin
     first = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(f1), "content": "one"})))
     assert first["status"] == "approval_required"
 
-    # Approve first and grant a 15-minute session lease for routine high_risk ops
-    confirmed = await call_tool(
+    # Attempting to grant a session lease WITHOUT PIN MUST be rejected
+    no_pin = await call_tool(
         mcp,
         "confirm_pending_action",
         {"approval_id": first["approval_id"], "allow_session_minutes": 15},
+    )
+    assert no_pin["isError"] is True
+    assert not f1.exists()
+
+    # Approve first and grant a 15-minute scoped lease with valid PIN
+    confirmed = await call_tool(
+        mcp,
+        "confirm_pending_action",
+        {"approval_id": first["approval_id"], "pin": "2580", "allow_session_minutes": 15},
     )
     assert confirmed["isError"] is False
     assert f1.read_text(encoding="utf-8") == "one"

@@ -85,6 +85,6 @@ async def admin_client(settings: Settings, store: StateStore) -> AsyncIterator[h
     async with asgi_client(
         admin_app,
         "http://127.0.0.1:" + str(settings.admin_port),
-        headers={"X-Admin-Token": settings.admin_token},
+        headers={"X-Admin-Token": settings.admin_token_value},
     ) as client:
         yield client

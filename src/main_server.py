@@ -107,7 +107,7 @@ class AdminHostGuard:
             "::1",
         }
         self.allowed_origins = settings.admin_allowed_origins()
-        self.admin_token = settings.admin_token
+        self.admin_token = settings.admin_token_value
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -205,7 +205,7 @@ async def _ui(request: Request) -> Response:
     settings: Settings = request.app.state.settings
     response.set_cookie(
         "admin_token",
-        settings.admin_token,
+        settings.admin_token_value,
         httponly=True,
         samesite="strict",
         path="/",

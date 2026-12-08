@@ -86,11 +86,45 @@ def build_admin_routes(
         except ValueError as exc:
             return _json({"detail": str(exc)}, 400)
         approved = bool(payload.get("approved", False))
-        resolved = deps.approvals.resolve(approval_id, approved)
+        try:
+            grant_lease_minutes = int(payload.get("grant_lease_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            grant_lease_minutes = 0
+        resolved = deps.approvals.resolve(
+            approval_id,
+            approved,
+            grant_lease_minutes=grant_lease_minutes,
+        )
         if not resolved:
             return _json({"detail": "审批请求不存在或已处理"}, 404)
-        logger.info("面板已处理审批 %s -> %s", approval_id[:8], approved)
-        return _json({"ok": True, "approved": approved})
+        logger.info("面板已处理审批 %s -> %s (lease=%sm)", approval_id[:8], approved, grant_lease_minutes)
+        return _json({"ok": True, "approved": approved, "grant_lease_minutes": grant_lease_minutes})
+
+    # -- leases & undo -----------------------------------------------------
+    async def list_leases(request: Request) -> JSONResponse:
+        return _json({"leases": deps.approvals.list_leases()})
+
+    async def revoke_lease(request: Request) -> JSONResponse:
+        lease_id = request.path_params["lease_id"]
+        ok = deps.approvals.revoke_lease(lease_id)
+        if not ok:
+            return _json({"detail": "租约不存在或已过期"}, 404)
+        deps.audit.record("lease_revoke", detail={"lease_id": lease_id})
+        return _json({"ok": True, "lease_id": lease_id})
+
+    async def list_undo(request: Request) -> JSONResponse:
+        return _json({"entries": deps.undo.list_entries(30)})
+
+    async def restore_undo(request: Request) -> JSONResponse:
+        entry_id = request.path_params["entry_id"]
+        try:
+            result = await asyncio.to_thread(deps.undo.restore, entry_id, deps.sandbox)
+        except KeyError as exc:
+            return _json({"detail": str(exc)}, 404)
+        except Exception as exc:  # noqa: BLE001
+            return _json({"detail": "撤销失败: " + str(exc)}, 400)
+        deps.audit.record("undo_restore", ok=True, detail=result)
+        return _json(result)
 
     # -- audit -------------------------------------------------------------
     async def audit_tail(request: Request) -> JSONResponse:
@@ -163,10 +197,16 @@ def build_admin_routes(
         queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=200)
 
         def push(kind: str) -> Callable[[dict[str, Any]], None]:
+            def _try_put(item: tuple[str, dict[str, Any]]) -> None:
+                try:
+                    queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    pass
+
             def _callback(payload: dict[str, Any]) -> None:
                 try:
-                    loop.call_soon_threadsafe(queue.put_nowait, (kind, payload))
-                except (asyncio.QueueFull, RuntimeError):
+                    loop.call_soon_threadsafe(_try_put, (kind, payload))
+                except RuntimeError:
                     pass
             return _callback
 
@@ -208,6 +248,10 @@ def build_admin_routes(
         Route("/api/emergency-stop", emergency_stop, methods=["POST"], max_body_size=8192),
         Route("/api/approvals", list_approvals, methods=["GET"]),
         Route("/api/approvals/{approval_id}", resolve_approval, methods=["POST"], max_body_size=8192),
+        Route("/api/leases", list_leases, methods=["GET"]),
+        Route("/api/leases/{lease_id}/revoke", revoke_lease, methods=["POST"]),
+        Route("/api/undo", list_undo, methods=["GET"]),
+        Route("/api/undo/{entry_id}", restore_undo, methods=["POST"]),
         Route("/api/audit", audit_tail, methods=["GET"]),
         Route("/api/system", system_status, methods=["GET"]),
         Route("/api/tasks", tasks, methods=["GET"]),

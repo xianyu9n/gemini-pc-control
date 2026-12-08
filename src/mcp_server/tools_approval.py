@@ -1,4 +1,4 @@
-"""MCP tool for two-phase in-chat confirmation (gemini_chat approval mode)."""
+"""MCP tools for two-phase in-chat confirmation and upfront Scoped Work Leases."""
 
 from __future__ import annotations
 
@@ -10,12 +10,37 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ..security.approval import canonical_payload_hash, redact_arguments
+from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
 from .common import ToolDeps
 
 logger = logging.getLogger("src.mcp.approval")
+
+
+def _verify_pin(deps: ToolDeps, *, pin: str | None, tool: str, approval_id: str,
+                arguments: dict[str, Any], client_id: str | None, subject: str | None) -> None:
+    limiter_key = client_id or "chat"
+    remaining = deps.approvals.pin_limiter.remaining_lock(limiter_key)
+    if remaining > 0:
+        raise ToolError(f"PIN 连续输入错误次数过多，已锁定 {int(remaining)} 秒")
+    expected_pin = deps.settings.approval_pin_value
+    provided_pin = (pin or "").strip()
+    if not expected_pin or not hmac.compare_digest(provided_pin, expected_pin):
+        lock_for = deps.approvals.pin_limiter.record_failure(limiter_key)
+        deps.audit.approval(
+            tool=tool,
+            ok=False,
+            approval="pin_failed",
+            arguments=redact_arguments(arguments),
+            client_id=client_id,
+            subject=subject,
+            detail={"approval_id": approval_id, "locked_sec": lock_for},
+        )
+        if lock_for > 0:
+            raise ToolError(f"PIN 不正确，已锁定 {int(lock_for)} 秒")
+        raise ToolError("审批 PIN 不正确，请向用户重新确认 PIN")
+    deps.approvals.pin_limiter.record_success(limiter_key)
 
 
 async def confirm_pending_action(
@@ -37,6 +62,14 @@ async def confirm_pending_action(
     if proposal is None:
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
 
+    # Enforce approval mode boundary (unless proposal came from desktop timeout fallback)
+    if snapshot["approval_mode"] != "gemini_chat" and not proposal.from_desktop_timeout:
+        raise ToolError("当前不是对话内确认模式，无法通过 confirm_pending_action 执行")
+
+    # Enforce client ownership isolation
+    if proposal.client_id and client_id and proposal.client_id != client_id:
+        raise ToolError("无权确认其他客户端发起的待确认提案")
+
     if not approved:
         deps.approvals.reject_proposal(approval_id)
         deps.audit.approval(
@@ -50,34 +83,24 @@ async def confirm_pending_action(
         )
         return {"status": "rejected", "approval_id": approval_id, "tool": proposal.tool}
 
-    if proposal.requires_pin:
-        limiter_key = client_id or "chat"
-        remaining = deps.approvals.pin_limiter.remaining_lock(limiter_key)
-        if remaining > 0:
-            raise ToolError(f"PIN 连续输入错误次数过多，已锁定 {int(remaining)} 秒")
-        expected_pin = deps.settings.approval_pin_value
-        provided_pin = (pin or "").strip()
-        if not expected_pin or not hmac.compare_digest(provided_pin, expected_pin):
-            lock_for = deps.approvals.pin_limiter.record_failure(limiter_key)
-            deps.audit.approval(
-                tool=proposal.tool,
-                ok=False,
-                approval="pin_failed",
-                arguments=redact_arguments(proposal.arguments),
-                client_id=client_id,
-                subject=subject,
-                detail={"approval_id": approval_id, "locked_sec": lock_for},
-            )
-            if lock_for > 0:
-                raise ToolError(f"PIN 不正确，已锁定 {int(lock_for)} 秒")
-            raise ToolError("审批 PIN 不正确，请向用户重新确认 PIN")
-        deps.approvals.pin_limiter.record_success(limiter_key)
+    # PIN is mandatory for critical proposals AND whenever granting a session/scoped lease
+    needs_pin = proposal.requires_pin or allow_session_minutes > 0
+    if needs_pin:
+        _verify_pin(
+            deps,
+            pin=pin,
+            tool=proposal.tool,
+            approval_id=approval_id,
+            arguments=proposal.arguments,
+            client_id=client_id,
+            subject=subject,
+        )
 
     # Re-verify emergency_stop & tool switch right before execution
     latest = deps.state.snapshot()
     if latest["emergency_stop"]:
         raise ToolError("Emergency stop is active")
-    if not latest["tool_switches"].get(proposal.tool, True):
+    if proposal.tool != "request_work_lease" and not latest["tool_switches"].get(proposal.tool, True):
         raise ToolError("工具已在桌面面板关闭: " + proposal.tool)
 
     # Verify payload integrity
@@ -90,8 +113,16 @@ async def confirm_pending_action(
     if popped is None:
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
 
+    granted_lease_id: str | None = None
     if allow_session_minutes > 0:
-        deps.approvals.grant_session_lease(allow_session_minutes)
+        lease = deps.approvals.grant_scoped_lease(
+            minutes=allow_session_minutes,
+            workspaces=latest.get("workspaces") or [],
+            capabilities=("all_high_risk",),
+            client_id=client_id,
+            summary=f"对话内 PIN 授权 {allow_session_minutes} 分钟常规工作区租约",
+        )
+        granted_lease_id = lease.lease_id
 
     deps.audit.approval(
         tool=popped.tool,
@@ -102,8 +133,9 @@ async def confirm_pending_action(
         subject=subject,
         detail={
             "approval_id": approval_id,
-            "requires_pin": popped.requires_pin,
+            "requires_pin": needs_pin,
             "allow_session_minutes": allow_session_minutes if allow_session_minutes > 0 else None,
+            "lease_id": granted_lease_id,
         },
     )
 
@@ -160,6 +192,87 @@ async def confirm_pending_action(
     return result
 
 
+async def request_work_lease(
+    deps: ToolDeps,
+    workspace: str | None = None,
+    capabilities: list[str] | None = None,
+    minutes: int = 20,
+    command_prefixes: list[str] | None = None,
+    summary: str = "",
+) -> dict[str, Any]:
+    """Request an upfront least-privilege Scoped Lease (confirmed with 1 PIN)."""
+    client_id, subject = _current_client()
+    snapshot = deps.state.snapshot()
+    if snapshot["emergency_stop"]:
+        raise ToolError("Emergency stop is active")
+
+    clamped_minutes = max(1, min(int(minutes), 60))
+    target_workspaces: list[str] = []
+    if workspace:
+        resolved = deps.sandbox.check_write(workspace)
+        target_workspaces = [str(resolved)]
+    else:
+        target_workspaces = list(snapshot.get("workspaces") or [])
+
+    raw_caps = capabilities or ["workspace_write", "dev_commands"]
+    valid_caps = [c for c in raw_caps if c in VALID_LEASE_CAPABILITIES]
+    if not valid_caps:
+        raise ToolError("capabilities 无效，可选: " + ", ".join(sorted(VALID_LEASE_CAPABILITIES)))
+
+    prefixes = [p.strip().lower() for p in (command_prefixes or []) if p and p.strip()]
+    lease_args = {
+        "workspaces": target_workspaces,
+        "capabilities": valid_caps,
+        "minutes": clamped_minutes,
+        "command_prefixes": prefixes,
+        "summary": summary or f"申请 {clamped_minutes} 分钟工作区开发租约",
+    }
+
+    async def _grant() -> dict[str, Any]:
+        lease = deps.approvals.grant_scoped_lease(
+            minutes=clamped_minutes,
+            workspaces=target_workspaces,
+            capabilities=valid_caps,
+            command_prefixes=prefixes,
+            client_id=client_id,
+            summary=lease_args["summary"],
+        )
+        return {"status": "lease_granted", "lease": lease.public_view()}
+
+    if snapshot["approval_mode"] == "auto":
+        return await _grant()
+
+    proposal = deps.approvals.create_proposal(
+        "request_work_lease",
+        lease_args,
+        risk_level="critical",
+        requires_pin=True,
+        reason="签发作用域免确认租约需验证 1 次审批 PIN（极高危操作仍始终需 PIN）",
+        action=_grant,
+        client_id=client_id,
+    )
+    deps.audit.approval(
+        tool="request_work_lease",
+        ok=None,
+        approval="pending_in_chat",
+        arguments=redact_arguments(lease_args),
+        client_id=client_id,
+        subject=subject,
+        detail={"approval_id": proposal.id, "requires_pin": True},
+    )
+    return {
+        "status": "approval_required",
+        "approval_id": proposal.id,
+        "tool": "request_work_lease",
+        "risk_level": "critical",
+        "requires_pin": True,
+        "reason": proposal.reason,
+        "expires_in_sec": int(max(1, proposal.expires_at - time.time())),
+        "arguments_preview": proposal.preview_arguments,
+        "instruction": "请向用户展示本次任务的权限范围与时长，请用户回复 1 次审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 签发租约；签发后范围内的常规读写与命令将自动放行，极高危操作仍需 PIN。",
+    }
+
+
 def register(server: MCPServer, deps: ToolDeps) -> None:
     @server.tool(name="confirm_pending_action")
     async def tool_confirm_pending_action(
@@ -168,11 +281,29 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         pin: str | None = None,
         allow_session_minutes: int = 0,
     ) -> Any:
-        """在 gemini_chat 模式下确认或拒绝待执行提案；极高危提案需用户提供审批 PIN。仅当用户明确要求连续免确认时可设 allow_session_minutes（1-60）自动放行后续常规工作区变更（极高危操作仍需 PIN）。"""
+        """在 gemini_chat 模式下确认或拒绝待执行提案；极高危提案或申请 allow_session_minutes（1-60）作用域租约时需用户提供审批 PIN。"""
         return await confirm_pending_action(
             deps,
             approval_id,
             approved=approved,
             pin=pin,
             allow_session_minutes=allow_session_minutes,
+        )
+
+    @server.tool(name="request_work_lease")
+    async def tool_request_work_lease(
+        workspace: str | None = None,
+        capabilities: list[str] | None = None,
+        minutes: int = 20,
+        command_prefixes: list[str] | None = None,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """多步骤任务开始前一次性申请限定工作区与能力的免确认租约（需 1 次 PIN 批准，极高危操作仍始终需 PIN）。"""
+        return await request_work_lease(
+            deps,
+            workspace=workspace,
+            capabilities=capabilities,
+            minutes=minutes,
+            command_prefixes=command_prefixes,
+            summary=summary,
         )

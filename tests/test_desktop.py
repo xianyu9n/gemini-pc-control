@@ -89,7 +89,7 @@ async def desktop(settings: Settings, store: StateStore) -> AsyncIterator[Deskto
     public = httpx.AsyncClient(base_url=settings.public_base_url, timeout=30.0, trust_env=False)
     admin = httpx.AsyncClient(
         base_url="http://127.0.0.1:" + str(settings.admin_port),
-        headers={"X-Admin-Token": settings.admin_token},
+        headers={"X-Admin-Token": settings.admin_token_value},
         timeout=15.0,
         trust_env=False,
     )
@@ -309,7 +309,7 @@ async def test_sse_stream_delivers_state_change(desktop: DesktopEnv) -> None:
 
     async with httpx.AsyncClient(
         base_url=desktop.admin_url(),
-        headers={"X-Admin-Token": desktop.settings.admin_token},
+        headers={"X-Admin-Token": desktop.settings.admin_token_value},
         timeout=httpx.Timeout(10.0, read=10.0),
         trust_env=False,
     ) as stream_client:
@@ -391,7 +391,7 @@ async def test_sse_stream_delivers_approval_request(desktop: DesktopEnv) -> None
 
     async with httpx.AsyncClient(
         base_url=desktop.admin_url(),
-        headers={"X-Admin-Token": desktop.settings.admin_token},
+        headers={"X-Admin-Token": desktop.settings.admin_token_value},
         timeout=httpx.Timeout(10.0, read=10.0),
         trust_env=False,
     ) as stream_client:
