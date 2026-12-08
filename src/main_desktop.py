@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import ctypes
 import logging
+import logging.handlers
 import os
 import signal
 import sys
@@ -129,22 +130,28 @@ def configure_desktop_logging(log_dir: Path, level: str = "INFO") -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / LOG_FILENAME
     had_console = sys.stderr is not None
-    if sys.stdout is None:
-        sys.stdout = open(log_path, "a", encoding="utf-8", buffering=1)
-    if sys.stderr is None:
-        sys.stderr = open(log_path, "a", encoding="utf-8", buffering=1)
 
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     for handler in list(root.handlers):
         root.removeHandler(handler)
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S")
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler = logging.handlers.RotatingFileHandler(
+        log_path,
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
-    # In a windowed (pythonw / PyInstaller console=False) run we replaced stderr
-    # with the log file above; adding a stream handler as well would double every line.
-    if had_console and sys.stderr is not None:
+    if not had_console:
+        # Share a single append handle for redirected stdout/stderr in windowed builds
+        stream_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = stream_handle
+        if sys.stderr is None:
+            sys.stderr = stream_handle
+    elif sys.stderr is not None:
         stream_handler = logging.StreamHandler(sys.stderr)
         stream_handler.setFormatter(formatter)
         root.addHandler(stream_handler)
@@ -216,6 +223,10 @@ class DesktopRuntime:
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        try:
+            await self.service.deps.approvals.aclose(reason="shutdown")
+        except Exception:  # noqa: BLE001
+            logger.exception("关闭审批队列时出错")
         try:
             await self.tunnel.stop()
         except Exception:  # noqa: BLE001

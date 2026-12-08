@@ -19,9 +19,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .common import ToolDeps
 
 
-def _process_table() -> list[dict[str, Any]]:
+_cpu_primed = False
+
+
+def _process_table() -> tuple[list[dict[str, Any]], int]:
     rows: list[tuple[int, int, str]] = []
+    total_count = 0
     for process in psutil.process_iter(["pid", "name", "memory_info"]):
+        total_count += 1
         try:
             info = process.info
             memory = info.get("memory_info")
@@ -31,14 +36,20 @@ def _process_table() -> list[dict[str, Any]]:
         except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
             continue
     rows.sort(reverse=True)
-    return [
+    top = [
         {"pid": pid, "name": name, "memory_mb": round(rss / (1024 * 1024), 1)}
         for rss, pid, name in rows[:10]
     ]
+    return top, total_count
 
 
 def get_system_status(deps: ToolDeps) -> dict[str, Any]:
-    cpu_percent = psutil.cpu_percent(interval=0.2)
+    global _cpu_primed
+    if not _cpu_primed:
+        cpu_percent = psutil.cpu_percent(interval=0.05)
+        _cpu_primed = True
+    else:
+        cpu_percent = psutil.cpu_percent(interval=None)
     memory = psutil.virtual_memory()
     disks: list[dict[str, Any]] = []
     for partition in psutil.disk_partitions(all=False):
@@ -80,8 +91,7 @@ def get_system_status(deps: ToolDeps) -> dict[str, Any]:
             "percent": memory.percent,
         },
         "disks": disks,
-        "top_processes": _process_table(),
-        "process_count": len(psutil.pids()),
+        **(lambda pair: {"top_processes": pair[0], "process_count": pair[1]})(_process_table()),
     }
 
 

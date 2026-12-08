@@ -47,7 +47,8 @@ def resolve_cwd(deps: ToolDeps, cwd: str | None) -> Path:
 
 def shell_argv(deps: ToolDeps, shell: str, command: str, extra: list[str] | None = None) -> list[str]:
     if shell == "git_bash":
-        return [bash_executable(), "-lc", command]
+        # Use non-login -c (avoids sourcing ~/.bashrc & /etc/profile: safer + 200-500ms faster)
+        return [bash_executable(), "-c", command]
     if shell == "pwsh":
         return [pwsh_executable(), "-NoProfile", "-NonInteractive", "-Command", command]
     raise ToolError("未知 shell: " + shell)
@@ -110,10 +111,11 @@ async def start_background_task(
 def task_status(deps: ToolDeps, task_id: str | None = None, tail_lines: int = 80) -> dict[str, Any]:
     tail_lines = max(1, min(int(tail_lines), 500))
     if not task_id:
+        items = deps.tasks.list()
         return {
-            "tasks": deps.tasks.list(),
-            "count": len(deps.tasks.list()),
-            "running": deps.tasks.running_count(),
+            "tasks": items,
+            "count": len(items),
+            "running": sum(1 for item in items if item.get("status") == "running"),
         }
     return deps.tasks.status(task_id, tail_lines)
 

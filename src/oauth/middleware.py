@@ -3,9 +3,9 @@
 The SDK's own AuthenticationMiddleware + RequireAuthMiddleware (also pure ASGI)
 perform the real bearer validation.  This gate exists to:
 
-* reject anonymous /mcp requests before they reach the transport, with the
-  RFC 9728 *root* metadata URL the spec requires in WWW-Authenticate;
-* keep 401 responses cheap and explicit.
+* reject anonymous /mcp (and /mcp/*) requests before they reach the transport,
+  with the RFC 9728 *root* metadata URL the spec requires in WWW-Authenticate;
+* keep 401 responses cheap and explicit without duplicating header dicts.
 
 It never buffers a response body, so SSE streams are unaffected.
 """
@@ -17,19 +17,26 @@ from typing import Any
 
 
 class BearerAuthGate:
-    """Require a Bearer credential on /mcp; everything else passes through."""
+    """Require a Bearer credential on /mcp (and /mcp/*); everything else passes through."""
 
     def __init__(self, app: Any, *, metadata_url: str, mcp_path: str = "/mcp") -> None:
         self.app = app
         self.metadata_url = metadata_url
-        self.mcp_path = mcp_path
+        self.mcp_path = mcp_path.rstrip("/") or "/mcp"
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        if scope["type"] != "http" or scope.get("path") != self.mcp_path:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        authorization = headers.get("authorization") or ""
+        path = scope.get("path") or ""
+        if path != self.mcp_path and not path.startswith(self.mcp_path + "/"):
+            await self.app(scope, receive, send)
+            return
+        authorization = ""
+        for raw_k, raw_v in scope.get("headers", []):
+            if raw_k.lower() == b"authorization":
+                authorization = raw_v.decode("latin-1")
+                break
         if authorization.lower().startswith("bearer ") and authorization[7:].strip():
             await self.app(scope, receive, send)
             return

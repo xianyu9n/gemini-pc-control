@@ -11,7 +11,12 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..mcp_server.proc import decode_console, hidden_subprocess_kwargs, terminate_process_tree
+from ..mcp_server.proc import (
+    decode_console,
+    hidden_subprocess_kwargs,
+    sanitized_subprocess_env,
+    terminate_process_tree,
+)
 from .base import TunnelProvider, TunnelState
 
 logger = logging.getLogger("src.tunnel.ngrok")
@@ -34,7 +39,21 @@ class NgrokTunnel(TunnelProvider):
             raise FileNotFoundError("未找到 ngrok.exe（备选方案需要先安装 ngrok 并执行 ngrok config add-authtoken）")
         return found
 
+    async def _cleanup_process(self) -> None:
+        if self._process is not None and self._process.returncode is None:
+            await terminate_process_tree(self._process)
+        if self._drain_task is not None:
+            self._drain_task.cancel()
+            try:
+                await self._drain_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._drain_task = None
+        self._process = None
+
     async def start(self) -> TunnelState:
+        # Clean up any prior orphaned process before spawning a new one
+        await self._cleanup_process()
         self._set("starting", "正在启动 ngrok…")
         try:
             exe = self._binary()
@@ -48,6 +67,7 @@ class NgrokTunnel(TunnelProvider):
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *args,
+                env=sanitized_subprocess_env(),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -61,6 +81,7 @@ class NgrokTunnel(TunnelProvider):
             while asyncio.get_running_loop().time() < deadline:
                 if self._process.returncode is not None:
                     detail = "".join(self._log)[-500:]
+                    await self._cleanup_process()
                     return self._set("error", "ngrok 进程已退出: " + (detail or "未知原因"))
                 try:
                     response = await client.get(NGROK_API)
@@ -72,7 +93,9 @@ class NgrokTunnel(TunnelProvider):
                 except (httpx.HTTPError, ValueError, KeyError):
                     pass
                 await asyncio.sleep(0.5)
-        return self._set("error", "ngrok 30 秒内未建立隧道（检查 authtoken 与免费静态域名）")
+        # Never leave a timed-out ngrok process running in the background!
+        await self._cleanup_process()
+        return self._set("error", "ngrok 30 秒内未建立隧道（已清理进程，请检查 authtoken 与静态域名）")
 
     async def _drain(self) -> None:
         process = self._process
@@ -88,12 +111,7 @@ class NgrokTunnel(TunnelProvider):
             self._log.append(decode_console(raw).rstrip())
 
     async def stop(self) -> TunnelState:
-        if self._process is not None and self._process.returncode is None:
-            await terminate_process_tree(self._process)
-        if self._drain_task is not None:
-            self._drain_task.cancel()
-            self._drain_task = None
-        self._process = None
+        await self._cleanup_process()
         return self._set("offline", "ngrok 已停止")
 
     async def refresh(self) -> TunnelState:

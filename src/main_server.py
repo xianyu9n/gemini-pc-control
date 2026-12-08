@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 from datetime import datetime, timezone
@@ -113,23 +115,36 @@ class AdminHostGuard:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        host = (headers.get("host") or "").strip().lower()
-        if host not in self.allowed_hosts:
-            logger.warning("拒绝非 loopback Host: %r (%s)", host, scope.get("path"))
-            await _send_json(send, 403, {"detail": "forbidden host", "host": host})
+        hosts: list[str] = []
+        origins: list[str] = []
+        cookies: list[str] = []
+        header_token = ""
+        for raw_k, raw_v in scope.get("headers", []):
+            key = raw_k.decode("latin-1").lower()
+            val = raw_v.decode("latin-1")
+            if key == "host":
+                hosts.append(val.strip().lower())
+            elif key == "origin":
+                origins.append(val.strip().lower())
+            elif key == "cookie":
+                cookies.append(val)
+            elif key == "x-admin-token":
+                header_token = val.strip()
+
+        if len(hosts) != 1 or hosts[0] not in self.allowed_hosts:
+            host_display = hosts[0] if hosts else ""
+            logger.warning("拒绝非法/重复 Host: %r (%s)", hosts, scope.get("path"))
+            await _send_json(send, 403, {"detail": "forbidden host", "host": host_display})
             return
-        origin = (headers.get("origin") or "").strip().lower()
-        if origin and origin not in self.allowed_origins:
-            logger.warning("拒绝非 loopback Origin: %r (%s)", origin, scope.get("path"))
-            await _send_json(send, 403, {"detail": "forbidden origin", "origin": origin})
+        if len(origins) > 1 or (len(origins) == 1 and origins[0] and origins[0] not in self.allowed_origins):
+            origin_display = origins[0] if origins else ""
+            logger.warning("拒绝非法/重复 Origin: %r (%s)", origins, scope.get("path"))
+            await _send_json(send, 403, {"detail": "forbidden origin", "origin": origin_display})
             return
         path = scope.get("path") or ""
         if path.startswith("/api/") and path not in {"/api/ping", "/api/focus"}:
-            import hmac
-            header_token = (headers.get("x-admin-token") or "").strip()
             cookie_token = ""
-            for part in (headers.get("cookie") or "").split(";"):
+            for part in "; ".join(cookies).split(";"):
                 k, _, v = part.strip().partition("=")
                 if k == "admin_token":
                     cookie_token = v.strip()
@@ -188,17 +203,37 @@ def create_public_app(
 # ---------------------------------------------------------------------------
 # Admin app (18766)
 # ---------------------------------------------------------------------------
-async def _ui(request: Request) -> Response:
+_UI_HTML_CACHE: tuple[float, str] | None = None
+
+
+def _load_ui_html() -> str | None:
+    global _UI_HTML_CACHE
     index = resource_path("src/desktop/static/index.html")
     if not index.exists():
+        return None
+    try:
+        mtime = index.stat().st_mtime
+    except OSError:
+        return None
+    if _UI_HTML_CACHE is not None and _UI_HTML_CACHE[0] == mtime:
+        return _UI_HTML_CACHE[1]
+    html_text = index.read_text(encoding="utf-8")
+    _UI_HTML_CACHE = (mtime, html_text)
+    return html_text
+
+
+async def _ui(request: Request) -> Response:
+    template = _load_ui_html()
+    if template is None:
         return HTMLResponse("<h1>控制面板缺失</h1><p>src/desktop/static/index.html</p>", status_code=500)
-    html = index.read_text(encoding="utf-8")
+    nonce = secrets.token_urlsafe(16)
+    html = template.replace("<script>", f'<script nonce="{nonce}">', 1)
     response = HTMLResponse(html, headers={
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": (
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         ),
     })
@@ -316,16 +351,16 @@ class DualPortServer:
     def __init__(self, settings: Settings, store: StateStore, public_app: Any, admin_app: Any) -> None:
         self.settings = settings
         self.store = store
-        self._public = self._server(public_app, settings.public_port)
-        self._admin = self._server(admin_app, settings.admin_port)
+        self._public = self._server(public_app, settings.public_port, host=settings.host)
+        self._admin = self._server(admin_app, settings.admin_port, host=settings.host)
         self._tasks: list[asyncio.Task[Any]] = []
         self._stopped = False
 
     @staticmethod
-    def _server(app: Any, port: int) -> uvicorn.Server:
+    def _server(app: Any, port: int, *, host: str = "127.0.0.1") -> uvicorn.Server:
         config = uvicorn.Config(
             app,
-            host="127.0.0.1",
+            host=host,
             port=port,
             log_config=None,
             log_level="info",

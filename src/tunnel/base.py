@@ -12,7 +12,12 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel
 
 from ..config import Settings, StateStore
-from ..mcp_server.proc import decode_console, hidden_subprocess_kwargs, terminate_process_tree
+from ..mcp_server.proc import (
+    decode_console,
+    hidden_subprocess_kwargs,
+    sanitized_subprocess_env,
+    terminate_process_tree,
+)
 
 logger = logging.getLogger("src.tunnel")
 
@@ -44,6 +49,7 @@ async def run_cli(args: Sequence[str], *, timeout: float = 30.0) -> CliResult:
     started = time.perf_counter()
     process = await asyncio.create_subprocess_exec(
         *args,
+        env=sanitized_subprocess_env(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -126,6 +132,7 @@ class TunnelController:
     def __init__(self, provider: TunnelProvider, store: StateStore) -> None:
         self.provider = provider
         self.store = store
+        self._lock = asyncio.Lock()
         store.set_tunnel_status("online" if provider.state.status == "online" else "offline")
 
     @property
@@ -136,19 +143,22 @@ class TunnelController:
         return self.provider.state.model_dump()
 
     async def start(self) -> dict[str, Any]:
-        state = await self.provider.start()
-        self.store.set_tunnel_status("online" if state.status == "online" else "offline")
-        return state.model_dump()
+        async with self._lock:
+            state = await self.provider.start()
+            self.store.set_tunnel_status("online" if state.status == "online" else "offline")
+            return state.model_dump()
 
     async def stop(self) -> dict[str, Any]:
-        state = await self.provider.stop()
-        self.store.set_tunnel_status("offline")
-        return state.model_dump()
+        async with self._lock:
+            state = await self.provider.stop()
+            self.store.set_tunnel_status("offline")
+            return state.model_dump()
 
     async def refresh(self) -> dict[str, Any]:
-        state = await self.provider.refresh()
-        self.store.set_tunnel_status("online" if state.status == "online" else "offline")
-        return state.model_dump()
+        async with self._lock:
+            state = await self.provider.refresh()
+            self.store.set_tunnel_status("online" if state.status == "online" else "offline")
+            return state.model_dump()
 
 
 def build_tunnel(settings: Settings, store: StateStore) -> TunnelController:

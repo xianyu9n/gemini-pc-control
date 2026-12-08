@@ -34,8 +34,17 @@ _SENSITIVE_ENV_KEYS = frozenset({
 
 
 def sanitized_subprocess_env() -> dict[str, str]:
-    """Return a copy of os.environ with server secrets stripped."""
-    return {k: v for k, v in os.environ.items() if k.upper() not in _SENSITIVE_ENV_KEYS}
+    """Return a copy of os.environ with server secrets stripped and Git usr/bin on PATH."""
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _SENSITIVE_ENV_KEYS}
+    if os.name == "nt":
+        git_usr_bin = GIT_BASH_PATH.parent.parent / "usr" / "bin"
+        if git_usr_bin.exists():
+            git_usr_str = str(git_usr_bin)
+            path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
+            cur_path = env.get(path_key, "")
+            if git_usr_str.lower() not in cur_path.lower():
+                env[path_key] = git_usr_str + os.pathsep + cur_path if cur_path else git_usr_str
+    return env
 
 
 def taskkill_executable() -> str:

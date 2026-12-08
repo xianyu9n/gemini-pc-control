@@ -51,9 +51,14 @@ class TailscaleTunnel(TunnelProvider):
         return result.stdout + "\n" + result.stderr
 
     def _is_serving(self, status_text: str) -> bool:
-        needle = "proxy http://127.0.0.1:" + str(self.settings.public_port)
+        port_str = str(self.settings.public_port)
         lowered = status_text.lower()
-        return needle.lower() in lowered or "funnel on" in lowered
+        has_port = (
+            ("http://127.0.0.1:" + port_str) in lowered
+            or ("http://localhost:" + port_str) in lowered
+            or (":" + port_str) in lowered
+        )
+        return has_port and ("proxy" in lowered or "funnel on" in lowered)
 
     async def start(self) -> TunnelState:
         self._set("starting", "正在启动 Tailscale Funnel（首次会等待证书，最长约 2 分钟）")
