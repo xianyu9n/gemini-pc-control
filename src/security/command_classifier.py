@@ -3,28 +3,26 @@
 Design rules:
 * Every command first passes check_command() (hard destructive blockers).
 * A command is classified as "read_only" ONLY when every pipeline segment
-  passes a strict lexical allowlist with zero redirections, subshells, or
-  sensitive path targets. Anything ambiguous stays "high_risk" or "critical".
-* "critical" commands require an additional owner PIN during in-chat approval.
+  passes a strict lexical allowlist with zero redirections, subshells,
+  scriptblocks, variable expansions, globs, or sensitive path targets.
+  Anything ambiguous stays "high_risk" or "critical".
+* "critical" detection splits across ALL shell separators (;, \\n, \\r, &, &&,
+  |, ||, parens) so chained critical commands can never downgrade to high_risk.
 """
 
 from __future__ import annotations
 
 import re
 import shlex
+from pathlib import Path
 from typing import Literal
 
 from .command_guard import check_command
-from .sandbox import Sandbox, SecurityError
+from .sandbox import Sandbox, SecurityError, translate_msys_path
 
 CommandRisk = Literal["read_only", "high_risk", "critical"]
 
-# Syntax tokens that disqualify automatic read-only execution.
-_UNSAFE_SYNTAX_RE = re.compile(
-    r"(?:[\r\n;]|(?<!\|)\|(?!\|)|(?<!&)&\s*$|(?<!&)&\s+(?!&)|>>?|<<|[<>]\(|\$\(|`)"
-)
-# Pipe splitting outside quotes is handled carefully; simple split on || / && / |
-_CHAIN_SPLIT_RE = re.compile(r"\s*(?:\|\||&&|\|)\s*")
+_ALL_SEPARATOR_RE = re.compile(r"[;&|\r\n()]+")
 
 _SENSITIVE_PATH_TOKENS = (
     ".env",
@@ -32,8 +30,15 @@ _SENSITIVE_PATH_TOKENS = (
     ".aws",
     ".gnupg",
     ".kube",
+    ".docker",
+    ".azure",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
     "oauth_store",
     "audit.jsonl",
+    "ngrok.yml",
 )
 
 # Read-only allowlists
@@ -56,10 +61,35 @@ _GIT_READ_SUBCOMMANDS = frozenset({
     "version",
     "--version",
 })
-_GIT_FORBIDDEN_GLOBAL_FLAGS = frozenset({"-c", "--exec-path", "--upload-pack", "--receive-pack"})
-_GIT_BRANCH_TAG_MUTATING = frozenset({"-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force", "-a", "-s", "--sign"})
+_GIT_FORBIDDEN_FLAG_PREFIXES = (
+    "-c",
+    "--config-env",
+    "--exec-path",
+    "--upload-pack",
+    "--receive-pack",
+    "--output",
+    "--ext-diff",
+    "--pager",
+    "--git-dir",
+    "--work-tree",
+)
+_GIT_BRANCH_TAG_MUTATING = frozenset({
+    "-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force",
+    "-a", "-s", "--sign", "-c", "-C", "--copy", "--create-reflog",
+})
+_GIT_CONFIG_ALLOWED_FLAGS = frozenset({"--get", "--get-all", "--list", "-l", "--show-origin", "--local", "--global"})
+_GIT_CONFIG_FORBIDDEN_FLAGS = frozenset({
+    "--add", "--replace-all", "--unset", "--unset-all", "--remove-section",
+    "--rename-section", "--edit", "-e", "--file", "-f", "--blob",
+})
 
-_FIND_FORBIDDEN_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf"})
+_FIND_FORBIDDEN_FLAGS = frozenset({
+    "-exec", "-execdir", "-ok", "-okdir", "-delete",
+    "-fls", "-fprint", "-fprint0", "-fprintf",
+})
+
+_RG_FORBIDDEN_PREFIXES = ("--pre", "-f", "--file", "--ignore-file")
+_SORT_FORBIDDEN_PREFIXES = ("-o", "--output", "--compress-program", "--files0-from")
 
 _BASH_READONLY_CMDS = frozenset({
     "pwd", "ls", "ll", "dir", "tree", "cat", "head", "tail", "wc",
@@ -69,6 +99,7 @@ _BASH_READONLY_CMDS = frozenset({
     "realpath", "readlink", "find",
 })
 
+# PowerShell read-only cmdlets: safe ONLY because _has_unsafe_syntax forbids {}, (), $, *, ?, []
 _PWSH_READONLY_CMDS = frozenset({
     "get-location", "gl", "pwd",
     "get-childitem", "gci", "dir", "ls",
@@ -80,7 +111,6 @@ _PWSH_READONLY_CMDS = frozenset({
     "get-service", "gsv",
     "get-date",
     "select-object", "select",
-    "where-object", "where",
     "sort-object", "sort",
     "format-table", "ft",
     "format-list", "fl",
@@ -88,14 +118,15 @@ _PWSH_READONLY_CMDS = frozenset({
     "write-output",
 })
 
-_PWSH_BLOCKED_DRIVES = ("env:", "hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "cert:", "wsman:")
+_PWSH_BLOCKED_DRIVES = ("env:", "hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "cert:", "wsman:", "variable:", "function:", "alias:")
 
 _CRITICAL_BASH_CMDS = frozenset({
     "rm", "rmdir", "rd", "del", "erase", "shred", "sdelete",
     "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
-    "reg", "sc", "net", "netsh", "schtasks", "taskkill", "kill", "pkill",
+    "reg", "regedit", "sc", "net", "netsh", "schtasks", "taskkill", "kill", "pkill",
     "curl", "wget", "powershell", "pwsh", "cmd", "bash", "sh",
     "winget", "choco", "scoop", "msiexec",
+    "certutil", "bitsadmin", "mshta", "rundll32", "wmic", "regsvr32",
 })
 
 _CRITICAL_PWSH_CMDS = frozenset({
@@ -105,20 +136,30 @@ _CRITICAL_PWSH_CMDS = frozenset({
     "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer",
     "invoke-expression", "iex", "remove-itemproperty", "set-itemproperty",
     "new-scheduledtask", "register-scheduledtask", "unregister-scheduledtask",
+    "start-process", "saps", "start",
 })
 
 
 def _strip_exe(token: str) -> str:
-    name = token.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-    if name.endswith(".exe"):
-        name = name[:-4]
+    cleaned = token.strip().strip('"').strip("'")
+    name = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    for ext in (".exe", ".com", ".bat", ".cmd"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
     return name
 
 
-def _has_unsafe_syntax(command: str) -> bool:
-    if any(ch in command for ch in ("\r", "\n", ";", "`", "$(", "<<", "<(", ">(")):
+def _has_unsafe_syntax(command: str, shell: str) -> bool:
+    """Strict syntax guard for auto read-only mode.
+
+    Rejects newlines, semicolons, redirections, subshells, scriptblocks,
+    variable expansions, globs, and unbalanced quotes.
+    """
+    # Always reject control/expansion/block characters anywhere (even inside quotes for $ / ` / newlines)
+    if any(ch in command for ch in ("\r", "\n", ";", "`", "$", "{", "}", "(", ")")):
         return True
-    # Check unquoted > or < or single &
+    is_pwsh = shell == "pwsh"
     in_single = False
     in_double = False
     i = 0
@@ -129,11 +170,12 @@ def _has_unsafe_syntax(command: str) -> bool:
             in_single = not in_single
         elif ch == '"' and not in_single:
             in_double = not in_double
-        elif ch == "\\" and not in_single and i + 1 < n:
+        elif ch == "\\" and not is_pwsh and not in_single and i + 1 < n:
+            # Bash treats backslash as escape outside single quotes; PowerShell does NOT.
             i += 2
             continue
         elif not in_single and not in_double:
-            if ch in (">", "<"):
+            if ch in (">", "<", "*", "?", "[", "]"):
                 return True
             if ch == "&":
                 if i + 1 < n and command[i + 1] == "&":
@@ -144,7 +186,7 @@ def _has_unsafe_syntax(command: str) -> bool:
     return in_single or in_double
 
 
-def _split_pipeline_segments(command: str) -> list[str] | None:
+def _split_pipeline_segments(command: str, *, is_pwsh: bool = False) -> list[str] | None:
     """Split by unquoted |, ||, && into segments."""
     segments: list[str] = []
     buf: list[str] = []
@@ -160,7 +202,7 @@ def _split_pipeline_segments(command: str) -> list[str] | None:
         elif ch == '"' and not in_single:
             in_double = not in_double
             buf.append(ch)
-        elif ch == "\\" and not in_single and i + 1 < n:
+        elif ch == "\\" and not is_pwsh and not in_single and i + 1 < n:
             buf.append(ch)
             buf.append(command[i + 1])
             i += 2
@@ -189,7 +231,7 @@ def _split_pipeline_segments(command: str) -> list[str] | None:
 
 
 def _looks_like_path(token: str) -> bool:
-    if not token or token.startswith("-"):
+    if not token:
         return False
     if any(sep in token for sep in ("/", "\\", "~", "..")):
         return True
@@ -198,18 +240,38 @@ def _looks_like_path(token: str) -> bool:
     return False
 
 
-def _args_safe_for_readonly(args: list[str], sandbox: Sandbox) -> bool:
+def _extract_path_candidates(arg: str) -> list[str]:
+    candidates: list[str] = []
+    if arg.startswith("-"):
+        # Inspect value portion of --flag=value or -f=value
+        if "=" in arg:
+            _, val = arg.split("=", 1)
+            if val:
+                candidates.append(val)
+        return candidates
+    candidates.append(arg)
+    return candidates
+
+
+def _args_safe_for_readonly(args: list[str], sandbox: Sandbox, *, cwd: Path | None = None) -> bool:
     for arg in args:
         low = arg.lower()
         if any(tok in low for tok in _SENSITIVE_PATH_TOKENS):
             return False
         if any(drive in low for drive in _PWSH_BLOCKED_DRIVES):
             return False
-        if _looks_like_path(arg):
-            try:
-                sandbox.check_read(arg)
-            except SecurityError:
-                return False
+        if "%" in arg:
+            return False
+        for candidate in _extract_path_candidates(arg):
+            translated = translate_msys_path(candidate)
+            if _looks_like_path(translated):
+                check_target = translated
+                if cwd is not None and not Path(translated).is_absolute() and not translated.startswith("~"):
+                    check_target = str(cwd / translated)
+                try:
+                    sandbox.check_read(check_target)
+                except SecurityError:
+                    return False
     return True
 
 
@@ -220,11 +282,13 @@ def _is_git_readonly(args: list[str]) -> bool:
     while idx < len(args):
         tok = args[idx]
         low = tok.lower()
-        if low in _GIT_FORBIDDEN_GLOBAL_FLAGS or low.startswith("-c=") or low.startswith("--exec-path="):
-            return False
+        # Note: -C (uppercase) is directory switch (already sandbox-checked via _args_safe_for_readonly);
+        # -c (lowercase, including -ckey=val) is config injection and MUST be blocked.
         if tok == "-C":
             idx += 2
             continue
+        if tok.startswith("-c") or any(low == p or low.startswith(p + "=") for p in _GIT_FORBIDDEN_FLAG_PREFIXES[1:]):
+            return False
         if tok.startswith("-"):
             idx += 1
             continue
@@ -232,18 +296,30 @@ def _is_git_readonly(args: list[str]) -> bool:
         if sub not in _GIT_READ_SUBCOMMANDS:
             return False
         rest = args[idx + 1 :]
+        # Reject output/ext-diff flags on any git subcommand (e.g. git diff --output=file)
+        for r in rest:
+            rl = r.lower()
+            if rl in {"--output", "--ext-diff", "--exec-path"} or rl.startswith("--output="):
+                return False
         if sub in {"branch", "tag"}:
             if any(r in _GIT_BRANCH_TAG_MUTATING for r in rest):
                 return False
-            # Positional args on branch/tag create branches/tags; allow only flags or --list
             positionals = [r for r in rest if not r.startswith("-")]
             if positionals and "--list" not in rest and "-l" not in rest:
                 return False
         elif sub == "remote":
-            if any(r.lower() in {"add", "remove", "rm", "rename", "set-url", "prune", "update"} for r in rest):
+            if any(r.lower() in {"add", "remove", "rm", "rename", "set-url", "prune", "update", "set-head", "set-branches"} for r in rest):
                 return False
         elif sub == "config":
+            if any(r.lower() in _GIT_CONFIG_FORBIDDEN_FLAGS or r.lower().startswith("--file=") for r in rest):
+                return False
             if not any(r in {"--get", "--get-all", "--list", "-l"} for r in rest):
+                return False
+            # --get <key> takes at most 1 positional key; 2+ positionals write values!
+            positionals = [r for r in rest if not r.startswith("-")]
+            if ("--list" in rest or "-l" in rest) and positionals:
+                return False
+            if len(positionals) > 1:
                 return False
         return True
     return "--version" in args
@@ -255,78 +331,122 @@ def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
     if cmd == "node":
         return args in (["-v"], ["--version"])
     if cmd in {"npm", "pnpm", "yarn"}:
-        return bool(args) and args[0].lower() in {"-v", "--version", "list", "ls", "info", "outdated", "view"}
+        return args in (["-v"], ["--version"]) or (
+            bool(args) and args[0].lower() in {"list", "ls", "outdated"}
+            and not any(a.startswith("--prefix") for a in args[1:])
+        )
     if cmd in {"pip", "pip3", "uv"}:
-        return bool(args) and args[0].lower() in {"--version", "-V", "list", "show", "freeze"}
+        return bool(args) and args[0].lower() in {"--version", "-v", "list", "show", "freeze"}
     if cmd == "pytest":
-        return "--collect-only" in args or args in (["--version"], ["-V"])
+        # --collect-only executes module top-level code & conftest.py -> NOT read_only!
+        return args in (["--version"], ["-V"])
     return False
 
 
-def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox) -> bool:
+def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd: Path | None = None) -> bool:
     if not tokens:
         return False
     cmd = _strip_exe(tokens[0])
     args = tokens[1:]
-    if not _args_safe_for_readonly(args, sandbox):
+    if not _args_safe_for_readonly(args, sandbox, cwd=cwd):
         return False
     if cmd == "git":
         return _is_git_readonly(args)
     if _is_dev_tool_readonly(cmd, args):
         return True
     if shell == "pwsh":
-        if cmd in _PWSH_READONLY_CMDS:
-            return True
-        return False
+        return cmd in _PWSH_READONLY_CMDS
     # git_bash
     if cmd == "find":
         if any(a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
             return False
         return True
+    if cmd == "rg":
+        if any(a.lower() == p or a.lower().startswith(p + "=") for a in args for p in _RG_FORBIDDEN_PREFIXES):
+            return False
+        return True
+    if cmd == "sort":
+        if any(a.lower() == p or a.lower().startswith(p + "=") or (p == "-o" and a.startswith("-o")) for a in args for p in _SORT_FORBIDDEN_PREFIXES):
+            return False
+        return True
+    if cmd == "printf":
+        if any(a == "-v" or a.startswith("-v") for a in args):
+            return False
+        return True
     return cmd in _BASH_READONLY_CMDS
 
 
-def classify_command(command: str, shell: str, sandbox: Sandbox) -> tuple[CommandRisk, str]:
+def _is_critical_segment(tokens: list[str]) -> str | None:
+    if not tokens:
+        return None
+    # Unwrap simple wrappers like & or .
+    idx = 0
+    while idx < len(tokens) and tokens[idx] in {"&", ".", "call", "env", "sudo", "nohup"}:
+        idx += 1
+    if idx >= len(tokens):
+        return None
+    cmd = _strip_exe(tokens[idx])
+    rest = tokens[idx + 1 :]
+    if cmd in _CRITICAL_BASH_CMDS or cmd in _CRITICAL_PWSH_CMDS:
+        return f"极高危命令 ({cmd})，需要 PIN 确认"
+    if cmd in {"python", "python3", "py"} and any(a in {"-c", "-m"} and a == "-c" for a in rest):
+        return "内联 Python 代码执行 (python -c)，需要 PIN 确认"
+    if cmd == "node" and any(a in {"-e", "--eval", "-p", "--print"} for a in rest):
+        return "内联 Node 代码执行 (node -e)，需要 PIN 确认"
+    if cmd in {"pip", "pip3"} and rest and rest[0].lower() in {"install", "uninstall"}:
+        return "包安装/卸载命令，需要 PIN 确认"
+    if cmd in {"npm", "pnpm"} and any(a.lower() in {"-g", "--global"} for a in rest):
+        return "全局包变更命令，需要 PIN 确认"
+    return None
+
+
+def classify_command(
+    command: str,
+    shell: str,
+    sandbox: Sandbox,
+    *,
+    cwd: Path | None = None,
+) -> tuple[CommandRisk, str]:
     """Return (risk, reason) for a shell command after check_command()."""
     check_command(command)
     text = command.strip()
+    is_pwsh = shell == "pwsh"
 
     # 1. Strict read-only check
-    if not _has_unsafe_syntax(text):
-        segments = _split_pipeline_segments(text)
+    if not _has_unsafe_syntax(text, shell):
+        segments = _split_pipeline_segments(text, is_pwsh=is_pwsh)
         if segments:
             all_readonly = True
             for seg in segments:
                 try:
-                    tokens = shlex.split(seg, posix=(shell != "pwsh"))
+                    tokens = shlex.split(seg, posix=(not is_pwsh))
                 except ValueError:
                     all_readonly = False
                     break
-                if not _is_segment_readonly(tokens, shell, sandbox):
+                if not _is_segment_readonly(tokens, shell, sandbox, cwd=cwd):
                     all_readonly = False
                     break
             if all_readonly:
                 return "read_only", "无副作用只读命令自动放行"
 
-    # 2. Critical (PIN-protected) check
+    # 2. Critical (PIN-protected) check across ALL separators (;, \n, \r, &, |, parens)
     lowered = text.lower()
-    if any(marker in lowered for marker in ("-encodedcommand", " -enc ", "| bash", "| sh", "| iex", "invoke-expression")):
-        return "critical", "检测到远程脚本/编码执行或高危管道"
+    if any(
+        marker in lowered
+        for marker in ("-encodedcommand", " -enc ", "| bash", "| sh", "| iex", "invoke-expression", "$(", "`")
+    ):
+        return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
 
-    segments = _split_pipeline_segments(text) or [text]
-    for seg in segments:
+    for raw_seg in _ALL_SEPARATOR_RE.split(text):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
         try:
-            tokens = shlex.split(seg, posix=(shell != "pwsh"))
+            tokens = shlex.split(seg, posix=(not is_pwsh))
         except ValueError:
             tokens = seg.split()
-        if not tokens:
-            continue
-        cmd = _strip_exe(tokens[0])
-        if cmd in _CRITICAL_BASH_CMDS or cmd in _CRITICAL_PWSH_CMDS:
-            return "critical", f"极高危命令 ({cmd})，需要 PIN 确认"
-        if cmd in {"pip", "pip3"} and len(tokens) > 1 and tokens[1].lower() in {"install", "uninstall"}:
-            return "critical", "包安装/卸载命令，需要 PIN 确认"
-        if cmd in {"npm", "pnpm"} and any(a.lower() in {"-g", "--global"} for a in tokens[1:]):
-            return "critical", "全局包变更命令，需要 PIN 确认"
+        reason = _is_critical_segment(tokens)
+        if reason is not None:
+            return "critical", reason
 
     return "high_risk", "常规变更命令，需要对话内确认"

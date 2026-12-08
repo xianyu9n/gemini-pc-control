@@ -267,7 +267,7 @@ def test_audit_log_writes_and_tails(tmp_path: Path) -> None:
     ("git log -n 5 --oneline | grep fix", "git_bash"),
     ("ls -la", "git_bash"),
     ("pwd && whoami", "git_bash"),
-    ("pytest --collect-only", "git_bash"),
+    ("pytest --version", "git_bash"),
     ("Get-ChildItem -Recurse", "pwsh"),
     ("Get-Location", "pwsh"),
 ])
@@ -310,5 +310,92 @@ def test_classifier_flags_critical(command: str, shell: str, sandbox: Sandbox) -
 def test_ssrf_blocks_non_standard_port_and_ipv6_multicast() -> None:
     assert is_blocked_ip("::")
     assert is_blocked_ip("ff02::1")
+    assert is_blocked_ip("64:ff9b::127.0.0.1")
     with pytest.raises(SecurityError):
         validate_public_url("http://93.184.216.34:8080/x")
+    with pytest.raises(SecurityError):
+        validate_public_url("http://93.184.216.34:99999/x")
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 security regression tests (P0/P1 hardening)
+# ---------------------------------------------------------------------------
+def test_extended_length_device_unc_and_ads_paths_blocked(settings: Settings, store: StateStore, sandbox: Sandbox) -> None:
+    store.set(sandbox_mode="full_disk")
+    for bad_path in (
+        r"\\?\C:\workspace\gemini-mcp\data\oauth_store.json",
+        r"\\?\C:\Windows\System32\evil.dll",
+        r"\\.\C:\Windows\win.ini",
+        r"\\attacker.example\share\file.txt",
+        str(Path(settings.default_workspaces[0]) / "note.txt:hidden_stream"),
+    ):
+        with pytest.raises(SecurityError):
+            sandbox.check_read(bad_path)
+        with pytest.raises(SecurityError):
+            sandbox.check_write(bad_path)
+
+
+def test_sandbox_does_not_expand_env_vars_or_leak_them(
+    settings: Settings, store: StateStore, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AUDIT_TEST_SECRET_TOKEN", "SUPER_SECRET_VALUE_999")
+    with pytest.raises(SecurityError) as exc_info:
+        sandbox.check_read(r"%AUDIT_TEST_SECRET_TOKEN%\secret.txt")
+    assert "SUPER_SECRET_VALUE_999" not in str(exc_info.value)
+
+
+def test_sandbox_protects_project_dir_and_extra_credentials(settings: Settings, store: StateStore, sandbox: Sandbox) -> None:
+    store.set(sandbox_mode="full_disk")
+    with pytest.raises(SecurityError):
+        sandbox.check_write(str(project_root() / "src" / "config.py"))
+    with pytest.raises(SecurityError):
+        sandbox.check_read(str(home_dir() / ".gitconfig"))
+    with pytest.raises(SecurityError):
+        sandbox.check_read(str(home_dir() / ".npmrc"))
+
+
+@pytest.mark.parametrize("command", [
+    r"cmd /c format C:",
+    r"C:\Windows\System32\format.com C:",
+    r"rd /q /s C:\\",
+    r"del /s /q /f C:\*",
+    r"ri C:\ -rec -fo",
+    r"rm -rf /c/",
+])
+def test_command_guard_blocks_evasion_variants(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command)
+
+
+@pytest.mark.parametrize("command,shell", [
+    ("Get-Date | Where-Object { Write-Output hacked }", "pwsh"),
+    ("Write-Output (Get-Date)", "pwsh"),
+    ("pytest --collect-only", "git_bash"),
+    ("rg --pre evil foo .", "git_bash"),
+    ("sort -o out.txt file.txt", "git_bash"),
+    ("git -ccore.pager=evil log", "git_bash"),
+    ("git diff --output=out.txt", "git_bash"),
+    ("git config --list extra", "git_bash"),
+    ("cat .e*", "git_bash"),
+    ("cat /c/Windows/win.ini", "git_bash"),
+    ("echo $HOME", "git_bash"),
+])
+def test_classifier_blocks_readonly_bypasses(command: str, shell: str, sandbox: Sandbox) -> None:
+    from src.security.command_classifier import classify_command
+
+    risk, _ = classify_command(command, shell, sandbox)
+    assert risk != "read_only"
+
+
+@pytest.mark.parametrize("command,shell", [
+    ("echo ok; rm -rf ./build", "git_bash"),
+    ("echo ok\nrm -rf ./build", "git_bash"),
+    ("python -c 'import os'", "git_bash"),
+    ("node -e 'process.exit(1)'", "git_bash"),
+    ("echo hi; Start-Process calc", "pwsh"),
+])
+def test_classifier_catches_chained_and_inline_critical(command: str, shell: str, sandbox: Sandbox) -> None:
+    from src.security.command_classifier import classify_command
+
+    risk, _ = classify_command(command, shell, sandbox)
+    assert risk == "critical"

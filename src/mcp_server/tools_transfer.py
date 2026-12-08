@@ -25,10 +25,8 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..security.command_guard import validate_public_url
-from ..security.sandbox import is_within
+from ..security.sandbox import is_critical_write_target, is_within
 from .common import ToolDeps
-
-_BINARY_CRITICAL_SUFFIXES = frozenset({".exe", ".dll", ".msi", ".sys", ".bat", ".cmd", ".ps1", ".vbs", ".scr"})
 
 IMAGE_FORMATS = {
     ".png": "png",
@@ -235,8 +233,9 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
 
     def _binary_write_risk(path: str):
         target = deps.sandbox.check_write(path)
-        if target.suffix.lower() in _BINARY_CRITICAL_SUFFIXES:
-            return "critical", "写入可执行二进制文件 (" + target.suffix + ")，需要 PIN 确认"
+        critical_reason = is_critical_write_target(target)
+        if critical_reason is not None:
+            return "critical", critical_reason
         workspaces = [Path(w) for w in deps.state.get("workspaces")]
         if not any(is_within(target, w) for w in workspaces):
             return "critical", "写入工作区白名单外路径，需要 PIN 确认"

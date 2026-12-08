@@ -126,10 +126,11 @@ async def stop_task(deps: ToolDeps, task_id: str) -> dict[str, Any]:
 # MCP registration
 # ---------------------------------------------------------------------------
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    def _shell_risk(command: str, shell_name: str | None, *, allow_readonly: bool = True):
+    def _shell_risk(command: str, shell_name: str | None, cwd: str | None = None, *, allow_readonly: bool = True):
         resolved_shell = (shell_name or deps.state.get("default_shell") or "git_bash").strip().lower()
         resolved_shell = SHELL_ALIASES.get(resolved_shell, resolved_shell)
-        risk, reason = classify_command(command, resolved_shell, deps.sandbox)
+        working_dir = resolve_cwd(deps, cwd)
+        risk, reason = classify_command(command, resolved_shell, deps.sandbox, cwd=working_dir)
         if not allow_readonly and risk == "read_only":
             return "high_risk", "后台任务需要确认"
         return risk, reason
@@ -141,7 +142,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         return await deps.guard.run(
             "run_bash", arguments, "high_risk",
             lambda: run_shell(deps, "git_bash", command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, "git_bash"),
+            dynamic_risk_fn=lambda: _shell_risk(command, "git_bash", cwd),
         )
 
     @server.tool()
@@ -151,7 +152,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         return await deps.guard.run(
             "run_powershell", arguments, "high_risk",
             lambda: run_shell(deps, "pwsh", command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, "pwsh"),
+            dynamic_risk_fn=lambda: _shell_risk(command, "pwsh", cwd),
         )
 
     @server.tool()
@@ -161,7 +162,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         return await deps.guard.run(
             "run_command", arguments, "high_risk",
             lambda: run_shell(deps, shell, command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, shell),
+            dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd),
         )
 
     @server.tool(name="start_background_task")
@@ -171,7 +172,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         return await deps.guard.run(
             "start_background_task", arguments, "high_risk",
             lambda: start_background_task(deps, command, shell, cwd),
-            dynamic_risk_fn=lambda: _shell_risk(command, shell, allow_readonly=False),
+            dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd, allow_readonly=False),
         )
 
     @server.tool()
