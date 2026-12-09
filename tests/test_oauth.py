@@ -6,13 +6,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html as html_module
 import json
+import re
 import secrets
+import time
 from typing import Any, AsyncIterator
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from mcp.server.auth.provider import RefreshToken
 
 from src.config import Settings, StateStore
 from src.main_server import DualPortServer
@@ -104,6 +108,22 @@ async def approve(oauth: LiveOAuth, ticket: str, *, password: str = PASSWORD,
     )
 
 
+def redirect_target(response: httpx.Response) -> str:
+    """Return where an /approve response sends the browser.
+
+    A success/deny now returns a 200 result page carrying the callback URL in a
+    <meta http-equiv=refresh> (and a manual link) instead of a cross-origin 302,
+    because some browsers abort the latter after a form POST.  A replayed
+    already-handled ticket still returns a plain 302 with a Location header.
+    """
+    if response.status_code == 302:
+        return response.headers["location"]
+    assert response.status_code in {200, 401}, response.text
+    match = re.search(r'http-equiv="refresh"\s+content="0;\s*url=([^"]+)"', response.text)
+    assert match is not None, response.text
+    return html_module.unescape(match.group(1))
+
+
 async def token(oauth: LiveOAuth, client: dict[str, Any], **form: str) -> httpx.Response:
     payload = {
         "client_id": client["client_id"],
@@ -119,8 +139,7 @@ async def full_token_flow(oauth: LiveOAuth, *, verifier: str | None = None) -> t
     verifier = verifier or verifier_local
     ticket = await authorize(oauth, client, challenge)
     response = await approve(oauth, ticket)
-    assert response.status_code == 302
-    location = response.headers["location"]
+    location = redirect_target(response)
     query = parse_qs(urlsplit(location).query)
     assert "code" in query, location
     assert query["state"][0] == STATE
@@ -243,13 +262,84 @@ async def test_authorize_rejects_unregistered_redirect(oauth: LiveOAuth) -> None
         assert response.json()["error"] == "invalid_request"
 
 
+async def test_duplicate_approve_submit_replays_redirect(oauth: LiveOAuth) -> None:
+    """A double submit of the approval form (double click / browser resubmit)
+    must replay the original 302, not strand the user on a 410."""
+    client = await register(oauth)
+    verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+
+    first = await approve(oauth, ticket)
+    first_location = redirect_target(first)
+    assert "code=" in first_location
+
+    second = await approve(oauth, ticket)
+    assert redirect_target(second) == first_location
+
+    # The replayed code is still the single one that Gemini will exchange.
+    code = parse_qs(urlsplit(first_location).query)["code"][0]
+    token_resp = await token(
+        oauth, client, grant_type="authorization_code", code=code,
+        redirect_uri=REDIRECT_URI, code_verifier=verifier,
+    )
+    assert token_resp.status_code == 200
+    assert token_resp.json()["access_token"]
+
+
+async def test_duplicate_deny_submit_replays_redirect(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    first = await approve(oauth, ticket, password="", action="deny")
+    first_target = redirect_target(first)
+    second = await approve(oauth, ticket, password="", action="deny")
+    assert redirect_target(second) == first_target
+
+
+async def test_approval_page_csp_allows_redirect_origin(oauth: LiveOAuth) -> None:
+    """The approval form 302s to the client's redirect_uri; the page CSP must
+    permit form-action to that origin or the browser aborts the navigation
+    (observed as '点击批准授权后没有反应' / net::ERR_ABORTED)."""
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    page = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert page.status_code == 200
+    csp = page.headers.get("content-security-policy", "")
+    assert "form-action" in csp
+    # REDIRECT_URI host must be an allowed form-action source.
+    assert "https://gemini.google.com" in csp, csp
+
+
+async def test_approval_page_reload_after_approval_resumes_redirect(oauth: LiveOAuth) -> None:
+    """Reloading the approval page after approval must resume the OAuth flow
+    (302 back to Gemini with the same code), not show 授权请求已失效."""
+    client = await register(oauth)
+    verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    posted = await approve(oauth, ticket)
+    location = redirect_target(posted)
+
+    # Browser reload of /approve?ticket=... after the form was submitted.
+    reloaded = await oauth.client.get("/approve", params={"ticket": ticket}, follow_redirects=False)
+    assert reloaded.status_code == 302
+    assert reloaded.headers["location"] == location
+
+    # ...and the flow completes with the resumed code.
+    code = parse_qs(urlsplit(location).query)["code"][0]
+    token_resp = await token(
+        oauth, client, grant_type="authorization_code", code=code,
+        redirect_uri=REDIRECT_URI, code_verifier=verifier,
+    )
+    assert token_resp.status_code == 200
+
+
 async def test_deny_redirects_with_access_denied(oauth: LiveOAuth) -> None:
     client = await register(oauth)
     _verifier, challenge = pkce_pair()
     ticket = await authorize(oauth, client, challenge)
     response = await approve(oauth, ticket, password="", action="deny")
-    assert response.status_code == 302
-    location = response.headers["location"]
+    location = redirect_target(response)
     query = parse_qs(urlsplit(location).query)
     assert query["error"][0] == "access_denied"
     assert query["state"][0] == STATE
@@ -276,14 +366,30 @@ async def test_wrong_password_five_times_locks_429(oauth: LiveOAuth) -> None:
 
 
 async def test_ticket_is_single_use(oauth: LiveOAuth) -> None:
+    """A ticket mints exactly one code. A resubmit replays that same redirect
+    (idempotent) rather than 410 -- see test_duplicate_approve_submit_replays_redirect."""
     client = await register(oauth)
-    _verifier, challenge = pkce_pair()
+    verifier, challenge = pkce_pair()
     ticket = await authorize(oauth, client, challenge)
     first = await approve(oauth, ticket)
-    assert first.status_code == 302
+    first_code = parse_qs(urlsplit(redirect_target(first)).query)["code"][0]
+
     second = await approve(oauth, ticket)
-    assert second.status_code == 410
-    assert "授权请求已失效" in second.text
+    # Replay: identical code, not a freshly minted one.
+    assert parse_qs(urlsplit(redirect_target(second)).query)["code"][0] == first_code
+
+    # The single code is still consumable only once.
+    ok = await token(
+        oauth, client, grant_type="authorization_code", code=first_code,
+        redirect_uri=REDIRECT_URI, code_verifier=verifier,
+    )
+    assert ok.status_code == 200
+    replayed = await token(
+        oauth, client, grant_type="authorization_code", code=first_code,
+        redirect_uri=REDIRECT_URI, code_verifier=verifier,
+    )
+    assert replayed.status_code == 400
+    assert replayed.json()["error"] == "invalid_grant"
 
 
 async def test_unknown_ticket_is_410(oauth: LiveOAuth) -> None:
@@ -307,7 +413,7 @@ async def test_wrong_pkce_verifier_rejected(oauth: LiveOAuth) -> None:
     _verifier, challenge = pkce_pair()
     ticket = await authorize(oauth, client, challenge)
     response = await approve(oauth, ticket)
-    code = parse_qs(urlsplit(response.headers["location"]).query)["code"][0]
+    code = parse_qs(urlsplit(redirect_target(response)).query)["code"][0]
     bad = await token(
         oauth, client, grant_type="authorization_code", code=code,
         redirect_uri=REDIRECT_URI, code_verifier="wrong-verifier",
@@ -358,6 +464,8 @@ async def test_bearer_token_calls_mcp(oauth: LiveOAuth) -> None:
 
 
 async def test_refresh_rotation_then_replay_revokes_family(oauth: LiveOAuth) -> None:
+    # Strict mode for this test: grace would otherwise tolerate the stale replay.
+    oauth.service.oauth_store.replay_grace_seconds = 0
     client, tokens, _code = await full_token_flow(oauth)
     rotated = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens["refresh_token"])
     assert rotated.status_code == 200
@@ -413,7 +521,7 @@ def test_store_persists_hashes_only(tmp_path) -> None:
 
 
 def test_store_family_revocation(tmp_path) -> None:
-    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=0)
     code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
     loaded = store.load_authorization_code("cid", code)
     assert loaded is not None
@@ -423,6 +531,82 @@ def test_store_family_revocation(tmp_path) -> None:
     rotated = store.exchange_refresh_token(refresh, ["mcp"])
     assert store.load_access_token(rotated.access_token) is not None
     # Replay the old refresh token: the whole family is revoked.
+    assert store.load_refresh_token("cid", tokens.refresh_token) is None
+    assert store.load_access_token(rotated.access_token) is None
+
+
+def test_store_replay_grace_allows_concurrent_holders(tmp_path) -> None:
+    """Default grace: a just-rotated refresh token can be re-exchanged (multiple
+    conversations on one connector) without revoking the family, while an
+    explicit revocation still kills everything."""
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    assert store.replay_grace_seconds > 0
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    refresh = store.load_refresh_token("cid", tokens.refresh_token)
+    assert refresh is not None
+    rotated = store.exchange_refresh_token(refresh, ["mcp"])
+
+    # Conversation B still holds generation-1: within grace, both load + exchange succeed.
+    stale = store.load_refresh_token("cid", tokens.refresh_token)
+    assert stale is not None
+    again = store.exchange_refresh_token(stale, ["mcp"])
+    assert again.access_token != rotated.access_token
+    # Family alive: the first generation's access token still validates.
+    assert store.load_access_token(rotated.access_token) is not None
+    # The exchanged (generation-1) record keeps its original rotation timestamp:
+    # grace must not slide forward, so once past the window it is a real replay.
+    old = store._tokens[store._digest(tokens.refresh_token)]
+    assert old.revoked_at is not None and old.reason == "rotated"
+
+    # Explicit /revoke is never inside grace: whole family dies.
+    store.revoke(RefreshToken(token=again.refresh_token, client_id="cid", scopes=["mcp"]))
+    assert store.load_access_token(rotated.access_token) is None
+
+
+def test_store_replay_grace_window_expires(tmp_path) -> None:
+    """Past the grace window a rotated-token replay revokes the family (anti-theft)."""
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=3600)
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    refresh = store.load_refresh_token("cid", tokens.refresh_token)
+    assert refresh is not None
+    rotated = store.exchange_refresh_token(refresh, ["mcp"])
+
+    # Simulate the rotation happening 2 hours ago (beyond the 1 h window).
+    digest = store._digest(tokens.refresh_token)
+    store._tokens[digest].revoked_at = int(time.time()) - 7200
+
+    assert store.load_refresh_token("cid", tokens.refresh_token) is None
+    assert store.load_access_token(rotated.access_token) is None
+
+
+def test_store_replay_grace_caps_replay_count(tmp_path) -> None:
+    """Even within the grace window, replaying a rotated token past max_grace_replays revokes the family."""
+    store = OAuthStore(
+        tmp_path / "oauth_store.json",
+        "f" * 64,
+        "http://127.0.0.1:18765",
+        replay_grace_seconds=3600,
+        max_grace_replays=2,
+    )
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    refresh = store.load_refresh_token("cid", tokens.refresh_token)
+    assert refresh is not None
+    rotated = store.exchange_refresh_token(refresh, ["mcp"])
+
+    for _ in range(2):
+        stale = store.load_refresh_token("cid", tokens.refresh_token)
+        assert stale is not None
+        store.exchange_refresh_token(stale, ["mcp"])
+
     assert store.load_refresh_token("cid", tokens.refresh_token) is None
     assert store.load_access_token(rotated.access_token) is None
 

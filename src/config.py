@@ -235,6 +235,7 @@ class Settings(BaseModel):
     default_workspaces: list[str] = Field(default_factory=list)
     approval_timeout_seconds: int = Field(default=90, ge=5, le=3600)
     proposal_ttl_seconds: int = Field(default=180, ge=30, le=900)
+    replay_grace_seconds: int = Field(default=3600, ge=0, le=86400)
     allow_self_edit: bool = False
     data_dir: Path = Field(default_factory=default_data_dir)
     log_dir: Path = Field(default_factory=default_log_dir)
@@ -416,6 +417,8 @@ class Settings(BaseModel):
             "default_workspaces": workspaces,
             "approval_timeout_seconds": _env_int(env, "APPROVAL_TIMEOUT_SECONDS", 90),
             "proposal_ttl_seconds": _env_int(env, "PROPOSAL_TTL_SECONDS", 180),
+            # 与 src/oauth/store.py 的 REPLAY_GRACE_SECONDS 默认值保持一致（不能反向 import，会环）
+            "replay_grace_seconds": _env_int(env, "REPLAY_GRACE_SECONDS", 3600),
             "allow_self_edit": _env_bool(env, "ALLOW_SELF_EDIT", False),
             "data_dir": data_dir or Path(_env(env, "DATA_DIR") or str(default_data_dir())),
             "log_dir": log_dir or Path(_env(env, "LOG_DIR") or str(default_log_dir())),

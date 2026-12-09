@@ -112,6 +112,7 @@ def build_service(settings: Settings, state: StateStore) -> MCPService:
         settings.data_dir / "oauth_store.json",
         settings.signing_secret,
         settings.public_base_url,
+        replay_grace_seconds=settings.replay_grace_seconds,
     )
     oauth_store.ensure_static_client(
         settings.static_client_id,

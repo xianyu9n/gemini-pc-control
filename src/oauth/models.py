@@ -32,6 +32,7 @@ class TokenRecord(BaseModel):
     revoked_at: int | None = None
     reason: str | None = None
     replaced_by: str | None = None
+    grace_replays: int = 0
 
     def is_active(self, now: int | None = None) -> bool:
         now = int(time.time()) if now is None else now

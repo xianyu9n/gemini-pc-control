@@ -75,10 +75,32 @@ def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _page(title: str, body: str, *, status: int = 200, headers: dict[str, str] | None = None) -> HTMLResponse:
+def _form_action_sources(*redirect_uris: str) -> str:
+    """Build the CSP form-action source list.
+
+    The approval form POSTs to /approve, which answers with a 302 to the client's
+    registered redirect_uri (e.g. https://oauth-redirect.googleusercontent.com/...).
+    Browsers evaluate form-action against that redirect target, so 'self' alone
+    silently aborts the navigation (observed: net::ERR_ABORTED and a page that
+    "does nothing" after clicking 批准授权).  We therefore allow 'self' plus the
+    scheme://host[:port] origin of every redirect_uri the ticket may return to.
+    """
+    sources = ["'self'"]
+    for uri in redirect_uris:
+        parts = urlsplit(str(uri))
+        if parts.scheme in {"http", "https"} and parts.netloc:
+            origin = parts.scheme + "://" + parts.netloc
+            if origin not in sources:
+                sources.append(origin)
+    return " ".join(sources)
+
+
+def _page(title: str, body: str, *, status: int = 200, headers: dict[str, str] | None = None,
+          form_action: str = "'self'", extra_head: str = "") -> HTMLResponse:
     html_text = """<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+""" + extra_head + """
 <title>""" + _esc(title) + """</title>
 <style>
 :root { color-scheme: dark; }
@@ -127,7 +149,7 @@ button { flex:1; padding:12px 16px; border-radius:10px; border:1px solid transpa
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action " + form_action + "; frame-ancestors 'none'; base-uri 'none'",
     }
     if headers:
         final_headers.update(headers)
@@ -191,6 +213,35 @@ def _error_page(title: str, message: str, *, status: int) -> HTMLResponse:
     return _page(title, body, status=status, headers={"Cache-Control": "no-store"})
 
 
+def _redirect_page(title: str, message: str, target: str) -> HTMLResponse:
+    """Result page that returns the browser to the client's callback.
+
+    We do NOT rely on the POST answering with a cross-origin 302: some browsers
+    (and hardened CSP/redirect handling) abort that navigation, so the user sees
+    "nothing happens" after clicking 批准授权.  Instead we return a small same-origin
+    page that navigates via <meta http-equiv=refresh> (verified to work under this
+    strict CSP) and also offers a manual link as a fallback.
+    """
+    safe = _esc(target)
+    extra_head = '<meta http-equiv="refresh" content="0; url=' + safe + '">'
+    body = (
+        '<h2>' + _esc(title) + "</h2>"
+        '<p class="lead">' + _esc(message) + "</p>"
+        '<p class="lead">正在返回 Gemini…如果浏览器没有自动跳转，请点下面的链接：</p>'
+        '<p><a class="approve" style="display:inline-block;text-align:center;text-decoration:none;'
+        'padding:12px 16px;border-radius:10px;color:#04120c;background:#0ea472;font-weight:700" href="'
+        + safe + '">继续（返回 ' + _esc(urlsplit(target).netloc) + "）</a></p>"
+    )
+    return _page(
+        title,
+        body,
+        status=200,
+        headers={"Cache-Control": "no-store"},
+        form_action=_form_action_sources(target),
+        extra_head=extra_head,
+    )
+
+
 def _protected_resource_payload(settings: Settings) -> dict[str, object]:
     return {
         "resource": settings.resource_url,
@@ -222,6 +273,13 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
         ticket_id = request.query_params.get("ticket", "")
         ticket = provider.get_ticket(ticket_id)
         if ticket is None:
+            # Page reload / back navigation after approval already completed:
+            # re-issue the original redirect so the browser resumes handing the
+            # code back to Gemini instead of landing on a dead-end error page.
+            replayed = provider.replay_completed(ticket_id)
+            if replayed is not None:
+                logger.info("审批页刷新但授权已完成，回放原重定向（%s…）", ticket_id[:8])
+                return RedirectResponse(replayed, status_code=302, headers={"Cache-Control": "no-store"})
             return _error_page(
                 "授权请求已失效",
                 "这张审批票据不存在或已过期（5 分钟）。请回到 Gemini 重新发起添加自定义 MCP。",
@@ -230,7 +288,13 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
         remaining = provider.limiter.remaining_lock(_client_key(request, trust_proxy=trust_proxy))
         if remaining > 0:
             return _locked_page(remaining)
-        return _page("授权确认", _approval_body(ticket))
+        # Allow the form's post-approval 302 to reach the client's callback origin;
+        # without this the browser blocks the navigation via form-action 'self'.
+        return _page(
+            "授权确认",
+            _approval_body(ticket),
+            form_action=_form_action_sources(ticket.redirect_uri),
+        )
 
     async def _handle_post(request: Request) -> Response:
         form = await request.form()
@@ -238,6 +302,17 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
         action = str(form.get("action") or "approve")
         ticket = provider.get_ticket(ticket_id)
         if ticket is None:
+            # Duplicate submit (double click / browser resubmit) of an already
+            # handled ticket: replay the original redirect so the OAuth flow
+            # completes instead of stranding the user on an error page.
+            replayed = provider.replay_completed(ticket_id)
+            if replayed is not None:
+                logger.info("审批票据重复提交，回放原重定向（%s…）", ticket_id[:8])
+                return _redirect_page(
+                    "授权已处理",
+                    "本次授权已完成，正在返回 Gemini。",
+                    replayed,
+                )
             return _error_page(
                 "授权请求已失效",
                 "审批票据不存在或已过期。请回到 Gemini 重新发起。",
@@ -257,16 +332,18 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
                     status=410,
                 )
             logger.info("主人拒绝了 %s 的授权请求", consumed.client_id)
-            return RedirectResponse(
-                build_callback_url(
-                    consumed.redirect_uri,
-                    state=consumed.state,
-                    iss=settings.public_base_url,
-                    error="access_denied",
-                    error_description="owner rejected the authorization request",
-                ),
-                status_code=302,
-                headers={"Cache-Control": "no-store"},
+            redirect_url = build_callback_url(
+                consumed.redirect_uri,
+                state=consumed.state,
+                iss=settings.public_base_url,
+                error="access_denied",
+                error_description="owner rejected the authorization request",
+            )
+            provider.remember_completed(ticket_id, redirect_url)
+            return _redirect_page(
+                "已拒绝",
+                "你已拒绝本次授权请求，正在返回 Gemini。",
+                redirect_url,
             )
 
         password = str(form.get("password") or "").strip()
@@ -275,7 +352,12 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
             if remaining > 0:
                 return _locked_page(remaining)
             logger.warning("审批密码错误（来源 %s）", key)
-            return _page("授权确认", _approval_body(ticket, error="密码不正确，请重新输入。"), status=401)
+            return _page(
+                "授权确认",
+                _approval_body(ticket, error="密码不正确，请重新输入。"),
+                status=401,
+                form_action=_form_action_sources(ticket.redirect_uri),
+            )
 
         consumed = provider.consume_ticket(ticket_id)
         if consumed is None:
@@ -287,15 +369,17 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
         provider.limiter.record_success(key)
         code = provider.issue_code(consumed)
         logger.info("主人批准了 %s 的授权请求（scope=%s）", consumed.client_id, consumed.scopes)
-        return RedirectResponse(
-            build_callback_url(
-                consumed.redirect_uri,
-                code=code,
-                state=consumed.state,
-                iss=settings.public_base_url,
-            ),
-            status_code=302,
-            headers={"Cache-Control": "no-store"},
+        redirect_url = build_callback_url(
+            consumed.redirect_uri,
+            code=code,
+            state=consumed.state,
+            iss=settings.public_base_url,
+        )
+        provider.remember_completed(ticket_id, redirect_url, code=code)
+        return _redirect_page(
+            "已批准",
+            "授权成功，正在返回 Gemini 完成连接。",
+            redirect_url,
         )
 
     return [

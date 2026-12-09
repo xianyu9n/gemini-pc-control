@@ -6,7 +6,12 @@ Security model
   HMAC-SHA256 digests keyed by OAUTH_SIGNING_SECRET.  A stolen oauth_store.json
   does not yield usable credentials.
 * Refresh tokens rotate on every use; the previous token is revoked and
-  recorded as "rotated".  Replaying it revokes the whole token family.
+  recorded as "rotated".  Replaying it revokes the whole token family --
+  except within replay_grace_seconds (default: one access-token lifetime),
+  where a concurrent holder of the previous generation is tolerated so that
+  several Gemini conversations sharing one connector do not kill each other.
+  Replay of anything already revoked with reason "refresh_replay" (or after
+  the window) still revokes the whole family.
 * Clients are stored verbatim (SDK model dump); DCR clients carry a secret that
   the SDK's ClientAuthenticator verifies.
 """
@@ -46,11 +51,26 @@ logger = logging.getLogger("src.oauth.store")
 
 ACCESS_TOKEN_TTL = 3600  # 1 hour
 REFRESH_TOKEN_TTL = 30 * 86400  # 30 days
-AUTH_CODE_TTL = 60  # seconds
+#: Authorization code TTL. The browser must hop from the approval page back to
+#: Google over the user's proxy and only then exchanges the code; 60 s was too
+#: tight on a slow relay (observed: code expired before Google ever called
+#: /token). 180 s keeps a comfortable margin while staying short-lived per
+#: RFC 6749.
+AUTH_CODE_TTL = 180  # seconds
 APPROVAL_TICKET_TTL = 300  # seconds
+#: A freshly rotated refresh token stays tolerated for this many seconds so a
+#: concurrent holder of the previous generation can finish its refresh instead
+#: of having its whole family revoked (multi-conversation use of one connector).
+#: Default = one access-token lifetime: any legitimate holder must refresh
+#: within that window.  0 restores the strict zero-tolerance behaviour.
+REPLAY_GRACE_SECONDS = ACCESS_TOKEN_TTL
+#: Maximum number of grace replays allowed for a single rotated refresh token
+#: within REPLAY_GRACE_SECONDS; beyond this cap the token family is revoked.
+MAX_GRACE_REPLAYS = 2
 MAX_DCR_CLIENTS = 64
 STALE_DCR_CLIENT_TTL = 3600  # 1 hour without any token -> eligible for eviction at cap
 MAX_ACTIVE_TICKETS = 128
+MAX_COMPLETED_REPLAYS = MAX_ACTIVE_TICKETS
 MAX_LIMITER_KEYS = 1024
 
 
@@ -147,6 +167,8 @@ class OAuthStore:
         access_ttl: int = ACCESS_TOKEN_TTL,
         refresh_ttl: int = REFRESH_TOKEN_TTL,
         code_ttl: int = AUTH_CODE_TTL,
+        replay_grace_seconds: int = REPLAY_GRACE_SECONDS,
+        max_grace_replays: int = MAX_GRACE_REPLAYS,
     ) -> None:
         self._path = Path(path).resolve(strict=False)
         self._key = signing_secret.encode("utf-8")
@@ -154,6 +176,8 @@ class OAuthStore:
         self.access_ttl = access_ttl
         self.refresh_ttl = refresh_ttl
         self.code_ttl = code_ttl
+        self.replay_grace_seconds = max(0, int(replay_grace_seconds))
+        self.max_grace_replays = max(0, int(max_grace_replays))
         self._lock = threading.RLock()
         self._clients: dict[str, dict[str, Any]] = {}
         self._codes: dict[str, CodeRecord] = {}
@@ -424,6 +448,19 @@ class OAuthStore:
             refresh_token=refresh_token,
         )
 
+    def _is_grace_replay(self, record: TokenRecord, now: int) -> bool:
+        """True when a revoked refresh token may be re-exchanged without killing the family.
+
+        Only a token revoked with reason "rotated" (i.e. superseded normally)
+        within replay_grace_seconds qualifies.  Explicit revocation ("revoked")
+        and replay revocation ("refresh_replay") never qualify.
+        """
+        if record.revoked_at is None or record.reason != "rotated":
+            return False
+        if record.grace_replays >= self.max_grace_replays:
+            return False
+        return self.replay_grace_seconds > 0 and (now - record.revoked_at) <= self.replay_grace_seconds
+
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         now = int(time.time())
         digest = self._digest(token)
@@ -432,11 +469,16 @@ class OAuthStore:
             if record is None or record.kind != "refresh" or record.client_id != client_id:
                 return None
             if record.revoked_at is not None:
-                # Replay of a rotated/revoked refresh token: kill the family.
-                self._revoke_family(record.family_id, reason="refresh_replay", now=now)
-                self._save()
-                logger.warning("检测到 refresh token 重放，已吊销 token 家族 %s", family_id_short(record.family_id))
-                return None
+                if not self._is_grace_replay(record, now):
+                    # Replay of a rotated/revoked refresh token: kill the family.
+                    self._revoke_family(record.family_id, reason="refresh_replay", now=now)
+                    self._save()
+                    logger.warning("检测到 refresh token 重放，已吊销 token 家族 %s", family_id_short(record.family_id))
+                    return None
+                logger.debug(
+                    "宽限期内的 refresh token 重放，放行（家族 %s，距轮换 %ss）",
+                    family_id_short(record.family_id), now - (record.revoked_at or now),
+                )
             if record.expires_at is not None and record.expires_at < now:
                 return None
         return RefreshToken(
@@ -453,13 +495,16 @@ class OAuthStore:
         digest = self._digest(refresh_model.token)
         with self._lock:
             record = self._tokens.get(digest)
-            if record is None or record.revoked_at is not None:
+            if record is None:
+                raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
+            if record.revoked_at is not None and not self._is_grace_replay(record, now):
                 raise TokenError(error="invalid_grant", error_description="refresh token does not exist")
             if record.expires_at is not None and record.expires_at < now:
                 raise TokenError(error="invalid_grant", error_description="refresh token has expired")
             effective_scopes = list(scopes or record.scopes)
             if scopes and not set(effective_scopes).issubset(set(record.scopes)):
                 raise TokenError(error="invalid_scope", error_description="requested scopes exceed original grant")
+            was_revoked = record.revoked_at is not None
             token = self._issue_pair(
                 client_id=record.client_id,
                 scopes=effective_scopes,
@@ -468,13 +513,23 @@ class OAuthStore:
                 family_id=record.family_id,
                 save=False,
             )
-            record.revoked_at = now
-            record.reason = "rotated"
-            new_refresh = token.refresh_token or ""
-            record.replaced_by = self._digest(new_refresh)
+            if not was_revoked:
+                record.revoked_at = now
+                record.reason = "rotated"
+                new_refresh = token.refresh_token or ""
+                record.replaced_by = self._digest(new_refresh)
+            else:
+                # Grace re-exchange keeps original revoked_at and replaced_by so the
+                # window never slides and the primary rotation chain stays intact.
+                record.grace_replays += 1
             self._prune(now)
             self._save()
-        logger.info("refresh token 已轮换（家族 %s）", family_id_short(record.family_id))
+        if was_revoked:
+            logger.info(
+                "宽限期内重放已重新签发（家族 %s，原轮换时间未变）", family_id_short(record.family_id)
+            )
+        else:
+            logger.info("refresh token 已轮换（家族 %s）", family_id_short(record.family_id))
         return token
 
     def load_access_token(self, token: str) -> AccessToken | None:
@@ -561,6 +616,9 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
         self.ticket_ttl = ticket_ttl
         self.limiter = AttemptLimiter()
         self._tickets: dict[str, ApprovalTicket] = {}
+        # ticket_id -> (redirect_url, expires_at, code_digest): lets a duplicate submit
+        # of the approval form replay the redirect until the code expires or is exchanged.
+        self._completed: dict[str, tuple[str, float, str | None]] = {}
         self._ticket_lock = threading.RLock()
         self.required_scopes = ["mcp"]
 
@@ -591,7 +649,9 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        return self.store.exchange_authorization_code(authorization_code)
+        token = self.store.exchange_authorization_code(authorization_code)
+        self.forget_completed_by_code(authorization_code.code)
+        return token
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         return self.store.load_refresh_token(client.client_id, refresh_token)
@@ -643,10 +703,44 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
             self._prune_tickets(now)
             return self._tickets.pop(ticket_id, None)
 
+    def remember_completed(
+        self, ticket_id: str, redirect_url: str, *, code: str | None = None, ttl: float | None = None
+    ) -> None:
+        """Cache the redirect for a just-approved/denied ticket so a duplicate
+        form submit replays it instead of failing with 410."""
+        now = time.time()
+        window = float(self.store.code_ttl) if ttl is None else ttl
+        code_digest = self.store._digest(code) if code else None
+        with self._ticket_lock:
+            self._prune_tickets(now)
+            while len(self._completed) >= MAX_COMPLETED_REPLAYS:
+                oldest_key = next(iter(self._completed))
+                del self._completed[oldest_key]
+            self._completed[ticket_id] = (redirect_url, now + window, code_digest)
+
+    def replay_completed(self, ticket_id: str) -> str | None:
+        now = time.time()
+        with self._ticket_lock:
+            self._prune_tickets(now)
+            entry = self._completed.get(ticket_id)
+            return entry[0] if entry else None
+
+    def forget_completed_by_code(self, code: str) -> None:
+        if not code:
+            return
+        digest = self.store._digest(code)
+        with self._ticket_lock:
+            for key, (_url, _exp, code_digest) in list(self._completed.items()):
+                if code_digest == digest:
+                    del self._completed[key]
+
     def _prune_tickets(self, now: float) -> None:
         for key, ticket in list(self._tickets.items()):
             if ticket.is_expired(now):
                 del self._tickets[key]
+        for key, (_url, expires_at, _digest) in list(self._completed.items()):
+            if expires_at <= now:
+                del self._completed[key]
 
     def ticket_count(self) -> int:
         with self._ticket_lock:
