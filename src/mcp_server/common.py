@@ -50,6 +50,7 @@ class ToolDeps:
         approvals = ApprovalQueue(
             timeout_seconds=settings.approval_timeout_seconds,
             proposal_ttl_seconds=settings.proposal_ttl_seconds,
+            state_store=state,
         )
         tasks = BackgroundTaskManager()
         guard = ToolGuard(settings, state, audit=audit, approvals=approvals)

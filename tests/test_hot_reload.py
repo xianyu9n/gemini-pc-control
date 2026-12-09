@@ -1,0 +1,309 @@
+"""Issue #2 acceptance tests: zero-downtime hot reload (proxy + blue-green worker + lease persistence)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from src.config import Settings, StateStore
+from src.hot_reload import SupervisorRuntime
+from src.oauth.store import OAuthStore
+from src.security.approval import ApprovalQueue
+from src.tunnel.base import TunnelController, TunnelProvider, TunnelState
+
+
+class _FakeTunnel(TunnelProvider):
+    name = "fake"
+
+    async def start(self) -> TunnelState:
+        return self._set("online", "fake tunnel online")
+
+    async def stop(self) -> TunnelState:
+        return self._set("offline", "fake tunnel offline")
+
+
+def _mint_oauth_token(settings: Settings) -> str:
+    store = OAuthStore(
+        settings.data_dir / "oauth_store.json",
+        settings.signing_secret,
+        settings.public_base_url,
+        replay_grace_seconds=settings.replay_grace_seconds,
+    )
+    code = store.issue_authorization_code(
+        "pytest-hot-reload",
+        ["mcp"],
+        "chal",
+        settings.public_base_url + "/cb",
+        True,
+        settings.resource_url,
+        subject="owner",
+    )
+    loaded = store.load_authorization_code("pytest-hot-reload", code)
+    tokens = store.exchange_authorization_code(loaded)
+    return tokens.access_token
+
+
+async def _mcp_call(
+    client: httpx.AsyncClient,
+    token: str,
+    method: str,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    response = await client.post(
+        "/mcp",
+        headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "MCP-Protocol-Version": "2025-06-18",
+        },
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+    assert response.status_code == 200, f"unexpected {response.status_code}: {response.text[:300]}"
+    for line in response.text.splitlines():
+        if line.startswith("data:"):
+            try:
+                payload = json.loads(line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+            if "result" in payload:
+                return payload["result"]
+    raise AssertionError("没有 JSON-RPC result: " + response.text[:400])
+
+
+# ---------------------------------------------------------------------------
+# 1. ScopedLease persistence in state.json
+# ---------------------------------------------------------------------------
+async def test_scoped_lease_persists_across_reload_and_clears_on_shutdown(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_path = tmp_path / "data" / "state.json"
+    store1 = StateStore.create(state_path, [str(ws)])
+    q1 = ApprovalQueue(state_store=store1)
+    lease = q1.grant_scoped_lease(
+        minutes=15,
+        workspaces=[str(ws)],
+        capabilities={"workspace_write", "dev_commands"},
+        command_prefixes={"pytest"},
+        idle_timeout_sec=300.0,
+        client_id="client-reload",
+        summary="热更新持久租约测试",
+    )
+
+    # state.json must contain the serialized lease
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    assert len(raw["scoped_leases"]) == 1
+    assert raw["scoped_leases"][0]["lease_id"] == lease.lease_id
+
+    # Graceful reload drain preserves persisted leases
+    await q1.aclose(reason="reload")
+
+    store2 = StateStore.create(state_path)
+    q2 = ApprovalQueue(state_store=store2)
+    restored = q2.list_leases()
+    assert len(restored) == 1
+    assert restored[0]["lease_id"] == lease.lease_id
+    assert q2.match_lease("write_file", {"path": str(ws / "a.txt")}, client_id="client-reload") is not None
+    assert q2.match_lease("run_bash", {"command": "pytest -q", "cwd": str(ws)}, client_id="client-reload") is not None
+
+    # Full shutdown clears persisted leases
+    await q2.aclose(reason="shutdown")
+    store3 = StateStore.create(state_path)
+    assert ApprovalQueue(state_store=store3).list_leases() == []
+
+    # Expired leases on disk are pruned on load
+    expired_dict = lease.to_dict()
+    expired_dict["expires_at"] = time.time() - 10.0
+    store3.set_leases([expired_dict])
+    q4 = ApprovalQueue(state_store=StateStore.create(state_path))
+    assert q4.list_leases() == []
+
+
+# ---------------------------------------------------------------------------
+# 2. Blue-green reload: zero 502, OAuth / admin_token / ScopedLease preserved
+# ---------------------------------------------------------------------------
+async def test_blue_green_reload_zero_502_and_preserves_state(settings: Settings, store: StateStore) -> None:
+    store.set(approval_mode="auto")
+
+    # Pre-seed an active ScopedLease and an OAuth token before starting supervisor
+    seed_queue = ApprovalQueue(state_store=store)
+    lease = seed_queue.grant_scoped_lease(
+        minutes=20,
+        workspaces=settings.default_workspaces,
+        capabilities={"workspace_write"},
+        summary="跨重载保留测试",
+    )
+    token = _mint_oauth_token(settings)
+    tunnel = TunnelController(_FakeTunnel(settings), store)
+    await tunnel.start()
+
+    supervisor = SupervisorRuntime(settings, store, tunnel, startup_timeout=25.0, drain_timeout=8.0)
+    await supervisor.start()
+
+    pub_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.public_port}", timeout=20.0, trust_env=False)
+    adm_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=20.0, trust_env=False)
+    try:
+        # 1. Fetch /ui to obtain the pinned admin_token cookie
+        ui_resp = await adm_client.get("/ui")
+        assert ui_resp.status_code == 200
+        assert "admin_token" in adm_client.cookies
+
+        ping1 = (await adm_client.get("/api/ping")).json()
+        pid1 = ping1["pid"]
+        assert ping1["tunnel"] == "online"
+
+        # Verify lease and OAuth token work on gen-1
+        leases1 = (await adm_client.get("/api/leases")).json()["leases"]
+        assert any(item["lease_id"] == lease.lease_id for item in leases1)
+        tools1 = await _mcp_call(pub_client, token, "tools/list")
+        assert len(tools1["tools"]) >= 16
+
+        # 2. Fire continuous /health traffic while triggering blue-green reload
+        stop_traffic = asyncio.Event()
+        traffic_statuses: list[int] = []
+
+        async def _traffic_loop() -> None:
+            while not stop_traffic.is_set():
+                r = await pub_client.get("/health")
+                traffic_statuses.append(r.status_code)
+                await asyncio.sleep(0.05)
+
+        traffic_task = asyncio.create_task(_traffic_loop())
+        try:
+            reload_resp = await adm_client.post("/api/reload", json={})
+            assert reload_resp.status_code == 200, reload_resp.text
+            reload_data = reload_resp.json()
+            assert reload_data["ok"] is True
+            assert reload_data["generation"] == 2
+            assert reload_data["pid"] != pid1
+            assert reload_data["previous_pid"] == pid1
+        finally:
+            stop_traffic.set()
+            await traffic_task
+
+        assert traffic_statuses and all(code == 200 for code in traffic_statuses), f"saw non-200: {traffic_statuses}"
+
+        # 3. Verify same cookie, same OAuth token, same ScopedLease, and live tunnel on gen-2
+        state_resp = await adm_client.get("/api/state")
+        assert state_resp.status_code == 200
+        ping2 = (await adm_client.get("/api/ping")).json()
+        assert ping2["pid"] == reload_data["pid"]
+        assert ping2["tunnel"] == "online"
+
+        leases2 = (await adm_client.get("/api/leases")).json()["leases"]
+        assert any(item["lease_id"] == lease.lease_id for item in leases2)
+
+        tools2 = await _mcp_call(pub_client, token, "tools/list")
+        assert len(tools2["tools"]) >= 16
+        assert store.tunnel_status == "online"
+    finally:
+        await pub_client.aclose()
+        await adm_client.aclose()
+        await tunnel.stop()
+        await supervisor.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 3. Failure rollback: broken new Worker keeps old Worker online
+# ---------------------------------------------------------------------------
+async def test_reload_failure_rolls_back_and_keeps_old_worker_online(settings: Settings, store: StateStore) -> None:
+    tunnel = TunnelController(_FakeTunnel(settings), store)
+
+    supervisor = SupervisorRuntime(settings, store, tunnel, startup_timeout=15.0, drain_timeout=5.0)
+    await supervisor.start()
+
+    pub_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.public_port}", timeout=15.0, trust_env=False)
+    adm_client = httpx.AsyncClient(
+        base_url=f"http://127.0.0.1:{settings.admin_port}",
+        headers={"X-Admin-Token": settings.admin_token_value},
+        timeout=15.0,
+        trust_env=False,
+    )
+    try:
+        old_pid = (await adm_client.get("/api/ping")).json()["pid"]
+
+        # Inject a broken worker command (simulating syntax error on reload)
+        supervisor._worker_cmd_builder = lambda _ready: [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('SyntaxError: simulated broken reload\\n'); sys.exit(1)",
+        ]
+
+        bad = await adm_client.post("/api/reload", json={})
+        assert bad.status_code == 502
+        payload = bad.json()
+        assert payload["ok"] is False
+        assert payload["rolled_back"] is True
+        assert "SyntaxError" in payload["error"]
+
+        # Old worker must still serve requests with the same PID
+        assert (await pub_client.get("/health")).status_code == 200
+        assert (await adm_client.get("/api/ping")).json()["pid"] == old_pid
+    finally:
+        await pub_client.aclose()
+        await adm_client.aclose()
+        await supervisor.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 4. In-flight task guard + force override + schema change notification
+# ---------------------------------------------------------------------------
+async def test_reload_blocks_with_active_task_and_notifies_schema_change(
+    settings: Settings, store: StateStore
+) -> None:
+    store.set(approval_mode="auto")
+    token = _mint_oauth_token(settings)
+    tunnel = TunnelController(_FakeTunnel(settings), store)
+
+    supervisor = SupervisorRuntime(settings, store, tunnel, startup_timeout=25.0, drain_timeout=8.0)
+    await supervisor.start()
+
+    pub_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.public_port}", timeout=20.0, trust_env=False)
+    adm_client = httpx.AsyncClient(
+        base_url=f"http://127.0.0.1:{settings.admin_port}",
+        headers={"X-Admin-Token": settings.admin_token_value},
+        timeout=20.0,
+        trust_env=False,
+    )
+    try:
+        # Start a running background task on gen-1
+        started = await _mcp_call(
+            pub_client,
+            token,
+            "tools/call",
+            {"name": "start_background_task", "arguments": {"command": "sleep 30"}},
+        )
+        assert started["isError"] is False
+
+        # Non-forced reload must be blocked (409)
+        blocked = await adm_client.post("/api/reload", json={"force": False})
+        assert blocked.status_code == 409
+        bdata = blocked.json()
+        assert bdata["ok"] is False
+        assert bdata["blocked"] is True
+        assert bdata["active_tasks"] >= 1
+
+        # Simulate schema hash drift between gen-1 and gen-2, then force reload
+        assert supervisor.active_worker is not None
+        supervisor.active_worker.tools_schema_hash = "previous-schema-hash"
+
+        forced = await adm_client.post("/api/reload", json={"force": True})
+        assert forced.status_code == 200
+        fdata = forced.json()
+        assert fdata["ok"] is True
+        assert fdata["generation"] == 2
+        assert fdata["schema_changed"] is True
+
+        # Audit log on gen-2 should record mcp_tools_list_changed
+        audit = (await adm_client.get("/api/audit?limit=20")).json()["entries"]
+        assert any(entry.get("event") == "mcp_tools_list_changed" for entry in audit)
+    finally:
+        await pub_client.aclose()
+        await adm_client.aclose()
+        await supervisor.shutdown()

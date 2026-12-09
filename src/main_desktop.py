@@ -2,13 +2,15 @@
 
 Window lifecycle owns everything:
 
-    close window -> stop public tunnel -> stop background tasks -> stop uvicorn
-    -> process exits
+    close window -> stop public tunnel -> stop background tasks / worker
+    -> stop proxy / uvicorn -> process exits
 
-The dual-port server and the tunnel run inside an asyncio loop in a background
-thread; pywebview (and therefore the WebView2 message loop) stays on the main
-thread.  A single-instance probe focuses an already running window instead of
-sharing the WebView2 user-data directory.
+In source-run mode (e.g. ``start.bat``), the desktop process acts as a resident
+supervisor hosting only the pywebview window, ``TailscaleTunnel``, and a
+lightweight loopback reverse proxy on 18765 / 18766; the actual MCP server and
+admin API run inside a hot-swappable Worker child process for zero-downtime
+blue-green reloads.  Frozen PyInstaller builds (or ``--no-hot-reload``) keep
+the single-process path.
 """
 
 from __future__ import annotations
@@ -26,10 +28,11 @@ from pathlib import Path
 
 import httpx
 
-from .config import Settings, StateStore, load_settings, project_root, resource_path
+from .config import Settings, StateStore, is_frozen, load_settings, resource_path
 from .desktop.ui_routes import build_admin_routes
+from .hot_reload import SupervisorRuntime
 from .main_server import DualPortServer
-from .mcp_server.server import build_service
+from .mcp_server.server import MCPService, build_service
 from .tunnel.base import TunnelController, build_tunnel
 
 logger = logging.getLogger("src.desktop")
@@ -167,18 +170,31 @@ def configure_desktop_logging(log_dir: Path, level: str = "INFO") -> Path:
 # Runtime
 # ---------------------------------------------------------------------------
 class DesktopRuntime:
-    def __init__(self, settings: Settings, store: StateStore, *, start_tunnel: bool = True,
-                 auto_stop_seconds: float = 0.0) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        store: StateStore,
+        *,
+        start_tunnel: bool = True,
+        auto_stop_seconds: float = 0.0,
+        hot_reload: bool = True,
+        watch_sources: bool = False,
+        log_level: str = "info",
+    ) -> None:
         self.settings = settings
         self.store = store
         self.start_tunnel = start_tunnel
         self.auto_stop_seconds = auto_stop_seconds
+        self.use_supervisor = bool(hot_reload and not is_frozen())
+        self.watch_sources = bool(watch_sources and self.use_supervisor)
+        self.log_level = log_level
         self.window = None
         self.thread: threading.Thread | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
-        self.service = build_service(settings, store)
         self.tunnel: TunnelController = build_tunnel(settings, store)
+        self.service: MCPService | None = None if self.use_supervisor else build_service(settings, store)
+        self.supervisor: SupervisorRuntime | None = None
         self.server: DualPortServer | None = None
         self._unsubscribe = None
         self._stop_requested = threading.Event()
@@ -189,27 +205,43 @@ class DesktopRuntime:
         self.stop_event = asyncio.Event()
         if self._stop_requested.is_set():
             return
-        routes = build_admin_routes(
-            self.settings,
-            self.store,
-            self.service.deps,
-            self.tunnel,
-            self.service,
-            focus=self.focus_window,
-        )
-        self.server = DualPortServer.from_settings(
-            self.settings,
-            self.store,
-            mcp_app=self.service.mcp_app,
-            extra_public_routes=self.service.extra_routes,
-            extra_admin_routes=routes,
-            public_middleware=self.service.middleware,
-        )
-        await self.server.start()
-        self._unsubscribe = self.service.deps.approvals.subscribe(self._on_approval)
+
+        if self.use_supervisor:
+            self.supervisor = SupervisorRuntime(
+                self.settings,
+                self.store,
+                self.tunnel,
+                focus=self.focus_window,
+                watch_sources=self.watch_sources,
+                log_level=self.log_level,
+            )
+            await self.supervisor.start()
+        else:
+            assert self.service is not None
+            routes = build_admin_routes(
+                self.settings,
+                self.store,
+                self.service.deps,
+                self.tunnel,
+                self.service,
+                focus=self.focus_window,
+            )
+            self.server = DualPortServer.from_settings(
+                self.settings,
+                self.store,
+                mcp_app=self.service.mcp_app,
+                extra_public_routes=self.service.extra_routes,
+                extra_admin_routes=routes,
+                public_middleware=self.service.middleware,
+            )
+            await self.server.start()
+            self._unsubscribe = self.service.deps.approvals.subscribe(self._on_approval)
+
         if self.start_tunnel and self.settings.tunnel_provider != "none":
             try:
                 await asyncio.wait_for(self.tunnel.start(), timeout=180)
+                if self.supervisor is not None:
+                    await self.supervisor.sync_tunnel_status(self.store.tunnel_status)
             except Exception:  # noqa: BLE001 - a tunnel failure must not kill the window
                 logger.exception("公网隧道启动失败，仍以本地模式运行")
         logger.info("MCP 地址: %s", self.settings.mcp_url)
@@ -225,18 +257,26 @@ class DesktopRuntime:
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        try:
-            await self.service.deps.approvals.aclose(reason="shutdown")
-        except Exception:  # noqa: BLE001
-            logger.exception("关闭审批队列时出错")
+        if self.service is not None:
+            try:
+                await self.service.deps.approvals.aclose(reason="shutdown")
+            except Exception:  # noqa: BLE001
+                logger.exception("关闭审批队列时出错")
         try:
             await self.tunnel.stop()
         except Exception:  # noqa: BLE001
             logger.exception("关闭隧道时出错")
-        try:
-            await self.service.deps.tasks.stop_all()
-        except Exception:  # noqa: BLE001
-            logger.exception("清理后台任务时出错")
+        if self.supervisor is not None:
+            try:
+                await self.supervisor.shutdown()
+            except Exception:  # noqa: BLE001
+                logger.exception("关闭热更新代理与 Worker 时出错")
+            self.supervisor = None
+        if self.service is not None:
+            try:
+                await self.service.deps.tasks.stop_all()
+            except Exception:  # noqa: BLE001
+                logger.exception("清理后台任务时出错")
         if self.server is not None:
             await self.server.stop()
             self.server = None
@@ -306,9 +346,25 @@ async def focus_existing_instance(settings: Settings) -> bool:
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
-def _headless(settings: Settings, store: StateStore, *, start_tunnel: bool,
-              auto_stop_seconds: float = 0.0) -> int:
-    runtime = DesktopRuntime(settings, store, start_tunnel=start_tunnel, auto_stop_seconds=auto_stop_seconds)
+def _headless(
+    settings: Settings,
+    store: StateStore,
+    *,
+    start_tunnel: bool,
+    auto_stop_seconds: float = 0.0,
+    hot_reload: bool = True,
+    watch_sources: bool = False,
+    log_level: str = "info",
+) -> int:
+    runtime = DesktopRuntime(
+        settings,
+        store,
+        start_tunnel=start_tunnel,
+        auto_stop_seconds=auto_stop_seconds,
+        hot_reload=hot_reload,
+        watch_sources=watch_sources,
+        log_level=log_level,
+    )
 
     def _stop(*_: object) -> None:
         runtime.request_stop()
@@ -329,17 +385,35 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m src.main_desktop", description="Gemini PC Control 桌面控制台")
     parser.add_argument("--headless", action="store_true", help="不打开窗口，只跑服务与隧道（用于联调）")
     parser.add_argument("--no-tunnel", action="store_true", help="本次不启动公网隧道")
+    parser.add_argument("--no-hot-reload", action="store_true", help="禁用热更新代理/Worker 拆分，改用单进程模式")
+    parser.add_argument("--watch", action="store_true", help="监听 src/ 源码变更自动触发蓝绿热更新")
     parser.add_argument("--run-seconds", type=float, default=0.0, help="联调：运行 N 秒后自动干净退出（0=一直运行）")
     parser.add_argument("--log-level", default="info", help="日志级别")
     args = parser.parse_args(argv)
 
     settings = load_settings()
     log_path = configure_desktop_logging(settings.log_dir, args.log_level)
-    logger.info("桌面启动 | 配置=%s | 日志=%s", settings.public_base_url, log_path)
+    hot_reload = not args.no_hot_reload
+    watch_sources = bool(args.watch or os.environ.get("HOT_RELOAD_WATCH", "").strip().lower() in {"1", "true", "yes"})
+    logger.info(
+        "桌面启动 | 配置=%s | hot_reload=%s | watch=%s | 日志=%s",
+        settings.public_base_url,
+        hot_reload and not is_frozen(),
+        watch_sources,
+        log_path,
+    )
     store = StateStore.create(settings.data_dir / "state.json", settings.default_workspaces)
 
     if args.headless:
-        return _headless(settings, store, start_tunnel=not args.no_tunnel, auto_stop_seconds=args.run_seconds)
+        return _headless(
+            settings,
+            store,
+            start_tunnel=not args.no_tunnel,
+            auto_stop_seconds=args.run_seconds,
+            hot_reload=hot_reload,
+            watch_sources=watch_sources,
+            log_level=args.log_level,
+        )
 
     if asyncio.run(focus_existing_instance(settings)):
         logger.info("检测到已运行的实例，已请求聚焦并退出本进程")
@@ -351,8 +425,15 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("pywebview 不可用: %s", exc)
         return 2
 
-    runtime = DesktopRuntime(settings, store, start_tunnel=not args.no_tunnel,
-                              auto_stop_seconds=args.run_seconds)
+    runtime = DesktopRuntime(
+        settings,
+        store,
+        start_tunnel=not args.no_tunnel,
+        auto_stop_seconds=args.run_seconds,
+        hot_reload=hot_reload,
+        watch_sources=watch_sources,
+        log_level=args.log_level,
+    )
     window = webview.create_window(
         WINDOW_TITLE,
         "http://127.0.0.1:" + str(settings.admin_port) + "/ui",

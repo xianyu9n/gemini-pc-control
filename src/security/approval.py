@@ -187,6 +187,49 @@ class ScopedLease:
             "summary": self.summary,
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lease_id": self.lease_id,
+            "workspaces": list(self.workspaces),
+            "capabilities": sorted(self.capabilities),
+            "command_prefixes": sorted(self.command_prefixes),
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+            "idle_timeout_sec": self.idle_timeout_sec,
+            "last_used_at": self.last_used_at,
+            "client_id": self.client_id,
+            "summary": self.summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "ScopedLease | None":
+        try:
+            lease_id = str(data["lease_id"]).strip()
+            if not lease_id:
+                return None
+            workspaces = tuple(str(w) for w in (data.get("workspaces") or []) if str(w).strip())
+            raw_caps = data.get("capabilities") or []
+            capabilities = frozenset(c for c in raw_caps if c in VALID_LEASE_CAPABILITIES)
+            if not capabilities:
+                capabilities = frozenset({"all_high_risk"})
+            command_prefixes = frozenset(
+                str(c).strip().lower() for c in (data.get("command_prefixes") or []) if str(c).strip()
+            )
+            return cls(
+                lease_id=lease_id,
+                workspaces=workspaces,
+                capabilities=capabilities,
+                command_prefixes=command_prefixes,
+                created_at=float(data["created_at"]),
+                expires_at=float(data["expires_at"]),
+                idle_timeout_sec=float(data.get("idle_timeout_sec", DEFAULT_LEASE_IDLE_SECONDS)),
+                last_used_at=float(data.get("last_used_at", data["created_at"])),
+                client_id=str(data["client_id"]) if data.get("client_id") else None,
+                summary=str(data.get("summary") or ""),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
 
 def _estimate_arguments_bytes(arguments: Mapping[str, Any]) -> int:
     total = 0
@@ -241,9 +284,16 @@ def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVI
 class ApprovalQueue:
     """In-memory, single-owner approval queue supporting desktop modals, chat proposals, and scoped leases."""
 
-    def __init__(self, *, timeout_seconds: float = 90.0, proposal_ttl_seconds: float = 180.0) -> None:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 90.0,
+        proposal_ttl_seconds: float = 180.0,
+        state_store: Any = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
         self.proposal_ttl_seconds = proposal_ttl_seconds
+        self._state_store = state_store
         self._pending: dict[str, PendingApproval] = {}
         self._proposals: dict[str, PendingProposal] = {}
         self._leases: dict[str, ScopedLease] = {}
@@ -255,6 +305,30 @@ class ApprovalQueue:
             window_seconds=600.0,
             global_max_failures=10,
         )
+        self._load_persisted_leases()
+
+    def _load_persisted_leases(self) -> None:
+        if self._state_store is None or not hasattr(self._state_store, "get_leases"):
+            return
+        now = time.time()
+        raw_leases = self._state_store.get_leases()
+        dropped = False
+        for item in raw_leases:
+            lease = ScopedLease.from_dict(item)
+            if lease is not None and lease.is_active(now):
+                self._leases[lease.lease_id] = lease
+            else:
+                dropped = True
+        if dropped:
+            self._persist_leases()
+
+    def _persist_leases(self) -> None:
+        if self._state_store is None or not hasattr(self._state_store, "set_leases"):
+            return
+        try:
+            self._state_store.set_leases([lease.to_dict() for lease in self._leases.values()])
+        except OSError:  # pragma: no cover - best effort
+            logger.warning("持久化作用域租约失败", exc_info=True)
 
     # -- subscriptions -----------------------------------------------------
     def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
@@ -469,6 +543,7 @@ class ApprovalQueue:
             summary=summary or f"{clamped} 分钟作用域租约",
         )
         self._leases[lease.lease_id] = lease
+        self._persist_leases()
         self._notify({"type": "lease_updated", "leases": self.list_leases(now)})
         logger.info(
             "已签发作用域租约 %s: %s 分钟 caps=%s workspaces=%s",
@@ -488,7 +563,10 @@ class ApprovalQueue:
         self._prune_leases(now)
         for lease in self._leases.values():
             if lease.matches(tool, arguments, client_id=client_id, now=now):
+                prev_used = lease.last_used_at
                 lease.touch(now)
+                if (now - prev_used) >= 5.0:
+                    self._persist_leases()
                 return lease
         return None
 
@@ -500,6 +578,7 @@ class ApprovalQueue:
     def revoke_lease(self, lease_id: str) -> bool:
         removed = self._leases.pop(lease_id, None)
         if removed is not None:
+            self._persist_leases()
             self._notify({"type": "lease_updated", "leases": self.list_leases()})
             logger.info("已撤销作用域租约 %s", lease_id)
             return True
@@ -509,15 +588,20 @@ class ApprovalQueue:
         count = len(self._leases)
         if count:
             self._leases.clear()
+            self._persist_leases()
             self._notify({"type": "lease_updated", "leases": []})
             logger.info("已撤销全部作用域租约 (%s 条)", count)
         return count
 
     def _prune_leases(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
+        pruned = False
         for key, lease in list(self._leases.items()):
             if not lease.is_active(now):
                 del self._leases[key]
+                pruned = True
+        if pruned:
+            self._persist_leases()
 
     # -- backward-compatible session lease helpers -------------------------
     def grant_session_lease(self, minutes: int, *, client_id: str | None = None) -> float:
@@ -546,7 +630,11 @@ class ApprovalQueue:
 
     async def aclose(self, reason: str = "cancelled") -> None:
         self._closed = True
-        self._leases.clear()
+        if reason == "reload":
+            # Preserve persisted leases in state.json for the replacement worker.
+            self._leases.clear()
+        else:
+            self.revoke_all_leases()
         for pending in list(self._pending.values()):
             if not pending.future.done():
                 pending.future.set_result((False, 0))

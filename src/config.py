@@ -6,8 +6,9 @@ Design notes
   code path works inside a PyInstaller bundle where no extra dependency is
   available. .env is still parsed by python-dotenv.
 * Secrets are never echoed: they are wrapped in SecretStr.
-* StateStore persists only the seven hot-switchable fields required by the
-  spec. Tunnel status lives in memory and is never written to disk.
+* StateStore persists the hot-switchable fields (plus active ScopedLease
+  records for zero-downtime hot reload) to state.json. Tunnel status lives in
+  memory and is never written to disk.
 """
 
 from __future__ import annotations
@@ -403,6 +404,7 @@ class Settings(BaseModel):
         static_id = _env(env, "STATIC_CLIENT_ID")
         static_secret = _env(env, "STATIC_CLIENT_SECRET")
         static_redirects = [item.strip() for item in _env(env, "STATIC_CLIENT_REDIRECT_URIS").split(";") if item.strip()]
+        admin_token = _env(env, "ADMIN_TOKEN")
         kwargs: dict[str, Any] = {
             "public_base_url": _env(env, "PUBLIC_BASE_URL", "http://127.0.0.1:18765"),
             "tunnel_provider": _env(env, "TUNNEL_PROVIDER", "none"),
@@ -423,6 +425,8 @@ class Settings(BaseModel):
             "data_dir": data_dir or Path(_env(env, "DATA_DIR") or str(default_data_dir())),
             "log_dir": log_dir or Path(_env(env, "LOG_DIR") or str(default_log_dir())),
         }
+        if admin_token:
+            kwargs["admin_token"] = SecretStr(admin_token)
         return cls(**kwargs)
 
     def public_health(self, *, emergency_stop: bool, tunnel: str) -> dict[str, Any]:
@@ -472,7 +476,7 @@ def _normalize_dir(value: Any) -> str:
 
 
 class RuntimeState(BaseModel):
-    """The seven hot-switchable fields persisted to data/state.json."""
+    """The hot-switchable fields persisted to data/state.json."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -542,12 +546,19 @@ class RuntimeState(BaseModel):
 class StateStore:
     """Thread-safe runtime state with atomic JSON persistence and listeners."""
 
-    def __init__(self, path: Path | str, state: RuntimeState) -> None:
+    def __init__(
+        self,
+        path: Path | str,
+        state: RuntimeState,
+        *,
+        leases: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._path = Path(path).resolve(strict=False)
         self._state = state
         self._lock = threading.RLock()
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._tunnel_status = "offline"
+        self._leases: list[dict[str, Any]] = [dict(item) for item in (leases or []) if isinstance(item, Mapping)]
         self._persist()
 
     # -- lifecycle ---------------------------------------------------------
@@ -569,9 +580,12 @@ class StateStore:
                     pass
                 raw = None
         state = RuntimeState.from_partial(raw, workspaces=workspaces)
+        persisted_leases: list[dict[str, Any]] = []
         if corrupted:
             state = state.model_copy(update={"emergency_stop": True})
-        return cls(path, state)
+        elif isinstance(raw, Mapping) and isinstance(raw.get("scoped_leases"), list):
+            persisted_leases = [dict(item) for item in raw["scoped_leases"] if isinstance(item, Mapping)]
+        return cls(path, state, leases=persisted_leases)
 
     # -- accessors ---------------------------------------------------------
     @property
@@ -655,12 +669,23 @@ class StateStore:
             except Exception:  # pragma: no cover - a bad listener must not break state
                 logger.exception("状态监听器执行失败")
 
+    # -- persisted scoped leases -------------------------------------------
+    def get_leases(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(item) for item in self._leases]
+
+    def set_leases(self, leases: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._leases = [dict(item) for item in leases if isinstance(item, Mapping)]
+            self._persist()
+
     # -- persistence -------------------------------------------------------
     def _persist(self) -> None:
         payload = {
             "version": 1,
             "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             **self._state.model_dump(),
+            "scoped_leases": list(self._leases),
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._path.with_suffix(self._path.suffix + ".tmp")
