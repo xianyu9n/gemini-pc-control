@@ -145,12 +145,14 @@ def configure_desktop_logging(log_dir: Path, level: str = "INFO") -> Path:
     file_handler.setFormatter(formatter)
     root.addHandler(file_handler)
     if not had_console:
-        # Share a single append handle for redirected stdout/stderr in windowed builds
-        stream_handle = open(log_path, "a", encoding="utf-8", buffering=1)
+        # Use a separate file for redirected stdout/stderr in windowed builds so
+        # RotatingFileHandler stays the sole handle owner of desktop.log (on Windows
+        # a second open handle blocks os.rename during rollover with WinError 32).
+        stdio_handle = open(log_dir / "desktop_stdio.log", "a", encoding="utf-8", buffering=1)
         if sys.stdout is None:
-            sys.stdout = stream_handle
+            sys.stdout = stdio_handle
         if sys.stderr is None:
-            sys.stderr = stream_handle
+            sys.stderr = stdio_handle
     elif sys.stderr is not None:
         stream_handler = logging.StreamHandler(sys.stderr)
         stream_handler.setFormatter(formatter)
