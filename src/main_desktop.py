@@ -196,7 +196,6 @@ class DesktopRuntime:
         self.service: MCPService | None = None if self.use_supervisor else build_service(settings, store)
         self.supervisor: SupervisorRuntime | None = None
         self.server: DualPortServer | None = None
-        self._unsubscribe = None
         self._stop_requested = threading.Event()
 
     # -- lifecycle ---------------------------------------------------------
@@ -235,7 +234,6 @@ class DesktopRuntime:
                 public_middleware=self.service.middleware,
             )
             await self.server.start()
-            self._unsubscribe = self.service.deps.approvals.subscribe(self._on_approval)
 
         if self.start_tunnel and self.settings.tunnel_provider != "none":
             try:
@@ -254,9 +252,6 @@ class DesktopRuntime:
             await self.shutdown()
 
     async def shutdown(self) -> None:
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
         if self.service is not None:
             try:
                 await self.service.deps.approvals.aclose(reason="shutdown")
@@ -292,11 +287,7 @@ class DesktopRuntime:
             except RuntimeError:  # pragma: no cover - loop already closed
                 pass
 
-    # -- window focus ------------------------------------------------------
-    def _on_approval(self, event: dict) -> None:
-        if event.get("type") == "approval_request":
-            self.focus_window()
-
+    # -- window focus (single-instance activation only) --------------------
     def focus_window(self) -> bool:
         """Ask Windows to restore/flash the window (safe from any thread).
 

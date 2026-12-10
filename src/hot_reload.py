@@ -611,8 +611,9 @@ class SupervisorRuntime:
                             f"存在 {active_tasks} 个活跃后台任务、{pending_approvals} 个待确认提案；"
                             "为避免中断，本次热更新已阻止（传入 force=true 可强制切流）"
                         ),
+                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     }
-                    self._last_reload = {**result, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                    self._last_reload = dict(result)
                     return result
 
             # 2. Optional git pull before spawning the green worker
@@ -627,8 +628,9 @@ class SupervisorRuntime:
                         "generation": old.generation if old else 0,
                         "pid": old.pid if old else None,
                         "error": pull_msg,
+                        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     }
-                    self._last_reload = {**result, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                    self._last_reload = dict(result)
                     return result
 
             # 3. Spawn & health-check green worker (rollback automatically on failure)
@@ -645,8 +647,9 @@ class SupervisorRuntime:
                     "generation": old.generation if old else 0,
                     "pid": old.pid if old else None,
                     "error": str(exc),
+                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 }
-                self._last_reload = {**result, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+                self._last_reload = dict(result)
                 return result
 
             # 4. Atomic upstream switch
@@ -679,8 +682,9 @@ class SupervisorRuntime:
                 "schema_changed": schema_changed,
                 "notified_sessions": notified_sessions,
                 "elapsed_ms": elapsed_ms,
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-            self._last_reload = {**result, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            self._last_reload = dict(result)
             logger.info(
                 "热更新切流完成: gen %s -> %s | pid %s -> %s | schema_changed=%s (%.1fms)",
                 old.generation if old else 0,

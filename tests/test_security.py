@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from src.config import Settings, StateStore, home_dir, project_root
+from src.security.action_summarizer import summarize_action
 from src.security.approval import ApprovalQueue, redact_arguments
 from src.security.audit import AuditLog
 from src.security.command_guard import check_command, is_blocked_ip, validate_public_url
@@ -190,46 +191,91 @@ def test_public_url_allowed() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Approval queue
+# Approval queue (in-chat proposals) & Action Summarizer
 # ---------------------------------------------------------------------------
-async def test_approval_approved() -> None:
-    queue = ApprovalQueue(timeout_seconds=5.0)
+async def test_proposal_lifecycle_and_redaction() -> None:
+    queue = ApprovalQueue(proposal_ttl_seconds=60.0)
     events: list[dict] = []
     queue.subscribe(events.append)
-    task = asyncio.create_task(queue.request("write_file", {"path": "C:/x.txt", "password": "hunter2"}))
-    await asyncio.sleep(0.05)
+    async def _noop() -> str:
+        return "ok"
+    proposal = queue.create_proposal(
+        "write_file",
+        {"path": "C:/x.ps1", "password": "hunter2"},
+        risk_level="critical",
+        requires_pin=True,
+        reason="极高危操作",
+        action=_noop,
+        action_category="文件写入",
+        action_summary="[文件写入] 新建 x.ps1",
+    )
     pending = queue.pending()
     assert len(pending) == 1
     assert pending[0]["arguments"]["password"] == "[已隐藏]"
-    assert queue.resolve(pending[0]["id"], True) is True
-    result = await task
-    assert result.approved is True
-    assert result.reason == "approved"
-    assert any(event["type"] == "approval_request" for event in events)
-
-
-async def test_approval_rejected() -> None:
-    queue = ApprovalQueue(timeout_seconds=5.0)
-    task = asyncio.create_task(queue.request("run_command", {"command": "npm run build"}))
-    await asyncio.sleep(0.05)
-    approval_id = queue.pending()[0]["id"]
-    assert queue.resolve(approval_id, False) is True
-    result = await task
-    assert result.approved is False
-    assert result.reason == "rejected"
-
-
-async def test_approval_timeout_auto_rejects() -> None:
-    queue = ApprovalQueue(timeout_seconds=0.05)
-    result = await queue.request("run_command", {"command": "dir"})
-    assert result.approved is False
-    assert result.reason == "timeout"
+    assert pending[0]["action_category"] == "文件写入"
+    assert pending[0]["action_summary"] == "[文件写入] 新建 x.ps1"
+    assert any(event["type"] == "proposal_created" for event in events)
+    popped = queue.pop_proposal(proposal.id)
+    assert popped is not None
     assert queue.pending_count() == 0
 
 
-async def test_unknown_approval_id_rejected() -> None:
-    queue = ApprovalQueue()
-    assert queue.resolve("does-not-exist", True) is False
+async def test_proposal_reject_and_expiry() -> None:
+    queue = ApprovalQueue(proposal_ttl_seconds=0.05)
+    async def _noop() -> str:
+        return "ok"
+    p1 = queue.create_proposal("run_bash", {"command": "rm -f a"}, risk_level="critical", requires_pin=True, reason="del", action=_noop, ttl=60.0)
+    assert queue.reject_proposal(p1.id) is not None
+    assert queue.get_proposal(p1.id) is None
+    p2 = queue.create_proposal("run_bash", {"command": "rm -f b"}, risk_level="critical", requires_pin=True, reason="del", action=_noop, ttl=0.02)
+    await asyncio.sleep(0.05)
+    assert queue.get_proposal(p2.id) is None
+    assert queue.pending_count() == 0
+
+
+def test_summarize_action_covers_common_tools(tmp_path: Path) -> None:
+    s_git = summarize_action("run_bash", {"command": "cd repo && git add . && git push --force origin main"})
+    assert s_git.category == "Git 操作"
+    assert "强制推送" in s_git.summary
+    assert "复合命令" in s_git.summary
+
+    s_test = summarize_action("run_bash", {"command": "pytest tests/test_security.py"})
+    assert s_test.category == "运行脚本/测试"
+    assert "pytest" in s_test.summary
+
+    s_pip = summarize_action("run_bash", {"command": "pip install httpx pydantic fastapi uvicorn"})
+    assert s_pip.category == "安装依赖"
+    assert "等 4 个" in s_pip.summary
+
+    s_del = summarize_action("run_powershell", {"command": "Remove-Item -Recurse -Force dist"})
+    assert s_del.category == "文件删除/移动"
+    assert "递归/强制删除" in s_del.summary
+
+    s_net = summarize_action("run_bash", {"command": "curl -H 'Authorization: Bearer topsecret123' https://api.example.com/v1"})
+    assert s_net.category == "网络请求"
+    assert "api.example.com" in s_net.summary
+    assert "topsecret123" not in s_net.summary
+
+    existing = tmp_path / "demo.py"
+    existing.write_text("x = 1\n", encoding="utf-8")
+    s_ov = summarize_action("write_file", {"path": str(existing), "content": "x = 2\ny = 3\n"}, workspaces=[str(tmp_path)])
+    assert s_ov.category == "文件写入"
+    assert "覆写" in s_ov.summary and "demo.py" in s_ov.summary
+
+    s_new = summarize_action("write_file", {"path": str(tmp_path / "new.py"), "content": "a = 1"}, workspaces=[str(tmp_path)])
+    assert "新建" in s_new.summary and "new.py" in s_new.summary
+
+    s_edit = summarize_action("edit_file", {"path": str(existing), "old_text": "a\nb", "new_text": "c"}, workspaces=[str(tmp_path)])
+    assert s_edit.category == "局部编辑"
+    assert "替换 2 行 -> 1 行" in s_edit.summary
+
+    s_dl = summarize_action("download_url_to_workspace", {"url": "https://files.example.org/a.zip", "dest_path": str(tmp_path / "a.zip")}, workspaces=[str(tmp_path)])
+    assert s_dl.category == "下载文件"
+    assert "files.example.org" in s_dl.summary and "a.zip" in s_dl.summary
+
+    s_bg = summarize_action("start_background_task", {"command": "python server.py"})
+    assert s_bg.category == "运行脚本/测试"
+    assert "后台启动" in s_bg.summary
 
 
 def test_redact_arguments_truncates() -> None:

@@ -6,7 +6,7 @@ cd /d "%~dp0"
 if not exist ".venv\Scripts\pythonw.exe" goto :novenv
 
 echo 正在启动 Gemini PC Control ...
-start "" "%~dp0.venv\Scripts\pythonw.exe" -m src.main_desktop
+start "" "%~dp0.venv\Scripts\pythonw.exe" -m src.main_desktop --watch
 
 set /a tries=0
 :wait
@@ -23,6 +23,7 @@ goto :slow
 echo.
 echo [OK] 已启动，窗口标题 Gemini PC Control
 echo      面板 http://127.0.0.1:18766/ui
+echo      自动热重载：已开启（保存 src\ 下代码后自动蓝绿切流）
 echo      关闭窗口即停止服务与公网隧道。
 ping -n 4 127.0.0.1 >nul
 exit /b 0

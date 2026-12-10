@@ -11,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from ..security.action_summarizer import summarize_action
 from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
@@ -19,8 +20,18 @@ from .common import ToolDeps
 logger = logging.getLogger("src.mcp.approval")
 
 
-def _verify_pin(deps: ToolDeps, *, pin: str | None, tool: str, approval_id: str,
-                arguments: dict[str, Any], client_id: str | None, subject: str | None) -> None:
+def _verify_pin(
+    deps: ToolDeps,
+    *,
+    pin: str | None,
+    tool: str,
+    approval_id: str,
+    arguments: dict[str, Any],
+    client_id: str | None,
+    subject: str | None,
+    action_category: str | None = None,
+    action_summary: str | None = None,
+) -> None:
     limiter_key = client_id or "chat"
     remaining = deps.approvals.pin_limiter.remaining_lock(limiter_key)
     if remaining > 0:
@@ -36,6 +47,8 @@ def _verify_pin(deps: ToolDeps, *, pin: str | None, tool: str, approval_id: str,
             arguments=redact_arguments(arguments),
             client_id=client_id,
             subject=subject,
+            action_category=action_category,
+            action_summary=action_summary,
             detail={"approval_id": approval_id, "locked_sec": lock_for},
         )
         if lock_for > 0:
@@ -51,7 +64,7 @@ async def confirm_pending_action(
     pin: str | None = None,
     allow_session_minutes: int = 0,
 ) -> Any:
-    """Confirm or reject a pending two-phase proposal created in gemini_chat mode."""
+    """Confirm or reject a pending two-phase proposal in Gemini chat."""
     started = time.perf_counter()
     client_id, subject = _current_client()
     snapshot = deps.state.snapshot()
@@ -62,10 +75,6 @@ async def confirm_pending_action(
     proposal = deps.approvals.get_proposal(approval_id)
     if proposal is None:
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
-
-    # Enforce approval mode boundary (unless proposal came from desktop timeout fallback)
-    if snapshot["approval_mode"] != "gemini_chat" and not proposal.from_desktop_timeout:
-        raise ToolError("当前不是对话内确认模式，无法通过 confirm_pending_action 执行")
 
     # Enforce client ownership isolation
     if proposal.client_id and client_id and proposal.client_id != client_id:
@@ -80,6 +89,8 @@ async def confirm_pending_action(
             arguments=redact_arguments(proposal.arguments),
             client_id=client_id,
             subject=subject,
+            action_category=proposal.action_category or None,
+            action_summary=proposal.action_summary or None,
             detail={"approval_id": approval_id},
         )
         return {"status": "rejected", "approval_id": approval_id, "tool": proposal.tool}
@@ -95,6 +106,8 @@ async def confirm_pending_action(
             arguments=proposal.arguments,
             client_id=client_id,
             subject=subject,
+            action_category=proposal.action_category or None,
+            action_summary=proposal.action_summary or None,
         )
 
     # Re-verify emergency_stop & tool switch right before execution
@@ -132,6 +145,8 @@ async def confirm_pending_action(
         arguments=redact_arguments(popped.arguments),
         client_id=client_id,
         subject=subject,
+        action_category=popped.action_category or None,
+        action_summary=popped.action_summary or None,
         detail={
             "approval_id": approval_id,
             "requires_pin": needs_pin,
@@ -152,6 +167,8 @@ async def confirm_pending_action(
             client_id=client_id,
             subject=subject,
             approval="approved_in_chat",
+            action_category=popped.action_category or None,
+            action_summary=popped.action_summary or None,
         )
         raise
     except SecurityError as exc:
@@ -164,6 +181,8 @@ async def confirm_pending_action(
             client_id=client_id,
             subject=subject,
             approval="approved_in_chat",
+            action_category=popped.action_category or None,
+            action_summary=popped.action_summary or None,
         )
         raise ToolError(str(exc)) from exc
     except Exception as exc:
@@ -178,6 +197,8 @@ async def confirm_pending_action(
             client_id=client_id,
             subject=subject,
             approval="approved_in_chat",
+            action_category=popped.action_category or None,
+            action_summary=popped.action_summary or None,
         )
         raise ToolError(message) from exc
 
@@ -189,6 +210,8 @@ async def confirm_pending_action(
         client_id=client_id,
         subject=subject,
         approval="approved_in_chat",
+        action_category=popped.action_category or None,
+        action_summary=popped.action_summary or None,
     )
     return result
 
@@ -228,6 +251,7 @@ async def request_work_lease(
         "command_prefixes": prefixes,
         "summary": summary or f"申请 {clamped_minutes} 分钟工作区开发租约",
     }
+    action_sum = summarize_action("request_work_lease", lease_args, workspaces=snapshot.get("workspaces") or ())
 
     async def _grant() -> dict[str, Any]:
         lease = deps.approvals.grant_scoped_lease(
@@ -240,9 +264,6 @@ async def request_work_lease(
         )
         return {"status": "lease_granted", "lease": lease.public_view()}
 
-    if snapshot["approval_mode"] == "auto":
-        return await _grant()
-
     proposal = deps.approvals.create_proposal(
         "request_work_lease",
         lease_args,
@@ -251,6 +272,8 @@ async def request_work_lease(
         reason="签发作用域免确认租约需验证 1 次审批 PIN（极高危操作仍始终需 PIN）",
         action=_grant,
         client_id=client_id,
+        action_category=action_sum.category,
+        action_summary=action_sum.summary,
     )
     deps.audit.approval(
         tool="request_work_lease",
@@ -259,18 +282,22 @@ async def request_work_lease(
         arguments=redact_arguments(lease_args),
         client_id=client_id,
         subject=subject,
+        action_category=action_sum.category,
+        action_summary=action_sum.summary,
         detail={"approval_id": proposal.id, "requires_pin": True},
     )
     return {
         "status": "approval_required",
         "approval_id": proposal.id,
         "tool": "request_work_lease",
+        "action_category": action_sum.category,
+        "action_summary": action_sum.summary,
         "risk_level": "critical",
         "requires_pin": True,
         "reason": proposal.reason,
         "expires_in_sec": int(max(1, proposal.expires_at - time.time())),
         "arguments_preview": proposal.preview_arguments,
-        "instruction": "请向用户展示本次任务的权限范围与时长，请用户回复 1 次审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 签发租约；签发后范围内的常规读写与命令将自动放行，极高危操作仍需 PIN。",
+        "instruction": "请优先向用户展示 action_summary 与权限范围，请用户回复 1 次审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 签发租约；极高危操作仍始终需 PIN。",
     }
 
 
@@ -291,7 +318,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         pin: str | None = None,
         allow_session_minutes: int = 0,
     ) -> Any:
-        """在 gemini_chat 模式下确认或拒绝待执行提案；极高危提案或申请 allow_session_minutes（1-60）作用域租约时需用户提供审批 PIN。"""
+        """在对话内确认或拒绝待执行提案；极高危提案或申请 allow_session_minutes（1-60）作用域租约时需用户提供审批 PIN。"""
         return await confirm_pending_action(
             deps,
             approval_id,

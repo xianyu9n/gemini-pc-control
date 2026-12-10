@@ -1,17 +1,13 @@
-"""Human-in-the-loop approval queue: desktop SSE mode, Gemini in-chat 2-phase proposals,
-and fine-grained Scoped Leases with idle TTL.
-"""
+"""Human-in-the-loop approval queue: Gemini in-chat 2-phase proposals and Scoped Leases."""
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
 import os
 import secrets
 import time
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
@@ -39,34 +35,6 @@ _SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command"})
 _TASK_TOOLS = frozenset({"start_background_task", "stop_background_task"})
 
 
-@dataclass(frozen=True)
-class ApprovalResult:
-    approved: bool
-    reason: str  # approved | rejected | timeout | cancelled
-    approval_id: str
-    grant_lease_minutes: int = 0
-
-
-@dataclass
-class PendingApproval:
-    id: str
-    tool: str
-    arguments: dict[str, Any]
-    created_at: float
-    expires_at: float
-    future: asyncio.Future[tuple[bool, int]] = field(repr=False)
-
-    def public_view(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "tool": self.tool,
-            "arguments": self.arguments,
-            "created_at": self.created_at,
-            "expires_at": self.expires_at,
-            "mode": "desktop",
-        }
-
-
 @dataclass
 class PendingProposal:
     """Two-phase confirmation proposal returned to Gemini chat for user review."""
@@ -83,7 +51,8 @@ class PendingProposal:
     expires_at: float
     action: Callable[[], Awaitable[Any]] = field(repr=False)
     client_id: str | None = None
-    from_desktop_timeout: bool = False
+    action_category: str = ""
+    action_summary: str = ""
     estimated_bytes: int = 0
 
     def is_expired(self, now: float | None = None) -> bool:
@@ -94,6 +63,8 @@ class PendingProposal:
         return {
             "id": self.id,
             "tool": self.tool,
+            "action_category": self.action_category,
+            "action_summary": self.action_summary,
             "arguments": self.preview_arguments,
             "risk_level": self.risk_level,
             "requires_pin": self.requires_pin,
@@ -137,10 +108,8 @@ class ScopedLease:
     ) -> bool:
         if not self.is_active(now):
             return False
-        # Client isolation: if lease is bound to a client_id, require match
         if self.client_id and client_id and self.client_id != client_id:
             return False
-        # Capability check
         if "all_high_risk" not in self.capabilities:
             if tool in _WRITE_TOOLS and "workspace_write" not in self.capabilities:
                 return False
@@ -150,7 +119,6 @@ class ScopedLease:
                 return False
             elif tool not in (_WRITE_TOOLS | _SHELL_TOOLS | _TASK_TOOLS):
                 return False
-        # Command prefix check (if restricted)
         if self.command_prefixes and tool in (_SHELL_TOOLS | {"start_background_task"}):
             cmd_text = str(arguments.get("command") or "").strip()
             first = cmd_text.split(None, 1)[0].rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower() if cmd_text else ""
@@ -158,7 +126,6 @@ class ScopedLease:
                 first = first[:-4]
             if first not in self.command_prefixes:
                 return False
-        # Workspace scope check (if restricted)
         if self.workspaces:
             target_path = arguments.get("path") or arguments.get("dest_path") or arguments.get("cwd")
             if target_path:
@@ -266,7 +233,7 @@ def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
 
 
 def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVIEW_CHARS) -> dict[str, Any]:
-    """Trim long values so the panel card stays readable and secrets are not shown."""
+    """Trim long values so previews stay readable and secrets are not shown."""
     redacted: dict[str, Any] = {}
     for key, value in arguments.items():
         name = str(key)
@@ -282,19 +249,16 @@ def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVI
 
 
 class ApprovalQueue:
-    """In-memory, single-owner approval queue supporting desktop modals, chat proposals, and scoped leases."""
+    """In-memory, single-owner approval queue for Gemini in-chat proposals and scoped leases."""
 
     def __init__(
         self,
         *,
-        timeout_seconds: float = 90.0,
         proposal_ttl_seconds: float = 180.0,
         state_store: Any = None,
     ) -> None:
-        self.timeout_seconds = timeout_seconds
         self.proposal_ttl_seconds = proposal_ttl_seconds
         self._state_store = state_store
-        self._pending: dict[str, PendingApproval] = {}
         self._proposals: dict[str, PendingProposal] = {}
         self._leases: dict[str, ScopedLease] = {}
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
@@ -347,82 +311,13 @@ class ApprovalQueue:
             except Exception:  # pragma: no cover - UI listener must not break tools
                 logger.exception("审批监听器执行失败")
 
-    # -- synchronous desktop modal queue ----------------------------------
-    async def request(
-        self,
-        tool: str,
-        arguments: Mapping[str, Any],
-        *,
-        timeout: float | None = None,
-    ) -> ApprovalResult:
-        if self._closed:
-            raise RuntimeError("审批队列已关闭")
-        approval_id = uuid.uuid4().hex
-        now = time.time()
-        timeout = self.timeout_seconds if timeout is None else timeout
-        future: asyncio.Future[tuple[bool, int]] = asyncio.get_running_loop().create_future()
-        pending = PendingApproval(
-            id=approval_id,
-            tool=tool,
-            arguments=redact_arguments(arguments),
-            created_at=now,
-            expires_at=now + timeout,
-            future=future,
-        )
-        self._pending[approval_id] = pending
-        self._notify({"type": "approval_request", "approval": pending.public_view()})
-        logger.info("等待主人审批: %s (%s)", tool, approval_id[:8])
-        grant_lease_minutes = 0
-        try:
-            approved, grant_lease_minutes = await asyncio.wait_for(future, timeout=timeout)
-            reason = "approved" if approved else "rejected"
-        except asyncio.TimeoutError:
-            approved = False
-            reason = "timeout"
-            logger.warning("审批超时自动拒绝: %s (%s)", tool, approval_id[:8])
-        except asyncio.CancelledError:
-            approved = False
-            reason = "cancelled"
-            raise
-        finally:
-            self._pending.pop(approval_id, None)
-            if not future.done():
-                future.cancel()
-        self._notify({
-            "type": "approval_decision",
-            "approval_id": approval_id,
-            "approved": approved,
-            "reason": reason,
-        })
-        return ApprovalResult(
-            approved=approved,
-            reason=reason,
-            approval_id=approval_id,
-            grant_lease_minutes=grant_lease_minutes,
-        )
-
-    def resolve(self, approval_id: str, approved: bool, *, grant_lease_minutes: int = 0) -> bool:
-        pending = self._pending.get(approval_id)
-        if pending is not None and not pending.future.done():
-            minutes = max(0, min(int(grant_lease_minutes), 60)) if approved else 0
-            pending.future.set_result((bool(approved), minutes))
-            return True
-        # Desktop panel can reject a pending chat proposal if desired
-        proposal = self._proposals.get(approval_id)
-        if proposal is not None and not approved:
-            self.reject_proposal(approval_id)
-            return True
-        return False
-
     def pending(self) -> list[dict[str, Any]]:
         self._prune_proposals()
-        return [item.public_view() for item in self._pending.values()] + [
-            item.public_view() for item in self._proposals.values()
-        ]
+        return [item.public_view() for item in self._proposals.values()]
 
     def pending_count(self) -> int:
         self._prune_proposals()
-        return len(self._pending) + len(self._proposals)
+        return len(self._proposals)
 
     # -- two-phase Gemini in-chat proposals --------------------------------
     def create_proposal(
@@ -436,7 +331,8 @@ class ApprovalQueue:
         action: Callable[[], Awaitable[Any]],
         ttl: float | None = None,
         client_id: str | None = None,
-        from_desktop_timeout: bool = False,
+        action_category: str = "",
+        action_summary: str = "",
     ) -> PendingProposal:
         if self._closed:
             raise RuntimeError("审批队列已关闭")
@@ -460,7 +356,8 @@ class ApprovalQueue:
             expires_at=now + ttl_sec,
             action=action,
             client_id=client_id,
-            from_desktop_timeout=from_desktop_timeout,
+            action_category=action_category,
+            action_summary=action_summary,
             estimated_bytes=est_bytes,
         )
         self._proposals[proposal_id] = proposal
@@ -635,9 +532,5 @@ class ApprovalQueue:
             self._leases.clear()
         else:
             self.revoke_all_leases()
-        for pending in list(self._pending.values()):
-            if not pending.future.done():
-                pending.future.set_result((False, 0))
-        self._pending.clear()
         self._proposals.clear()
         self._notify({"type": "approval_cleared", "reason": reason})

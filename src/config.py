@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 ShellName = Literal["git_bash", "pwsh"]
 SandboxMode = Literal["whitelist", "full_disk"]
-ApprovalMode = Literal["gemini_chat", "high_risk", "auto"]
+ApprovalMode = Literal["gemini_chat"]
 TunnelProvider = Literal["tailscale", "ngrok", "none"]
 
 #: 16 tools registered on the MCP server (order matches the spec table).
@@ -487,8 +487,14 @@ class RuntimeState(BaseModel):
     enabled_shells: list[ShellName] = Field(default_factory=lambda: ["git_bash", "pwsh"])
     default_shell: ShellName = "git_bash"
     tool_switches: dict[str, bool] = Field(default_factory=default_tool_switches)
-    reversible_workspace_auto: bool = False
-    desktop_timeout_fallback_to_chat: bool = True
+
+    @field_validator("approval_mode", mode="before")
+    @classmethod
+    def _migrate_approval_mode(cls, value: Any) -> str:
+        if value in {"high_risk", "auto"}:
+            logger.warning("审批模式 %r 已废弃，已自动收敛为 gemini_chat", value)
+            return "gemini_chat"
+        return value
 
     @field_validator("workspaces")
     @classmethod

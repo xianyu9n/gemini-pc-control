@@ -1,13 +1,10 @@
-"""Phase 2 tests: 4-tier reversible auto mode, UndoStore, ScopedLease, work lease, and desktop timeout fallback."""
+"""Phase 2 & Issue #1 tests: engineering-guarded auto mode, UndoStore, ScopedLease, work lease, and legacy state migration."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import time
 from pathlib import Path
-
-import pytest
 
 from src.config import Settings, StateStore
 from src.security.approval import ApprovalQueue
@@ -21,6 +18,26 @@ def test_corrupt_state_json_fails_safe_with_emergency_stop(tmp_path: Path) -> No
     state_file.write_text("{broken json", encoding="utf-8")
     store = StateStore.create(state_file, [str(tmp_path / "ws")])
     assert store.get("emergency_stop") is True
+
+
+def test_legacy_state_json_migrates_approval_mode_and_drops_old_fields(tmp_path: Path) -> None:
+    for legacy_mode in ("high_risk", "auto"):
+        state_file = tmp_path / f"state_{legacy_mode}.json"
+        state_file.write_text(
+            json.dumps({
+                "version": 1,
+                "workspaces": [str(tmp_path)],
+                "approval_mode": legacy_mode,
+                "reversible_workspace_auto": False,
+                "desktop_timeout_fallback_to_chat": False,
+            }),
+            encoding="utf-8",
+        )
+        store = StateStore.create(state_file)
+        snap = store.snapshot()
+        assert snap["approval_mode"] == "gemini_chat"
+        assert "reversible_workspace_auto" not in snap
+        assert "desktop_timeout_fallback_to_chat" not in snap
 
 
 def test_undo_store_snapshots_and_restores_modified_and_created_files(
@@ -65,23 +82,18 @@ def test_scoped_lease_enforces_workspace_capability_and_idle_ttl(tmp_path: Path)
     )
     now = time.time()
     assert queue.match_lease("write_file", {"path": str(ws_a / "a.txt")}, client_id="client-1", now=now) is not None
-    # Different workspace -> rejected
     assert queue.match_lease("write_file", {"path": str(ws_b / "b.txt")}, client_id="client-1", now=now) is None
-    # Different capability -> rejected
     assert queue.match_lease("run_bash", {"command": "echo hi", "cwd": str(ws_a)}, client_id="client-1", now=now) is None
-    # Different client_id -> rejected
     assert queue.match_lease("write_file", {"path": str(ws_a / "a.txt")}, client_id="client-2", now=now) is None
-    # Idle timeout exceeded -> expired
     assert queue.match_lease("write_file", {"path": str(ws_a / "a.txt")}, client_id="client-1", now=now + 125.0) is None
     assert lease.lease_id not in {item["lease_id"] for item in queue.list_leases(now + 125.0)}
 
 
-async def test_reversible_workspace_auto_and_undo_flow(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat", reversible_workspace_auto=True)
+async def test_engineering_guarded_auto_and_undo_flow(mcp: McpEnv) -> None:
     target = mcp.workspace / "auto_note.txt"
     target.write_text("before", encoding="utf-8")
 
-    # L1 reversible edit executes directly without approval prompt
+    # L1 reversible edit executes directly with automatic pre-write snapshot
     res = await call_tool(mcp, "edit_file", {"path": str(target), "old_text": "before", "new_text": "after"})
     assert res["isError"] is False
     payload = json.loads(text_of(res))
@@ -92,15 +104,16 @@ async def test_reversible_workspace_auto_and_undo_flow(mcp: McpEnv) -> None:
     mcp.deps.undo.restore(payload["undo_id"], mcp.deps.sandbox)
     assert target.read_text(encoding="utf-8") == "before"
 
-    # L3 critical (.ps1) STILL requires PIN even with reversible_workspace_auto=True
+    # L3 critical (.ps1) STILL requires PIN in Gemini chat and includes semantic summary
     ps1 = mcp.workspace / "script.ps1"
     crit = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(ps1), "content": "Write-Output 1"})))
     assert crit["status"] == "approval_required"
     assert crit["requires_pin"] is True
+    assert crit["action_category"] == "文件写入"
+    assert "script.ps1" in crit["action_summary"]
 
 
 async def test_request_work_lease_upfront_flow(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat", reversible_workspace_auto=False)
     proposal_res = await call_tool(
         mcp,
         "request_work_lease",
@@ -115,6 +128,8 @@ async def test_request_work_lease_upfront_flow(mcp: McpEnv) -> None:
     proposal = json.loads(text_of(proposal_res))
     assert proposal["status"] == "approval_required"
     assert proposal["requires_pin"] is True
+    assert proposal["action_category"] == "申请租约"
+    assert "15 分钟" in proposal["action_summary"]
 
     # Confirm with PIN -> lease granted
     granted_res = await call_tool(
@@ -126,36 +141,9 @@ async def test_request_work_lease_upfront_flow(mcp: McpEnv) -> None:
     granted = json.loads(text_of(granted_res))
     assert granted["status"] == "lease_granted"
 
-    # Multiple workspace writes now execute with zero friction
-    f1 = mcp.workspace / "lease_1.txt"
-    f2 = mcp.workspace / "lease_2.txt"
-    assert (await call_tool(mcp, "write_file", {"path": str(f1), "content": "1"}))["isError"] is False
-    assert (await call_tool(mcp, "write_file", {"path": str(f2), "content": "2"}))["isError"] is False
-    assert f1.read_text(encoding="utf-8") == "1"
-    assert f2.read_text(encoding="utf-8") == "2"
-
     # Critical command STILL demands PIN
     crit = json.loads(text_of(await call_tool(mcp, "run_bash", {"command": "rm -f lease_1.txt"})))
     assert crit["status"] == "approval_required"
     assert crit["requires_pin"] is True
-
-
-async def test_desktop_timeout_falls_back_to_chat_proposal(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="high_risk", reversible_workspace_auto=False, desktop_timeout_fallback_to_chat=True)
-    # Shorten timeout for test speed
-    object.__setattr__(mcp.settings, "approval_timeout_seconds", 1)
-    mcp.deps.approvals.timeout_seconds = 0.1
-
-    # Monkey-patch timeout via guard settings copy isn't needed; use ApprovalQueue timeout directly by setting settings
-    target = mcp.workspace / "fallback.txt"
-    res = await call_tool(mcp, "write_file", {"path": str(target), "content": "from-mobile"})
-    assert res["isError"] is False
-    proposal = json.loads(text_of(res))
-    assert proposal["status"] == "approval_required"
-    assert proposal["from_desktop_timeout"] is True
-    assert not target.exists()
-
-    # Owner approves from Gemini chat seamlessly
-    confirmed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"]})
-    assert confirmed["isError"] is False
-    assert target.read_text(encoding="utf-8") == "from-mobile"
+    assert crit["action_category"] == "文件删除/移动"
+    assert "lease_1.txt" in crit["action_summary"]

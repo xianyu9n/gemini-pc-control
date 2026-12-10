@@ -1,4 +1,4 @@
-"""Admin-port management API, live approval bridge and SSE feeds (18766 only).
+"""Admin-port management API and SSE feeds (18766 only).
 
 All routes here are mounted behind the loopback Host/Origin guard in
 main_server.AdminHostGuard, so nothing on this port is reachable through a
@@ -12,10 +12,10 @@ import json
 import logging
 from typing import Any, Callable
 
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
-from pydantic import ValidationError
 
 from ..config import Settings, StateStore
 from ..mcp_server.common import ToolDeps
@@ -74,31 +74,6 @@ def build_admin_routes(
             deps.approvals.revoke_session_lease()
             logger.warning("急停已启用：所有 MCP 工具将被拒绝，对话租约已撤销")
         return _json({"state": snapshot, "emergency_stop": active})
-
-    # -- approvals ---------------------------------------------------------
-    async def list_approvals(request: Request) -> JSONResponse:
-        return _json({"approvals": deps.approvals.pending()})
-
-    async def resolve_approval(request: Request) -> JSONResponse:
-        approval_id = request.path_params["approval_id"]
-        try:
-            payload = await _body(request)
-        except ValueError as exc:
-            return _json({"detail": str(exc)}, 400)
-        approved = bool(payload.get("approved", False))
-        try:
-            grant_lease_minutes = int(payload.get("grant_lease_minutes", 0) or 0)
-        except (TypeError, ValueError):
-            grant_lease_minutes = 0
-        resolved = deps.approvals.resolve(
-            approval_id,
-            approved,
-            grant_lease_minutes=grant_lease_minutes,
-        )
-        if not resolved:
-            return _json({"detail": "审批请求不存在或已处理"}, 404)
-        logger.info("面板已处理审批 %s -> %s (lease=%sm)", approval_id[:8], approved, grant_lease_minutes)
-        return _json({"ok": True, "approved": approved, "grant_lease_minutes": grant_lease_minutes})
 
     # -- leases & undo -----------------------------------------------------
     async def list_leases(request: Request) -> JSONResponse:
@@ -178,7 +153,7 @@ def build_admin_routes(
     async def tunnel_stop(request: Request) -> JSONResponse:
         try:
             state = await tunnel.stop()
-        except Exception as exc:  # pragma: no cover
+        except Exception as exc:  # pragma: no cover - CLI failure path
             logger.exception("关闭隧道失败")
             return _json({"detail": "关闭隧道失败: " + str(exc)}, 500)
         return _json({"tunnel": state})
@@ -246,8 +221,6 @@ def build_admin_routes(
     return [
         Route("/api/state", update_state, methods=["PATCH"], max_body_size=65536),
         Route("/api/emergency-stop", emergency_stop, methods=["POST"], max_body_size=8192),
-        Route("/api/approvals", list_approvals, methods=["GET"]),
-        Route("/api/approvals/{approval_id}", resolve_approval, methods=["POST"], max_body_size=8192),
         Route("/api/leases", list_leases, methods=["GET"]),
         Route("/api/leases/{lease_id}/revoke", revoke_lease, methods=["POST"]),
         Route("/api/undo", list_undo, methods=["GET"]),

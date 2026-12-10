@@ -119,6 +119,8 @@ class AuditLog:
         subject: str | None = None,
         arguments: Mapping[str, Any] | None = None,
         approval: str | None = None,
+        action_category: str | None = None,
+        action_summary: str | None = None,
         detail: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -132,6 +134,8 @@ class AuditLog:
             "subject": subject,
             "arguments": dict(arguments) if arguments else None,
             "approval": approval,
+            "action_category": action_category,
+            "action_summary": action_summary,
             "detail": dict(detail) if detail else None,
         }
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"

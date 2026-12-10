@@ -68,7 +68,7 @@ def mint_access_token(service: MCPService, settings: Settings) -> str:
 
 @pytest.fixture
 async def mcp(settings: Settings, store: StateStore) -> AsyncIterator[McpEnv]:
-    store.set(approval_mode="auto")
+    store.set(approval_mode="gemini_chat")
     service = build_service(settings, store)
     server = DualPortServer.from_settings(
         settings,
@@ -457,7 +457,18 @@ async def test_get_system_status(mcp: McpEnv) -> None:
 
 
 async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
-    result = await call_tool(mcp, "take_screenshot", {"monitor": 0, "max_width": 800, "quality": 70})
+    proposal_res = await call_tool(mcp, "take_screenshot", {"monitor": 0, "max_width": 800, "quality": 70})
+    assert proposal_res["isError"] is False
+    proposal = json.loads(text_of(proposal_res))
+    assert proposal["status"] == "approval_required"
+    assert proposal["requires_pin"] is True
+    assert proposal["action_category"] == "屏幕截图"
+
+    result = await call_tool(
+        mcp,
+        "confirm_pending_action",
+        {"approval_id": proposal["approval_id"], "pin": "2580"},
+    )
     if result["isError"]:
         # A locked/remote session may have no capturable desktop; the tool must still
         # fail with a clear ToolError rather than crash.
@@ -473,43 +484,17 @@ async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Human approval
+# Engineering-guarded auto execution (L0/L1/L2) + Audit summary
 # ---------------------------------------------------------------------------
-async def test_high_risk_tool_waits_for_approval(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="high_risk")
-    target = mcp.workspace / "approved.txt"
-    task = asyncio.create_task(call_tool(mcp, "write_file", {"path": str(target), "content": "approved"}))
-    approval_id = None
-    for _ in range(50):
-        pending = mcp.service.deps.approvals.pending()
-        if pending:
-            approval_id = pending[0]["id"]
-            break
-        await asyncio.sleep(0.05)
-    assert approval_id is not None, "面板应收到审批请求"
-    assert mcp.service.deps.approvals.resolve(approval_id, True) is True
-    result = await asyncio.wait_for(task, 10)
+async def test_workspace_write_auto_executes_with_audit_summary(mcp: McpEnv) -> None:
+    target = mcp.workspace / "guarded.txt"
+    result = await call_tool(mcp, "write_file", {"path": str(target), "content": "guarded"})
     assert result["isError"] is False
-    assert target.read_text(encoding="utf-8") == "approved"
-
-
-async def test_high_risk_tool_rejected(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="high_risk")
-    target = mcp.workspace / "rejected.txt"
-    task = asyncio.create_task(call_tool(mcp, "write_file", {"path": str(target), "content": "nope"}))
-    approval_id = None
-    for _ in range(50):
-        pending = mcp.service.deps.approvals.pending()
-        if pending:
-            approval_id = pending[0]["id"]
-            break
-        await asyncio.sleep(0.05)
-    assert approval_id is not None
-    mcp.service.deps.approvals.resolve(approval_id, False)
-    result = await asyncio.wait_for(task, 10)
-    assert result["isError"] is True
-    assert "Approval timed out or rejected by user" in text_of(result)
-    assert not target.exists()
+    assert target.read_text(encoding="utf-8") == "guarded"
+    tail = mcp.service.deps.audit.tail(5)
+    last = [e for e in tail if e.get("tool") == "write_file"][-1]
+    assert last["action_category"] == "文件写入"
+    assert "guarded.txt" in (last["action_summary"] or "")
 
 
 async def test_direct_binary_helpers(mcp: McpEnv) -> None:
@@ -533,31 +518,15 @@ async def test_gemini_chat_auto_allows_readonly_shell(mcp: McpEnv) -> None:
     assert "readonly-ok" in payload["stdout"]
 
 
-async def test_gemini_chat_two_phase_high_risk_no_pin(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat")
-    target = mcp.workspace / "in_chat.txt"
-    first = await call_tool(mcp, "write_file", {"path": str(target), "content": "hello chat"})
-    assert first["isError"] is False
-    proposal = json.loads(text_of(first))
-    assert proposal["status"] == "approval_required"
-    assert proposal["requires_pin"] is False
-    assert not target.exists()
-
-    confirmed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"]})
-    assert confirmed["isError"] is False
-    assert target.read_text(encoding="utf-8") == "hello chat"
-
-    replayed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"]})
-    assert replayed["isError"] is True
-
-
-async def test_gemini_chat_critical_requires_pin(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat")
+async def test_gemini_chat_critical_requires_pin_with_semantic_summary(mcp: McpEnv) -> None:
     script = mcp.workspace / "run.ps1"
     first = await call_tool(mcp, "write_file", {"path": str(script), "content": "Write-Output 1"})
     proposal = json.loads(text_of(first))
     assert proposal["status"] == "approval_required"
     assert proposal["requires_pin"] is True
+    assert proposal["action_category"] == "文件写入"
+    assert "run.ps1" in proposal["action_summary"]
+    assert "action_summary" in proposal["instruction"]
 
     wrong = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"], "pin": "0000"})
     assert wrong["isError"] is True
@@ -567,11 +536,14 @@ async def test_gemini_chat_critical_requires_pin(mcp: McpEnv) -> None:
     assert right["isError"] is False
     assert script.read_text(encoding="utf-8") == "Write-Output 1"
 
+    replayed = await call_tool(mcp, "confirm_pending_action", {"approval_id": proposal["approval_id"], "pin": "2580"})
+    assert replayed["isError"] is True
 
-async def test_gemini_chat_reject_cancels_proposal(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat")
-    target = mcp.workspace / "reject_me.txt"
-    proposal = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(target), "content": "x"})))
+
+async def test_gemini_chat_reject_cancels_critical_proposal(mcp: McpEnv) -> None:
+    script = mcp.workspace / "reject_me.ps1"
+    proposal = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(script), "content": "x"})))
+    assert proposal["status"] == "approval_required"
     rejected = await call_tool(
         mcp,
         "confirm_pending_action",
@@ -579,7 +551,7 @@ async def test_gemini_chat_reject_cancels_proposal(mcp: McpEnv) -> None:
     )
     assert rejected["isError"] is False
     assert json.loads(text_of(rejected))["status"] == "rejected"
-    assert not target.exists()
+    assert not script.exists()
 
 
 async def test_search_files_skips_protected_env(mcp: McpEnv) -> None:
@@ -594,51 +566,15 @@ async def test_search_files_skips_protected_env(mcp: McpEnv) -> None:
 async def test_shell_does_not_inherit_server_secrets(mcp: McpEnv, monkeypatch) -> None:
     monkeypatch.setenv("OWNER_APPROVAL_PASSWORD", "super-secret-pass")
     monkeypatch.setenv("APPROVAL_PIN", "999999")
-    mcp.store.set(approval_mode="auto")
+    mcp.store.set(approval_mode="gemini_chat")
     result = json.loads(text_of(await call_tool(mcp, "run_bash", {"command": "printenv OWNER_APPROVAL_PASSWORD APPROVAL_PIN || true"})))
     assert "super-secret-pass" not in result["stdout"]
     assert "999999" not in result["stdout"]
 
 
-async def test_gemini_chat_session_lease_allows_high_risk_but_still_requires_pin_for_critical(mcp: McpEnv) -> None:
-    mcp.store.set(approval_mode="gemini_chat")
-    f1 = mcp.workspace / "batch1.txt"
-    first = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(f1), "content": "one"})))
-    assert first["status"] == "approval_required"
-
-    # Attempting to grant a session lease WITHOUT PIN MUST be rejected
-    no_pin = await call_tool(
-        mcp,
-        "confirm_pending_action",
-        {"approval_id": first["approval_id"], "allow_session_minutes": 15},
-    )
-    assert no_pin["isError"] is True
-    assert not f1.exists()
-
-    # Approve first and grant a 15-minute scoped lease with valid PIN
-    confirmed = await call_tool(
-        mcp,
-        "confirm_pending_action",
-        {"approval_id": first["approval_id"], "pin": "2580", "allow_session_minutes": 15},
-    )
-    assert confirmed["isError"] is False
-    assert f1.read_text(encoding="utf-8") == "one"
-
-    # Subsequent high_risk file writes & edits execute directly without confirmation
-    f2 = mcp.workspace / "batch2.txt"
-    second = await call_tool(mcp, "write_file", {"path": str(f2), "content": "two"})
-    assert second["isError"] is False
-    assert f2.read_text(encoding="utf-8") == "two"
-
-    # Critical operations MUST STILL require PIN even during an active session lease
-    ps1 = mcp.workspace / "danger.ps1"
-    crit = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(ps1), "content": "echo 1"})))
+async def test_critical_shell_commands_still_require_pin_with_summary(mcp: McpEnv) -> None:
+    crit = json.loads(text_of(await call_tool(mcp, "run_bash", {"command": "rm -rf build_tmp"})))
     assert crit["status"] == "approval_required"
     assert crit["requires_pin"] is True
-    assert not ps1.exists()
-
-    # Revoking lease restores two-phase confirmation for high_risk
-    mcp.service.deps.approvals.revoke_session_lease()
-    f3 = mcp.workspace / "batch3.txt"
-    third = json.loads(text_of(await call_tool(mcp, "write_file", {"path": str(f3), "content": "three"})))
-    assert third["status"] == "approval_required"
+    assert crit["action_category"] == "文件删除/移动"
+    assert "build_tmp" in crit["action_summary"]

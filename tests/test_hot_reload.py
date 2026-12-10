@@ -288,6 +288,9 @@ async def test_reload_blocks_with_active_task_and_notifies_schema_change(
         assert bdata["ok"] is False
         assert bdata["blocked"] is True
         assert bdata["active_tasks"] >= 1
+        assert bdata.get("at")
+        status_blocked = (await adm_client.get("/api/reload/status")).json()
+        assert status_blocked["last_reload"]["at"] == bdata["at"]
 
         # Simulate schema hash drift between gen-1 and gen-2, then force reload
         assert supervisor.active_worker is not None
@@ -299,6 +302,9 @@ async def test_reload_blocks_with_active_task_and_notifies_schema_change(
         assert fdata["ok"] is True
         assert fdata["generation"] == 2
         assert fdata["schema_changed"] is True
+        assert fdata.get("at")
+        status_forced = (await adm_client.get("/api/reload/status")).json()
+        assert status_forced["last_reload"]["at"] == fdata["at"]
 
         # Audit log on gen-2 should record mcp_tools_list_changed
         audit = (await adm_client.get("/api/audit?limit=20")).json()["entries"]

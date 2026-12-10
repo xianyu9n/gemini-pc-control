@@ -66,7 +66,7 @@ def mint_token(service: MCPService, settings: Settings) -> str:
 
 @pytest.fixture
 async def desktop(settings: Settings, store: StateStore) -> AsyncIterator[DesktopEnv]:
-    store.set(approval_mode="auto")
+    store.set(approval_mode="gemini_chat")
     service = build_service(settings, store)
     tunnel = TunnelController(FakeTunnel(settings), store)
     focus_calls: list[int] = []
@@ -134,9 +134,14 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     html = response.text
     assert "16 个工具开关" in html
     assert "急停" in html
-    assert "审批" in html
-    assert "approval-overlay" in html
+    assert "approval-overlay" not in html
+    assert "pill-approvals" not in html
     assert "EventSource" in html
+    assert "btn-reload" in html
+    assert "btn-reload-pull" in html
+    assert "reload-modal" in html
+    assert "btn-reload-force" in html
+    assert "pendingReloadGitPull" in html
     # A "none" tunnel must explain itself instead of pretending to start.
     assert "当前 TUNNEL_PROVIDER=none（本地模式）" in html
 
@@ -180,35 +185,24 @@ async def test_state_api_config_fields(desktop: DesktopEnv) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Approval bridge
+# Desktop approval endpoints removed + audit summary exposure
 # ---------------------------------------------------------------------------
-async def test_approval_through_panel_api(desktop: DesktopEnv) -> None:
-    desktop.store.set(approval_mode="high_risk")
-    target = desktop.workspace / "panel-approved.txt"
-    task = asyncio.create_task(call_tool(desktop, "write_file", {"path": str(target), "content": "ok"}))
-    approval_id = None
-    for _ in range(60):
-        listing = (await desktop.admin.get("/api/approvals")).json()["approvals"]
-        if listing:
-            approval_id = listing[0]["id"]
-            assert listing[0]["tool"] == "write_file"
-            break
-        await asyncio.sleep(0.05)
-    assert approval_id
-    response = await desktop.admin.post("/api/approvals/" + approval_id, json={"approved": True})
-    assert response.status_code == 200
-    result = await asyncio.wait_for(task, 10)
+async def test_desktop_approval_endpoints_removed(desktop: DesktopEnv) -> None:
+    assert (await desktop.admin.get("/api/approvals")).status_code == 404
+    assert (await desktop.admin.post("/api/approvals/not-real", json={"approved": True})).status_code == 404
+
+
+async def test_audit_api_exposes_action_summary(desktop: DesktopEnv) -> None:
+    target = desktop.workspace / "audited.txt"
+    result = await call_tool(desktop, "write_file", {"path": str(target), "content": "ok"})
     assert result["isError"] is False
     assert target.read_text(encoding="utf-8") == "ok"
 
-    audit = (await desktop.admin.get("/api/audit?limit=50")).json()["entries"]
-    approval_entries = [entry for entry in audit if entry.get("event") == "approval"]
-    assert approval_entries and approval_entries[-1]["approval"] == "approved"
-
-
-async def test_unknown_approval_returns_404(desktop: DesktopEnv) -> None:
-    response = await desktop.admin.post("/api/approvals/not-real", json={"approved": True})
-    assert response.status_code == 404
+    audit = (await desktop.admin.get("/api/audit?limit=20")).json()["entries"]
+    write_entries = [entry for entry in audit if entry.get("tool") == "write_file"]
+    assert write_entries
+    assert write_entries[-1]["action_category"] == "文件写入"
+    assert "audited.txt" in (write_entries[-1]["action_summary"] or "")
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +297,6 @@ def test_focus_window_without_gui_is_noop(monkeypatch) -> None:
 # SSE
 # ---------------------------------------------------------------------------
 async def test_sse_stream_delivers_state_change(desktop: DesktopEnv) -> None:
-    desktop.store.set(approval_mode="high_risk")
     got_state = asyncio.Event()
     ready = asyncio.Event()
 
@@ -328,7 +321,7 @@ async def test_sse_stream_delivers_state_change(desktop: DesktopEnv) -> None:
             task = asyncio.create_task(reader())
             try:
                 await asyncio.wait_for(ready.wait(), 5)
-                assert (await desktop.admin.patch("/api/state", json={"approval_mode": "auto"})).status_code == 200
+                assert (await desktop.admin.patch("/api/state", json={"sandbox_mode": "full_disk"})).status_code == 200
                 await asyncio.wait_for(got_state.wait(), 5)
             finally:
                 task.cancel()
@@ -382,44 +375,3 @@ def urlsplit_host(settings: Settings) -> str:
 
     return urlsplit(settings.public_base_url).netloc
 
-async def test_sse_stream_delivers_approval_request(desktop: DesktopEnv) -> None:
-    desktop.store.set(approval_mode="high_risk")
-    target = desktop.workspace / "sse-approved.txt"
-    ready = asyncio.Event()
-    approval_event: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
-    task = asyncio.create_task(call_tool(desktop, "write_file", {"path": str(target), "content": "sse"}))
-
-    async with httpx.AsyncClient(
-        base_url=desktop.admin_url(),
-        headers={"X-Admin-Token": desktop.settings.admin_token_value},
-        timeout=httpx.Timeout(10.0, read=10.0),
-        trust_env=False,
-    ) as stream_client:
-        async with stream_client.stream("GET", "/api/events") as response:
-            async def reader() -> None:
-                current_event = ""
-                async for line in response.aiter_lines():
-                    stripped = line.strip()
-                    if stripped == "event: hello":
-                        ready.set()
-                    elif stripped.startswith("event: "):
-                        current_event = stripped[7:]
-                    elif stripped.startswith("data: ") and current_event == "approval":
-                        payload = json.loads(stripped[6:])
-                        if payload.get("type") == "approval_request" and not approval_event.done():
-                            approval_event.set_result(payload)
-                            return
-
-            reader_task = asyncio.create_task(reader())
-            try:
-                await asyncio.wait_for(ready.wait(), 5)
-                payload = await asyncio.wait_for(approval_event, 10)
-                approval = payload["approval"]
-                assert approval["tool"] == "write_file"
-                resolved = await desktop.admin.post("/api/approvals/" + approval["id"], json={"approved": True})
-                assert resolved.status_code == 200
-                result = await asyncio.wait_for(task, 10)
-                assert result["isError"] is False
-            finally:
-                reader_task.cancel()
-                await asyncio.gather(reader_task, return_exceptions=True)
