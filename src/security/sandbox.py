@@ -22,7 +22,7 @@ import os
 import re
 from pathlib import Path
 
-from ..config import Settings, StateStore, home_dir, project_root
+from ..config import Settings, StateStore, project_root
 
 
 class SecurityError(Exception):
@@ -186,9 +186,9 @@ def _windows_write_dirs() -> list[Path]:
             resolved = _resolve_trusted_env_path(item)
             if resolved is not None:
                 paths.append(resolved)
-    for item in startup_roots:
-        if item is not None:
-            resolved = _resolve_trusted_env_path(str(item))
+    for startup_item in startup_roots:
+        if startup_item is not None:
+            resolved = _resolve_trusted_env_path(str(startup_item))
             if resolved is not None:
                 paths.append(resolved)
     return paths

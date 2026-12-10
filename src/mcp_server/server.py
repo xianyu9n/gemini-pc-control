@@ -25,6 +25,7 @@ from mcp.server.auth.provider import ProviderTokenVerifier
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
@@ -142,7 +143,7 @@ def build_service(settings: Settings, state: StateStore) -> MCPService:
             AuthenticationMiddleware,
             backend=BearerAuthBackend(
                 ProviderTokenVerifier(provider),
-                resource_server_url=settings.resource_url if auth.validate_token_resource else None,
+                resource_server_url=AnyHttpUrl(settings.resource_url) if auth.validate_token_resource else None,
             ),
         ),
         Middleware(AuthContextMiddleware),

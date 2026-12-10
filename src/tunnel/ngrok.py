@@ -46,13 +46,12 @@ class NgrokTunnel(TunnelProvider):
             self._drain_task.cancel()
             try:
                 await self._drain_task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: S110
                 pass
             self._drain_task = None
         self._process = None
 
     async def start(self) -> TunnelState:
-        # Clean up any prior orphaned process before spawning a new one
         await self._cleanup_process()
         self._set("starting", "正在启动 ngrok…")
         try:

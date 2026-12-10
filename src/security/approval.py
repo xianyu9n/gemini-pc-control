@@ -10,7 +10,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from ..oauth.store import AttemptLimiter
 from .sandbox import is_within
@@ -415,8 +415,8 @@ class ApprovalQueue:
         *,
         minutes: int,
         workspaces: list[str] | tuple[str, ...] = (),
-        capabilities: set[str] | frozenset[str] | list[str] = ("all_high_risk",),
-        command_prefixes: set[str] | frozenset[str] | list[str] = (),
+        capabilities: Iterable[str] = ("all_high_risk",),
+        command_prefixes: Iterable[str] = (),
         idle_timeout_sec: float = DEFAULT_LEASE_IDLE_SECONDS,
         client_id: str | None = None,
         summary: str = "",

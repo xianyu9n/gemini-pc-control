@@ -20,7 +20,7 @@ from mcp.server.auth.provider import RefreshToken
 
 from src.config import Settings, StateStore
 from src.main_server import DualPortServer
-from src.mcp_server.server import MCPServer, build_service
+from src.mcp_server.server import build_service
 from src.oauth.store import AttemptLimiter, LocalOwnerProvider, OAuthStore
 
 REDIRECT_URI = "https://gemini.google.com/callback"
@@ -632,8 +632,8 @@ def test_provider_rejects_http_public_redirect() -> None:
 
     provider = LocalOwnerProvider.__new__(LocalOwnerProvider)
     provider.settings = FakeSettings()  # type: ignore[assignment]
-    from pydantic import AnyUrl
     from mcp.shared.auth import OAuthClientInformationFull
+    from pydantic import AnyUrl
 
     info = OAuthClientInformationFull(
         client_id="cid",

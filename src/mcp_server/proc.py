@@ -6,6 +6,7 @@ import asyncio
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -70,7 +71,7 @@ def spawn_hidden_subprocess(args: Sequence[str], **kwargs: Any) -> subprocess.Po
     """Synchronous hidden spawn used by tunnel/desktop helpers."""
     options: dict[str, Any] = dict(hidden_subprocess_kwargs())
     options.update(kwargs)
-    return subprocess.Popen(list(args), **options)
+    return subprocess.Popen(list(args), **options)  # noqa: S603
 
 
 def bash_executable() -> str:
@@ -132,7 +133,7 @@ class ProcessResult:
 
 
 async def _taskkill_tree(pid: int) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             process = await asyncio.create_subprocess_exec(
                 taskkill_executable(), "/F", "/T", "/PID", str(pid),
@@ -156,7 +157,7 @@ def close_subprocess_transport(process: asyncio.subprocess.Process) -> None:
     if transport is not None:
         try:
             transport.close()
-        except Exception:  # pragma: no cover - best effort
+        except Exception:  # pragma: no cover - best effort  # noqa: S110
             pass
 
 
@@ -174,7 +175,7 @@ async def terminate_process_tree(process: asyncio.subprocess.Process, grace: flo
             pass
         try:
             await process.wait()
-        except Exception:  # pragma: no cover
+        except Exception:  # pragma: no cover  # noqa: S110
             pass
     close_subprocess_transport(process)
 
@@ -258,9 +259,9 @@ async def run_process(
 
     try:
         out, out_trunc, err, err_trunc = await asyncio.wait_for(_collect(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
         await terminate_process_tree(process)
-        raise ToolError("命令执行超时（" + str(timeout) + "s），已强制结束进程树")
+        raise ToolError("命令执行超时（" + str(timeout) + "s），已强制结束进程树") from exc
     finally:
         close_subprocess_transport(process)
 

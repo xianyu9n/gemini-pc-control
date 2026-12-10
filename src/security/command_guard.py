@@ -22,7 +22,6 @@ from urllib.parse import urlsplit
 
 from .sandbox import SecurityError
 
-
 # ---------------------------------------------------------------------------
 # Command guard
 # ---------------------------------------------------------------------------
@@ -229,7 +228,7 @@ def resolve_host(host: str) -> set[str]:
     except (socket.gaierror, OSError):
         return addresses
     for info in infos:
-        addresses.add(info[4][0])
+        addresses.add(str(info[4][0]))
     return addresses
 
 
@@ -272,8 +271,8 @@ def validate_public_url(url: str) -> UrlCheck:
         # A literal public IP resolves to itself; anything else failing DNS is refused.
         try:
             ipaddress.ip_address(host)
-        except ValueError:
-            raise SecurityError("域名无法解析，已拒绝下载: " + host)
+        except ValueError as exc:
+            raise SecurityError("域名无法解析，已拒绝下载: " + host) from exc
         addresses = {host}
     for address in addresses:
         if is_blocked_ip(address):

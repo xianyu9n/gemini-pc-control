@@ -29,6 +29,25 @@ from .proc import (
 )
 from .tasks import BackgroundTaskManager
 
+__all__ = [
+    "CREATE_NO_WINDOW",
+    "GIT_BASH_PATH",
+    "MAX_OUTPUT_CHARS",
+    "TIMEOUT_DEFAULT",
+    "TIMEOUT_MAX",
+    "ProcessResult",
+    "ToolDeps",
+    "bash_executable",
+    "clamp_timeout",
+    "decode_console",
+    "hidden_subprocess_kwargs",
+    "pwsh_executable",
+    "run_process",
+    "spawn_hidden_subprocess",
+    "terminate_process_tree",
+    "truncate_text",
+]
+
 
 @dataclass
 class ToolDeps:

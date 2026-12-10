@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .sandbox import Sandbox, SecurityError
+from .sandbox import Sandbox
 
 logger = logging.getLogger("src.security.undo")
 

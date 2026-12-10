@@ -32,11 +32,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Sequence
 
 import httpx
-from starlette.requests import Request
-from starlette.responses import JSONResponse
 
 from .config import Settings, StateStore, is_frozen, project_root
 from .main_server import AccessLogMiddleware, AdminHostGuard, DualPortServer, _send_json
@@ -213,7 +211,7 @@ class AsyncReverseProxy:
                 logger.debug("上游响应流中断: %s %s", method, path, exc_info=True)
                 try:
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001, S110
                     pass
                 return
             finally:
@@ -288,7 +286,7 @@ async def _drain_pipe(stream: asyncio.StreamReader | None, sink: deque[str], lab
                 logger.debug("[%s] %s", label, line)
     except asyncio.CancelledError:
         raise
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
 
@@ -832,7 +830,8 @@ class SupervisorRuntime:
         admin_port: int,
         stderr_lines: deque[str],
     ) -> None:
-        assert self._control_client is not None
+        if self._control_client is None:
+            raise RuntimeError("control client not initialized")
         deadline = time.monotonic() + self.startup_timeout
         pub_url = f"http://{self.settings.host}:{public_port}/health"
         adm_url = f"http://{self.settings.host}:{admin_port}/api/ping"
@@ -864,7 +863,7 @@ class SupervisorRuntime:
                     json={"reason": reason},
                     timeout=3.0,
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110
                 pass
             try:
                 await asyncio.wait_for(proc.wait(), timeout=self.drain_timeout)

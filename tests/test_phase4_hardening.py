@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 import httpx
-import pytest
 
 from src.config import Settings, StateStore
 from src.main_server import AdminHostGuard, create_apps
@@ -108,8 +106,8 @@ async def test_bearer_auth_gate_covers_mcp_subpaths() -> None:
     for path in ("/mcp", "/mcp/", "/mcp/events"):
         msgs: list[dict] = []
 
-        async def send(m):
-            msgs.append(m)
+        async def send(m, out: list[dict] = msgs):
+            out.append(m)
 
         async def recv():
             return {"type": "http.request", "body": b""}

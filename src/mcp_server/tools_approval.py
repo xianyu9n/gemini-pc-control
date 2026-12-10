@@ -76,7 +76,6 @@ async def confirm_pending_action(
     if proposal is None:
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
 
-    # Enforce client ownership isolation
     if proposal.client_id and client_id and proposal.client_id != client_id:
         raise ToolError("无权确认其他客户端发起的待确认提案")
 
@@ -95,7 +94,6 @@ async def confirm_pending_action(
         )
         return {"status": "rejected", "approval_id": approval_id, "tool": proposal.tool}
 
-    # PIN is mandatory for critical proposals AND whenever granting a session/scoped lease
     needs_pin = proposal.requires_pin or allow_session_minutes > 0
     if needs_pin:
         _verify_pin(
@@ -110,14 +108,12 @@ async def confirm_pending_action(
             action_summary=proposal.action_summary or None,
         )
 
-    # Re-verify emergency_stop & tool switch right before execution
     latest = deps.state.snapshot()
     if latest["emergency_stop"]:
         raise ToolError("Emergency stop is active")
     if proposal.tool != "request_work_lease" and not latest["tool_switches"].get(proposal.tool, True):
         raise ToolError("工具已在桌面面板关闭: " + proposal.tool)
 
-    # Verify payload integrity
     actual_hash = canonical_payload_hash(proposal.tool, proposal.arguments)
     if not hmac.compare_digest(actual_hash, proposal.payload_hash):
         deps.approvals.reject_proposal(approval_id)
@@ -244,12 +240,13 @@ async def request_work_lease(
         raise ToolError("capabilities 无效，可选: " + ", ".join(sorted(VALID_LEASE_CAPABILITIES)))
 
     prefixes = [p.strip().lower() for p in (command_prefixes or []) if p and p.strip()]
+    lease_summary = summary or f"申请 {clamped_minutes} 分钟工作区开发租约"
     lease_args = {
         "workspaces": target_workspaces,
         "capabilities": valid_caps,
         "minutes": clamped_minutes,
         "command_prefixes": prefixes,
-        "summary": summary or f"申请 {clamped_minutes} 分钟工作区开发租约",
+        "summary": lease_summary,
     }
     action_sum = summarize_action("request_work_lease", lease_args, workspaces=snapshot.get("workspaces") or ())
 
@@ -260,7 +257,7 @@ async def request_work_lease(
             capabilities=valid_caps,
             command_prefixes=prefixes,
             client_id=client_id,
-            summary=lease_args["summary"],
+            summary=lease_summary,
         )
         return {"status": "lease_granted", "lease": lease.public_view()}
 

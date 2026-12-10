@@ -18,7 +18,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -232,7 +232,7 @@ class BackgroundTaskManager:
 
     # -- stopping ----------------------------------------------------------
     @staticmethod
-    async def _cancel_tasks(records: list["TaskRecord"]) -> None:
+    async def _cancel_tasks(records: Sequence["TaskRecord"]) -> None:
         pending: list[asyncio.Task] = []
         for record in records:
             for attribute in ("reader_task", "waiter_task"):
@@ -286,7 +286,7 @@ class BackgroundTaskManager:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     ).wait(timeout=5)
-                except Exception:  # pragma: no cover - best effort
+                except Exception:  # pragma: no cover - best effort  # noqa: S110
                     pass
                 record.status = "stopped"
                 killed += 1

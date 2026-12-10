@@ -32,7 +32,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.routing import BaseRoute, Route
 
 from .config import TOOL_NAMES, Settings, StateStore, load_settings, resource_path
 from .oauth.middleware import BearerAuthGate
@@ -198,7 +198,7 @@ def create_public_app(
     Only /health, OAuth endpoints and /mcp live here. The desktop panel is
     never mounted on this port, so GET /ui is naturally a 404.
     """
-    routes: list[Route] = [Route("/health", _health, methods=["GET"])]
+    routes: list[BaseRoute] = [Route("/health", _health, methods=["GET"])]
     if extra_routes:
         routes.extend(list(extra_routes))
     if mcp_app is not None:
@@ -601,7 +601,9 @@ def _reconfigure_streams() -> None:
         try:
             encoding = (getattr(stream, "encoding", "") or "").lower()
             if stream is not None and not stream.isatty() and encoding not in {"utf-8", "utf8"}:
-                stream.reconfigure(encoding="utf-8")
+                reconfigure = getattr(stream, "reconfigure", None)
+                if callable(reconfigure):
+                    reconfigure(encoding="utf-8")
         except (AttributeError, ValueError, OSError):  # pragma: no cover - best effort
             pass
 
@@ -721,7 +723,7 @@ async def _run_worker(
             reason = str((payload or {}).get("reason") or "shutdown").strip().lower()
             if reason in {"reload", "shutdown"}:
                 shutdown_reason = reason
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110
             pass
         loop = asyncio.get_running_loop()
         loop.call_soon(stop_event.set)

@@ -419,7 +419,6 @@ class Settings(BaseModel):
             "default_workspaces": workspaces,
             "approval_timeout_seconds": _env_int(env, "APPROVAL_TIMEOUT_SECONDS", 90),
             "proposal_ttl_seconds": _env_int(env, "PROPOSAL_TTL_SECONDS", 180),
-            # 与 src/oauth/store.py 的 REPLAY_GRACE_SECONDS 默认值保持一致（不能反向 import，会环）
             "replay_grace_seconds": _env_int(env, "REPLAY_GRACE_SECONDS", 3600),
             "allow_self_edit": _env_bool(env, "ALLOW_SELF_EDIT", False),
             "data_dir": data_dir or Path(_env(env, "DATA_DIR") or str(default_data_dir())),
@@ -466,6 +465,10 @@ def default_tool_switches() -> dict[str, bool]:
     return {name: True for name in TOOL_NAMES}
 
 
+def default_enabled_shells() -> list[ShellName]:
+    return ["git_bash", "pwsh"]
+
+
 def _normalize_dir(value: Any) -> str:
     path = Path(os.path.expandvars(os.path.expanduser(str(value))).strip())
     if not str(path):
@@ -484,7 +487,7 @@ class RuntimeState(BaseModel):
     sandbox_mode: SandboxMode = "whitelist"
     workspaces: list[str] = Field(default_factory=lambda: [str(home_dir() / "Workspace")])
     approval_mode: ApprovalMode = "gemini_chat"
-    enabled_shells: list[ShellName] = Field(default_factory=lambda: ["git_bash", "pwsh"])
+    enabled_shells: list[ShellName] = Field(default_factory=default_enabled_shells)
     default_shell: ShellName = "git_bash"
     tool_switches: dict[str, bool] = Field(default_factory=default_tool_switches)
 

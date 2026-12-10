@@ -25,6 +25,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -45,9 +46,8 @@ WINDOW_TITLE = "Gemini PC Control"
 # ---------------------------------------------------------------------------
 # pywebview's WinForms backend does not marshal calls to the GUI thread:
 # winforms.set_on_top assigns BrowserView.TopMost directly, and show()/restore()
-# likewise touch the form from the calling thread.  Approval notifications and
-# the single-instance focus probe invoke this from the asyncio/server thread,
-# which intermittently deadlocks the WinForms message loop: the window stops
+# likewise touch the form from the calling thread.  The single-instance focus
+# probe invokes this from the asyncio/server thread, which intermittently deadlocks the WinForms message loop: the window stops
 # pumping messages and the whole process freezes until Windows reports
 # "not responding" (observed AppHangB1 on GeminiPCControl.exe and pythonw.exe).
 # Raw Win32 calls are thread-safe, so window activation goes through ctypes and
@@ -188,7 +188,7 @@ class DesktopRuntime:
         self.use_supervisor = bool(hot_reload and not is_frozen())
         self.watch_sources = bool(watch_sources and self.use_supervisor)
         self.log_level = log_level
-        self.window = None
+        self.window: Any = None
         self.thread: threading.Thread | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: asyncio.Event | None = None
@@ -216,7 +216,8 @@ class DesktopRuntime:
             )
             await self.supervisor.start()
         else:
-            assert self.service is not None
+            if self.service is None:
+                raise RuntimeError("service not initialized")
             routes = build_admin_routes(
                 self.settings,
                 self.store,
@@ -313,7 +314,7 @@ def _run_runtime(runtime: DesktopRuntime) -> None:
         if sys.stdout is not None:
             try:
                 sys.stdout.flush()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
 
 
@@ -434,7 +435,8 @@ def main(argv: list[str] | None = None) -> int:
         background_color="#080d16",
     )
     runtime.window = window
-    window.events.closed += runtime.request_stop
+    if window is not None:
+        window.events.closed += runtime.request_stop
     icon_path = resource_path("assets/app.ico")
     webview.start(
         _run_runtime,

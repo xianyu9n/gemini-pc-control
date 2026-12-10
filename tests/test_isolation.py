@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import socket
+
 import httpx
 import pytest
-import socket
 
 from src.config import Settings, StateStore
 

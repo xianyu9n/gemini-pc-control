@@ -89,7 +89,7 @@ def test_scoped_lease_enforces_workspace_capability_and_idle_ttl(tmp_path: Path)
     assert lease.lease_id not in {item["lease_id"] for item in queue.list_leases(now + 125.0)}
 
 
-async def test_engineering_guarded_auto_and_undo_flow(mcp: McpEnv) -> None:
+async def test_engineering_guarded_auto_and_undo_flow(mcp: McpEnv) -> None:  # noqa: F811
     target = mcp.workspace / "auto_note.txt"
     target.write_text("before", encoding="utf-8")
 
@@ -113,7 +113,7 @@ async def test_engineering_guarded_auto_and_undo_flow(mcp: McpEnv) -> None:
     assert "script.ps1" in crit["action_summary"]
 
 
-async def test_request_work_lease_upfront_flow(mcp: McpEnv) -> None:
+async def test_request_work_lease_upfront_flow(mcp: McpEnv) -> None:  # noqa: F811
     proposal_res = await call_tool(
         mcp,
         "request_work_lease",

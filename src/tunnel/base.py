@@ -58,10 +58,10 @@ async def run_cli(args: Sequence[str], *, timeout: float = 30.0) -> CliResult:
     timed_out = False
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
         timed_out = True
         await terminate_process_tree(process)
-        raise TimeoutError("CLI 超时: " + " ".join(args))
+        raise TimeoutError("CLI 超时: " + " ".join(args)) from exc
     logger.debug("CLI %s -> %s (%.0fms)", " ".join(args), process.returncode, (time.perf_counter() - started) * 1000)
     return CliResult(
         code=process.returncode,

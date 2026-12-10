@@ -26,7 +26,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from ..security.sandbox import SecurityError, is_critical_write_target, is_within
+from ..security.sandbox import is_critical_write_target, is_within
 from .common import ToolDeps
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}

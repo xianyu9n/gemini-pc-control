@@ -318,7 +318,7 @@ class OAuthStore:
             redirect_uris=[AnyUrl(url) for url in redirect_uris] if redirect_uris else None,
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
-            token_endpoint_auth_method="client_secret_post",
+            token_endpoint_auth_method="client_secret_post",  # noqa: S106
             client_id_issued_at=int(time.time()),
             client_secret_expires_at=0,
             issuer=self.issuer,
@@ -442,7 +442,7 @@ class OAuthStore:
                 self._save()
         return OAuthToken(
             access_token=access_token,
-            token_type="Bearer",
+            token_type="Bearer",  # noqa: S106
             expires_in=self.access_ttl,
             scope=" ".join(scopes) if scopes else None,
             refresh_token=refresh_token,

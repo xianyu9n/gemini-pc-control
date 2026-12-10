@@ -16,7 +16,7 @@ from src.security.action_summarizer import summarize_action
 from src.security.approval import ApprovalQueue, redact_arguments
 from src.security.audit import AuditLog
 from src.security.command_guard import check_command, is_blocked_ip, validate_public_url
-from src.security.sandbox import SecurityError, Sandbox, is_within
+from src.security.sandbox import Sandbox, SecurityError, is_within
 
 
 @pytest.fixture

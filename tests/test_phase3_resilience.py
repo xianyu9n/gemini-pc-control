@@ -138,7 +138,7 @@ async def test_background_task_handles_over_64kb_single_line_and_concurrency_cap
     assert "行过长已截断" in detail["tail"]
 
     # Concurrency cap enforced
-    sleeper = await mgr.start(
+    await mgr.start(
         command="sleep", shell="python", cwd=None, argv=[sys.executable, "-c", "import time; time.sleep(10)"]
     )
     try:
