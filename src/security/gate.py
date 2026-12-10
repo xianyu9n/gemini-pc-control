@@ -184,6 +184,29 @@ class ToolGuard:
             "instruction": instruction,
         }
 
+    def policy_summary(self) -> dict[str, Any]:
+        """Return a read-only, non-sensitive summary of workspace and approval policies."""
+        snapshot = self.state.snapshot()
+        active_leases = self.approvals.list_leases()
+        return {
+            "sandbox_mode": snapshot["sandbox_mode"],
+            "allowed_workspaces": list(snapshot["workspaces"]),
+            "approval_mode": snapshot["approval_mode"],
+            "reversible_write_auto": True,
+            "risk_policy": {
+                "read_only": "auto_readonly",
+                "reversible_write": "auto_reversible",
+                "high_risk": "auto_guarded",
+                "critical": "in_chat_pin",
+            },
+            "leases": {
+                "active": bool(active_leases),
+                "count": len(active_leases),
+                "max_remaining_sec": max((item["remaining_sec"] for item in active_leases), default=0),
+                "items": active_leases,
+            },
+        }
+
     # -- helpers -----------------------------------------------------------
     def _audit_failure(
         self,

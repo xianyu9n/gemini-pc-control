@@ -454,6 +454,64 @@ async def test_get_system_status(mcp: McpEnv) -> None:
     assert payload["disks"]
     assert len(payload["top_processes"]) <= 10
     assert payload["os"]["hostname"]
+    assert "policy" in payload
+
+
+async def test_get_system_status_policy_summary(mcp: McpEnv, tmp_path: Path) -> None:
+    raw = text_of(await call_tool(mcp, "get_system_status", {}))
+    payload = json.loads(raw)
+    policy = payload["policy"]
+
+    assert policy["sandbox_mode"] == "whitelist"
+    assert policy["allowed_workspaces"] == mcp.store.snapshot()["workspaces"]
+    assert policy["approval_mode"] == "gemini_chat"
+    assert policy["reversible_write_auto"] is True
+    assert policy["risk_policy"] == {
+        "read_only": "auto_readonly",
+        "reversible_write": "auto_reversible",
+        "high_risk": "auto_guarded",
+        "critical": "in_chat_pin",
+    }
+    assert policy["leases"] == {
+        "active": False,
+        "count": 0,
+        "max_remaining_sec": 0,
+        "items": [],
+    }
+
+    # Dynamic workspace update + active scoped lease should be reflected immediately
+    extra_ws = tmp_path / "extra_ws"
+    extra_ws.mkdir()
+    mcp.store.patch({"workspaces": [str(mcp.workspace), str(extra_ws)]})
+    lease = mcp.deps.approvals.grant_scoped_lease(
+        minutes=15,
+        workspaces=[str(extra_ws)],
+        capabilities=("workspace_write",),
+        summary="单元测试租约",
+    )
+
+    raw_after = text_of(await call_tool(mcp, "get_system_status", {}))
+    policy_after = json.loads(raw_after)["policy"]
+    assert str(extra_ws.resolve()) in policy_after["allowed_workspaces"]
+    assert policy_after["leases"]["active"] is True
+    assert policy_after["leases"]["count"] == 1
+    assert policy_after["leases"]["max_remaining_sec"] > 0
+    assert policy_after["leases"]["items"][0]["lease_id"] == lease.lease_id
+    assert policy_after["leases"]["items"][0]["remaining_sec"] > 0
+
+    # Ensure no sensitive values or fields leak into the policy payload
+    policy_json = json.dumps(policy_after, ensure_ascii=False)
+    for secret in (
+        mcp.settings.approval_pin_value,
+        mcp.settings.signing_secret,
+        mcp.settings.static_client_secret_value,
+        mcp.token,
+    ):
+        if secret:
+            assert secret not in policy_json
+    for forbidden_key in ("pin", "secret", "token", "password", "audit", "client_id"):
+        assert forbidden_key not in policy_after
+        assert forbidden_key not in policy_after["leases"]["items"][0]
 
 
 async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
