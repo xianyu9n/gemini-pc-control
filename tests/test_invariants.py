@@ -61,3 +61,41 @@ def test_approval_mode_is_unified_to_gemini_chat() -> None:
     """Issue #1 unified approval mode: only gemini_chat is active."""
     state = RuntimeState()
     assert state.approval_mode == "gemini_chat"
+
+
+def test_python_source_files_use_lf_line_endings() -> None:
+    """All Python files under src/ and tests/ must use LF (no CR bytes)."""
+    offenders: list[str] = []
+    for folder in (SRC_DIR, REPO_ROOT / "tests"):
+        for py_file in sorted(folder.rglob("*.py")):
+            if b"\r" in py_file.read_bytes():
+                offenders.append(str(py_file.relative_to(REPO_ROOT)))
+    assert offenders == [], f"Found CR bytes in Python files: {offenders}"
+
+
+def test_tools_fs_preserves_line_endings_without_cr_doubling(tmp_path: Path) -> None:
+    """write_file defaults to LF (CRLF for .bat/.ps1); edit_file preserves EOL without \\r\\r\\n."""
+    from src.mcp_server.tools_fs import edit_file, write_file
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(tmp_path)},
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "data" / "state.json", [str(tmp_path)])
+    deps = build_service(settings, store).deps
+
+    py_file = tmp_path / "sample.py"
+    write_file(deps, str(py_file), "a = 1\nb = 2\n")
+    assert py_file.read_bytes() == b"a = 1\nb = 2\n"
+
+    edit_file(deps, str(py_file), "a = 1\nb = 2", "a = 10\nb = 20")
+    assert py_file.read_bytes() == b"a = 10\nb = 20\n"
+
+    bat_file = tmp_path / "run.bat"
+    write_file(deps, str(bat_file), "@echo off\necho hi\n")
+    assert bat_file.read_bytes() == b"@echo off\r\necho hi\r\n"
+
+    # Editing a CRLF file with LF old_text must keep single CRLF (never \r\r\n)
+    edit_file(deps, str(bat_file), "@echo off\necho hi", "@echo off\necho ok")
+    assert bat_file.read_bytes() == b"@echo off\r\necho ok\r\n"

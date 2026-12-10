@@ -56,11 +56,30 @@ def _is_reparse_or_symlink(path: Path | str, *, st: os.stat_result | None = None
     return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _atomic_write_text(target: Path, content: str) -> None:
+_CRLF_EXTENSIONS = frozenset({".bat", ".cmd", ".ps1"})
+
+
+def _default_newline(target: Path) -> str:
+    return "\r\n" if target.suffix.lower() in _CRLF_EXTENSIONS else "\n"
+
+
+def _detect_newline(raw: bytes, target: Path) -> str:
+    if b"\r\n" in raw:
+        return "\r\n"
+    if b"\n" in raw:
+        return "\n"
+    return _default_newline(target)
+
+
+def _atomic_write_text(target: Path, content: str, *, newline: str = "\n") -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / (".write-" + secrets.token_hex(6) + ".tmp")
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    if newline != "\n":
+        normalized = normalized.replace("\n", newline)
     try:
-        tmp.write_text(content, encoding="utf-8")
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(normalized)
         os.replace(tmp, target)
     except OSError:
         try:
@@ -198,13 +217,14 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
     if existed and not overwrite:
         raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
     undo_entry = deps.undo.snapshot_before_write(target, tool="write_file")
+    newline = _default_newline(target)
     try:
-        _atomic_write_text(target, content)
+        _atomic_write_text(target, content, newline=newline)
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
     result: dict[str, Any] = {
         "path": str(target),
-        "bytes": len(encoded),
+        "bytes": target.stat().st_size,
         "created": not existed,
     }
     if undo_entry is not None:
@@ -226,26 +246,29 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     raw = target.read_bytes()
     if b"\x00" in raw[:1_000_000]:
         raise ToolError("检测到二进制文件，请改用 write_binary_file")
-    text = _decode_text(raw)
-    occurrences = text.count(old_text)
+    newline = _detect_newline(raw, target)
+    text = _decode_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
+    norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
+    occurrences = text.count(norm_old)
     if occurrences == 0:
         raise ToolError("old_text 在文件中不存在，无法替换")
     if occurrences > 1:
         raise ToolError("old_text 在文件中出现 " + str(occurrences) + " 次，必须唯一才能替换")
-    updated = text.replace(old_text, new_text, 1)
+    updated = text.replace(norm_old, norm_new, 1)
     updated_bytes = updated.encode("utf-8")
     if len(updated_bytes) > MAX_WRITE_BYTES:
         raise ToolError("编辑后文件超过 8MB 上限")
     undo_entry = deps.undo.snapshot_before_write(target, tool="edit_file")
     try:
-        _atomic_write_text(target, updated)
+        _atomic_write_text(target, updated, newline=newline)
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
     result: dict[str, Any] = {
         "path": str(target),
         "occurrences_before": occurrences,
         "bytes_before": len(raw),
-        "bytes_after": len(updated_bytes),
+        "bytes_after": target.stat().st_size,
     }
     if undo_entry is not None:
         result["undo_id"] = undo_entry.id
