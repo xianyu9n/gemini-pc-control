@@ -15,6 +15,8 @@ from typing import Any, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from ..codemode.job_object import WindowsJobObject
+
 CREATE_NO_WINDOW = 0x08000000
 MAX_OUTPUT_CHARS = 200_000
 TIMEOUT_DEFAULT = 60
@@ -228,6 +230,25 @@ async def _read_stream_bounded(stream: asyncio.StreamReader | None, max_bytes: i
     return bytes(head) + b"\n...[\xe8\xbe\x93\xe5\x87\xba\xe5\xb7\xb2\xe6\x88\xaa\xe6\x96\xad]...\n" + b"".join(tail), True
 
 
+def attach_cleanup_job(pid: int) -> WindowsJobObject | None:
+    """Attach *pid* to a kill-on-close Windows Job Object (no RAM/child cap).
+
+    Guarantees kernel-level process-tree cleanup on timeout, stop, or host crash
+    without restricting normal dev tools (git, uv, pytest) from spawning children.
+    """
+    job: WindowsJobObject | None = None
+    try:
+        job = WindowsJobObject(memory_limit_bytes=0, active_process_limit=0, kill_on_close=True)
+        if not job.is_active:
+            return None
+        job.assign_pid(pid)
+        return job
+    except OSError:
+        if job is not None:
+            job.close()
+        return None
+
+
 async def run_process(
     args: Sequence[str],
     *,
@@ -248,6 +269,7 @@ async def run_process(
         stderr=asyncio.subprocess.PIPE,
         **hidden_subprocess_kwargs(),
     )
+    job = attach_cleanup_job(process.pid)
 
     async def _collect() -> tuple[bytes, bool, bytes, bool]:
         (out_b, out_t), (err_b, err_t) = await asyncio.gather(
@@ -260,9 +282,15 @@ async def run_process(
     try:
         out, out_trunc, err, err_trunc = await asyncio.wait_for(_collect(), timeout=timeout)
     except asyncio.TimeoutError as exc:
+        if job is not None:
+            job.terminate(1)
+            job.close()
+            job = None
         await terminate_process_tree(process)
         raise ToolError("命令执行超时（" + str(timeout) + "s），已强制结束进程树") from exc
     finally:
+        if job is not None:
+            job.close()
         close_subprocess_transport(process)
 
     stdout = decode_console(out)

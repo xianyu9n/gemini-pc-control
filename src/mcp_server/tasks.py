@@ -22,7 +22,9 @@ from typing import Any, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from ..codemode.job_object import WindowsJobObject
 from .proc import (
+    attach_cleanup_job,
     close_subprocess_transport,
     decode_console,
     hidden_subprocess_kwargs,
@@ -63,6 +65,15 @@ class TaskRecord:
     dropped_lines: int = 0
     reader_task: asyncio.Task | None = field(default=None, repr=False)
     waiter_task: asyncio.Task | None = field(default=None, repr=False)
+    job: WindowsJobObject | None = field(default=None, repr=False)
+
+    def release_job(self, *, terminate: bool = False) -> None:
+        if self.job is not None:
+            job = self.job
+            self.job = None
+            if terminate:
+                job.terminate(1)
+            job.close()
 
     def append_line(self, line: str) -> None:
         if len(self.lines) == MAX_RING_LINES:
@@ -128,6 +139,7 @@ class BackgroundTaskManager:
             shell=shell,
             cwd=cwd,
             process=process,
+            job=attach_cleanup_job(process.pid),
         )
         async with self._lock:
             self._tasks[record.id] = record
@@ -211,6 +223,7 @@ class BackgroundTaskManager:
                 await asyncio.wait_for(record.reader_task, 3)
             except (asyncio.TimeoutError, asyncio.CancelledError):  # pragma: no cover
                 pass
+        record.release_job(terminate=False)
         close_subprocess_transport(record.process)
         logger.info("后台任务结束 %s status=%s exit=%s", record.id, record.status, code)
 
@@ -254,6 +267,7 @@ class BackgroundTaskManager:
         if record.process.returncode is not None:
             return record.summary()
         record.status = "stopped"
+        record.release_job(terminate=True)
         await terminate_process_tree(record.process)
         record.exit_code = record.process.returncode
         record.finished_at = time.time()
@@ -267,6 +281,7 @@ class BackgroundTaskManager:
         for record in records:
             if record.process.returncode is None:
                 record.status = "stopped"
+                record.release_job(terminate=True)
                 await terminate_process_tree(record.process)
                 record.exit_code = record.process.returncode
                 record.finished_at = time.time()
@@ -280,6 +295,7 @@ class BackgroundTaskManager:
         tk = taskkill_executable()
         for record in self._tasks.values():
             if record.process.returncode is None:
+                record.release_job(terminate=True)
                 try:
                     spawn_hidden_subprocess(
                         [tk, "/F", "/T", "/PID", str(record.process.pid)],

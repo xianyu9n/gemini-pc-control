@@ -1,0 +1,401 @@
+"""Isolated guest bootstrap executed inside `python.exe -I -B`.
+
+Responsibilities:
+1. Establish a portless JSON-RPC 2.0 channel over the inherited stdin/stdout pipes.
+2. Pre-import only allowlisted stdlib modules and build restricted builtins.
+3. Arm an irremovable `sys.addaudithook` blocking socket/os/subprocess/ctypes/winreg/open.
+4. Execute the validated user script with captured stdout/stderr and structured `emit()`.
+
+This module MUST stay stdlib-only because `-I` excludes the host repository from `sys.path`.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import collections
+import datetime
+import difflib
+import encodings.utf_8  # noqa: F401
+import fnmatch
+import functools
+import io
+import itertools
+import json
+import math
+import pathlib
+import re
+import statistics
+import sys
+import traceback
+import types
+from typing import Any
+
+# Pre-load lazy datetime helper before arming the audit hook.
+try:
+    import _strptime  # noqa: F401
+except ImportError:  # pragma: no cover
+    pass
+
+_ALLOWED_PATHLIB_NAMES = frozenset({"PurePath", "PureWindowsPath"})
+_MAX_EMIT_BYTES = 16 * 1024
+_MAX_CAPTURED_CHARS = 2 * 1024 * 1024
+
+_SAFE_PATHLIB = types.ModuleType("pathlib")
+_SAFE_PATHLIB.PurePath = pathlib.PurePath  # type: ignore[attr-defined]
+_SAFE_PATHLIB.PureWindowsPath = pathlib.PureWindowsPath  # type: ignore[attr-defined]
+
+_PREIMPORTED_MODULES: dict[str, types.ModuleType] = {
+    "re": re,
+    "json": json,
+    "math": math,
+    "collections": collections,
+    "itertools": itertools,
+    "functools": functools,
+    "datetime": datetime,
+    "difflib": difflib,
+    "ast": ast,
+    "statistics": statistics,
+    "fnmatch": fnmatch,
+    "pathlib": _SAFE_PATHLIB,
+}
+
+_FORBIDDEN_BUILTIN_NAMES = frozenset({
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "open",
+    "breakpoint",
+    "input",
+    "globals",
+    "locals",
+    "vars",
+    "getattr",
+    "setattr",
+    "delattr",
+    "exit",
+    "quit",
+    "help",
+    "license",
+    "credits",
+    "copyright",
+})
+
+_BLOCKED_AUDIT_PREFIXES = (
+    "socket.",
+    "subprocess.",
+    "ctypes.",
+    "winreg.",
+    "os.",
+    "shutil.",
+    "urllib.",
+    "http.",
+    "ftplib.",
+    "smtplib.",
+    "telnetlib.",
+    "webbrowser.",
+    "multiprocessing.",
+)
+
+_BLOCKED_AUDIT_EXACT = frozenset({
+    "socket",
+    "ctypes",
+    "open",
+    "compile",
+    "code.__new__",
+    "sys.settrace",
+    "sys.setprofile",
+    "sys._getframe",
+    "sys._current_frames",
+})
+
+_BLOCKED_IMPORT_TOP_LEVEL = frozenset({
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "urllib",
+    "http",
+    "ctypes",
+    "importlib",
+    "shutil",
+    "tempfile",
+    "winreg",
+    "multiprocessing",
+    "nt",
+    "posix",
+    "msvcrt",
+    "_winapi",
+    "_socket",
+    "_ctypes",
+    "_subprocess",
+    "io",
+    "builtins",
+    "inspect",
+    "gc",
+    "signal",
+    "threading",
+    "asyncio",
+    "ssl",
+    "ftplib",
+    "smtplib",
+    "webbrowser",
+})
+
+
+class _BoundedStringIO(io.StringIO):
+    """In-memory text buffer capped at *max_chars* to prevent guest RAM blowups."""
+
+    def __init__(self, max_chars: int = _MAX_CAPTURED_CHARS) -> None:
+        super().__init__()
+        self._max_chars = max_chars
+        self._written = 0
+        self.truncated = False
+
+    def write(self, s: str) -> int:
+        if not s:
+            return 0
+        remaining = self._max_chars - self._written
+        if remaining <= 0:
+            self.truncated = True
+            return len(s)
+        if len(s) > remaining:
+            super().write(s[:remaining])
+            self._written += remaining
+            self.truncated = True
+            return len(s)
+        self._written += len(s)
+        return super().write(s)
+
+
+def _safe_import(
+    name: str,
+    globals_dict: dict[str, Any] | None = None,
+    locals_dict: dict[str, Any] | None = None,
+    fromlist: tuple[str, ...] = (),
+    level: int = 0,
+) -> types.ModuleType:
+    if level != 0:
+        raise PermissionError(f"Blocked relative import: {name}")
+    if name == "pathlib":
+        if not fromlist:
+            raise PermissionError("pathlib 仅允许导入 PurePath / PureWindowsPath")
+        for item in fromlist:
+            if item not in _ALLOWED_PATHLIB_NAMES:
+                raise PermissionError(f"pathlib 禁止导入: {item}")
+        return _SAFE_PATHLIB
+    mod = _PREIMPORTED_MODULES.get(name)
+    if mod is None:
+        raise PermissionError(f"Blocked module import: {name}")
+    return mod
+
+
+def _build_safe_builtins() -> dict[str, Any]:
+    safe: dict[str, Any] = {}
+    for attr in dir(builtins):
+        if attr in _FORBIDDEN_BUILTIN_NAMES:
+            continue
+        safe[attr] = getattr(builtins, attr)
+    safe["__import__"] = _safe_import
+    return safe
+
+
+def make_audit_hook(allowed_code: types.CodeType) -> Any:
+    """Create a runtime audit hook that permits only the single compiled script."""
+    exec_consumed = False
+
+    def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+        nonlocal exec_consumed
+        if event == "exec":
+            if not exec_consumed and args and args[0] is allowed_code:
+                exec_consumed = True
+                return
+            raise PermissionError("Blocked by codemode audit hook: exec")
+        if event in _BLOCKED_AUDIT_EXACT:
+            raise PermissionError(f"Blocked by codemode audit hook: {event}")
+        for prefix in _BLOCKED_AUDIT_PREFIXES:
+            if event.startswith(prefix):
+                raise PermissionError(f"Blocked by codemode audit hook: {event}")
+        if event == "import" and args:
+            mod_name = str(args[0])
+            top = mod_name.split(".", 1)[0]
+            if top in _BLOCKED_IMPORT_TOP_LEVEL:
+                raise PermissionError(f"Blocked by codemode audit hook: import {mod_name}")
+
+    return _audit_hook
+
+
+class _PipeRpcClient:
+    """Line-delimited JSON-RPC 2.0 client over the private stdin/stdout pipes."""
+
+    def __init__(self, ipc_in: Any, ipc_out: Any) -> None:
+        self._in = ipc_in
+        self._out = ipc_out
+        self._seq = 0
+
+    def send(self, payload: dict[str, Any]) -> None:
+        line = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+        self._out.write(line + "\n")
+        self._out.flush()
+
+    def recv(self) -> dict[str, Any]:
+        raw = self._in.readline()
+        if not raw:
+            raise EOFError("Host IPC channel closed")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid JSON-RPC frame")
+        return data
+
+    def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        self._seq += 1
+        req_id = f"rpc-{self._seq}"
+        self.send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params if params is not None else {},
+        })
+        resp = self.recv()
+        if resp.get("id") != req_id:
+            raise RuntimeError(f"IPC response id mismatch: expected {req_id}, got {resp.get('id')}")
+        if "error" in resp and resp["error"] is not None:
+            err = resp["error"]
+            msg = err.get("message", "IPC error") if isinstance(err, dict) else str(err)
+            code = err.get("code", -32000) if isinstance(err, dict) else -32000
+            if code == -32003:
+                raise PermissionError(msg)
+            raise RuntimeError(msg)
+        return resp.get("result")
+
+
+def _classify_exception(exc: BaseException) -> tuple[str, str]:
+    if isinstance(exc, MemoryError):
+        return "memory_limit_exceeded", str(exc) or "进程内存超限"
+    if isinstance(exc, PermissionError):
+        return "security_violation", str(exc)
+    if isinstance(exc, SyntaxError):
+        return "syntax_error", f"{exc.msg} (line {exc.lineno})"
+    return "runtime_error", f"{type(exc).__name__}: {exc}"
+
+
+def main() -> int:
+    ipc_in = sys.stdin
+    ipc_out = sys.stdout
+    if hasattr(ipc_in, "reconfigure"):
+        ipc_in.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(ipc_out, "reconfigure"):
+        ipc_out.reconfigure(encoding="utf-8", errors="replace")
+
+    rpc = _PipeRpcClient(ipc_in, ipc_out)
+    try:
+        request = rpc.recv()
+    except Exception as exc:
+        rpc.send({
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": f"Failed to read run request: {exc}"},
+        })
+        return 1
+
+    req_id = request.get("id")
+    if request.get("method") != "run":
+        rpc.send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Unsupported method: {request.get('method')}"},
+        })
+        return 1
+
+    params = request.get("params")
+    script = params.get("script") if isinstance(params, dict) else None
+    if not isinstance(script, str):
+        rpc.send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Missing string parameter 'script'"},
+        })
+        return 1
+
+    captured_stdout = _BoundedStringIO()
+    captured_stderr = _BoundedStringIO()
+    emitted: dict[str, Any] = {}
+    emitted_bytes = 0
+
+    def _emit(key: str, value: Any) -> None:
+        nonlocal emitted_bytes
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("emit key must be a non-empty string")
+        encoded = json.dumps({key: value}, ensure_ascii=False).encode("utf-8")
+        if emitted_bytes + len(encoded) > _MAX_EMIT_BYTES:
+            raise ValueError(f"emitted payload exceeds limit ({_MAX_EMIT_BYTES} bytes)")
+        emitted[key] = value
+        emitted_bytes += len(encoded)
+
+    try:
+        compiled = compile(script, "<codemode>", "exec")
+    except SyntaxError as exc:
+        rpc.send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "ok": False,
+                "stdout": "",
+                "stderr": "",
+                "emitted": {},
+                "error": {
+                    "code": "syntax_error",
+                    "type": "SyntaxError",
+                    "message": f"{exc.msg} (line {exc.lineno})",
+                },
+            },
+        })
+        return 0
+
+    # Redirect stdio away from the private IPC pipes before executing user code.
+    sys.stdin = io.StringIO("")
+    sys.stdout = captured_stdout
+    sys.stderr = captured_stderr
+
+    user_globals: dict[str, Any] = {
+        "__name__": "__main__",
+        "__builtins__": _build_safe_builtins(),
+        "emit": _emit,
+        "host_rpc": rpc.call,
+    }
+
+    # Arm the irremovable runtime audit hook right before entering exec().
+    sys.addaudithook(make_audit_hook(compiled))
+
+    error_payload: dict[str, Any] | None = None
+    try:
+        exec(compiled, user_globals, user_globals)  # noqa: S102
+    except BaseException as exc:  # noqa: BLE001
+        code, message = _classify_exception(exc)
+        tb_lines = traceback.format_exception_only(type(exc), exc)
+        error_payload = {
+            "code": code,
+            "type": type(exc).__name__,
+            "message": message,
+            "traceback": "".join(tb_lines).strip(),
+        }
+
+    rpc.send({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "ok": error_payload is None,
+            "stdout": captured_stdout.getvalue(),
+            "stderr": captured_stderr.getvalue(),
+            "stdout_truncated": captured_stdout.truncated,
+            "stderr_truncated": captured_stderr.truncated,
+            "emitted": emitted,
+            "error": error_payload,
+        },
+    })
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
