@@ -343,6 +343,7 @@ async def test_tailscale_start_stop_with_stubbed_cli(settings: Settings, monkeyp
             )
         return CliResult(code=0, stdout="Funnel started and running in the background.")
 
+    monkeypatch.setattr("src.tunnel.tailscale.find_tailscale", lambda: "tailscale.exe")
     monkeypatch.setattr("src.tunnel.tailscale.run_cli", fake_run)
     provider = TailscaleTunnel(settings)
     state = await provider.start()
@@ -357,6 +358,7 @@ async def test_tailscale_error_path(settings: Settings, monkeypatch) -> None:
     async def fake_run(args, timeout=30.0):
         return CliResult(code=1, stderr="funnel is not enabled on your tailnet")
 
+    monkeypatch.setattr("src.tunnel.tailscale.find_tailscale", lambda: "tailscale.exe")
     monkeypatch.setattr("src.tunnel.tailscale.run_cli", fake_run)
     state = await TailscaleTunnel(settings).start()
     assert state.status == "error"
@@ -374,4 +376,47 @@ def urlsplit_host(settings: Settings) -> str:
     from urllib.parse import urlsplit
 
     return urlsplit(settings.public_base_url).netloc
+
+
+async def test_access_log_quiets_admin_polls_but_keeps_writes_and_errors(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from src.main_server import AccessLogMiddleware
+
+    status_to_send = 200
+
+    async def _app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": status_to_send, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    admin_mw = AccessLogMiddleware(_app, label="proxy-admin")
+    public_mw = AccessLogMiddleware(_app, label="proxy-public")
+
+    async def _call(mw: AccessLogMiddleware, method: str, path: str, status: int) -> None:
+        nonlocal status_to_send
+        status_to_send = status
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(_msg: dict[str, Any]) -> None:
+            pass
+
+        await mw({"type": "http", "method": method, "path": path, "client": ("127.0.0.1", 1)}, _receive, _send)
+
+    caplog.set_level(logging.DEBUG, logger="src.server")
+    await _call(admin_mw, "GET", "/api/tasks", 200)
+    await _call(admin_mw, "GET", "/api/system", 200)
+    await _call(admin_mw, "GET", "/api/tasks", 500)
+    await _call(admin_mw, "POST", "/api/reload", 200)
+    await _call(admin_mw, "PATCH", "/api/state", 200)
+    await _call(public_mw, "GET", "/api/tasks", 200)
+
+    records = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.server"]
+    assert any(lvl == logging.DEBUG and "[proxy-admin] GET /api/tasks -> 200" in msg for lvl, msg in records)
+    assert any(lvl == logging.DEBUG and "[proxy-admin] GET /api/system -> 200" in msg for lvl, msg in records)
+    assert any(lvl == logging.INFO and "[proxy-admin] GET /api/tasks -> 500" in msg for lvl, msg in records)
+    assert any(lvl == logging.INFO and "[proxy-admin] POST /api/reload -> 200" in msg for lvl, msg in records)
+    assert any(lvl == logging.INFO and "[proxy-admin] PATCH /api/state -> 200" in msg for lvl, msg in records)
+    assert any(lvl == logging.INFO and "[proxy-public] GET /api/tasks -> 200" in msg for lvl, msg in records)
 
