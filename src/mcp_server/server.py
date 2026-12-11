@@ -97,14 +97,22 @@ def build_transport_security(settings: Settings) -> TransportSecuritySettings:
 
 
 def register_tools(server: MCPServer, deps: ToolDeps) -> None:
-    """Register the 16 tools + in-chat approval tool through the shared ToolGuard pipeline."""
+    """Register the 17 controllable tools + in-chat approval tools through the shared ToolGuard pipeline."""
     from .tools_approval import register as register_approval_tools
+    from .tools_codemode import register as register_codemode_tools
     from .tools_fs import register as register_fs_tools
     from .tools_shell import register as register_shell_tools
     from .tools_system import register as register_system_tools
     from .tools_transfer import register as register_transfer_tools
 
-    for register in (register_fs_tools, register_shell_tools, register_system_tools, register_transfer_tools, register_approval_tools):
+    for register in (
+        register_fs_tools,
+        register_shell_tools,
+        register_system_tools,
+        register_transfer_tools,
+        register_codemode_tools,
+        register_approval_tools,
+    ):
         register(server, deps)
 
 
@@ -126,7 +134,10 @@ def build_service(settings: Settings, state: StateStore) -> MCPService:
         name="gemini-pc",
         title="Gemini PC Control",
         version=settings.version,
-        instructions="本机 Windows 控制面板：文件、传输、Shell/后台任务与系统监控工具。",
+        instructions=(
+            "本机 Windows 控制面板：文件、传输、Shell/后台任务与系统监控工具。"
+            "跨文件批量检索、代码分析或批量可逆修改优先使用 run_workspace_script，单文件小改使用 read_file/edit_file。"
+        ),
         auth=auth,
         auth_server_provider=provider,
     )

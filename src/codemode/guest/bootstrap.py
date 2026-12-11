@@ -19,6 +19,7 @@ import difflib
 import encodings.utf_8  # noqa: F401
 import fnmatch
 import functools
+import importlib.util
 import io
 import itertools
 import json
@@ -36,6 +37,21 @@ try:
     import _strptime  # noqa: F401
 except ImportError:  # pragma: no cover
     pass
+
+
+def _load_workspace_sdk_class() -> type[Any]:
+    """Load sibling ``ws_sdk.py`` before arming the runtime audit hook."""
+    sdk_path = pathlib.Path(__file__).resolve().parent / "ws_sdk.py"
+    spec = importlib.util.spec_from_file_location("_codemode_ws_sdk", sdk_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load ws_sdk from {sdk_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sdk_cls: type[Any] = module.WorkspaceSDK
+    return sdk_cls
+
+
+_WORKSPACE_SDK_CLS = _load_workspace_sdk_class()
 
 _ALLOWED_PATHLIB_NAMES = frozenset({"PurePath", "PureWindowsPath"})
 _MAX_EMIT_BYTES = 16 * 1024
@@ -280,6 +296,48 @@ def _classify_exception(exc: BaseException) -> tuple[str, str]:
     return "runtime_error", f"{type(exc).__name__}: {exc}"
 
 
+def _format_user_traceback(exc: BaseException, script: str) -> tuple[int | None, str | None, str]:
+    """Extract sanitized ``<codemode>``-only frames with source lines (never host paths)."""
+    script_lines = script.splitlines()
+
+    def _source_line(lineno: int | None) -> str | None:
+        if lineno is None or lineno < 1 or lineno > len(script_lines):
+            return None
+        text = script_lines[lineno - 1].strip()
+        return text[:200] if text else None
+
+    if isinstance(exc, SyntaxError):
+        lineno = exc.lineno
+        code_line = _source_line(lineno)
+        header = f"Line {lineno}: {code_line}\n" if (lineno and code_line) else ""
+        tail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+        return lineno, code_line, (header + tail).strip()
+
+    frames = [
+        frame
+        for frame in traceback.extract_tb(exc.__traceback__)
+        if frame.filename == "<codemode>"
+    ]
+    formatted: list[str] = []
+    last_lineno: int | None = None
+    last_code_line: str | None = None
+    for frame in frames[-10:]:
+        last_lineno = frame.lineno
+        src = _source_line(frame.lineno)
+        last_code_line = src
+        loc = f"Line {frame.lineno} in {frame.name}" if frame.lineno else f"in {frame.name}"
+        if src:
+            formatted.append(f"  {loc}: {src}")
+        else:
+            formatted.append(f"  {loc}")
+    exc_only = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+    if formatted:
+        tb_text = "Traceback (<codemode>):\n" + "\n".join(formatted) + "\n" + exc_only
+    else:
+        tb_text = exc_only
+    return last_lineno, last_code_line, tb_text
+
+
 def main() -> int:
     ipc_in = sys.stdin
     ipc_out = sys.stdout
@@ -336,6 +394,7 @@ def main() -> int:
     try:
         compiled = compile(script, "<codemode>", "exec")
     except SyntaxError as exc:
+        err_lineno, err_code_line, err_tb = _format_user_traceback(exc, script)
         rpc.send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -348,6 +407,9 @@ def main() -> int:
                     "code": "syntax_error",
                     "type": "SyntaxError",
                     "message": f"{exc.msg} (line {exc.lineno})",
+                    "lineno": err_lineno,
+                    "code_line": err_code_line,
+                    "traceback": err_tb,
                 },
             },
         })
@@ -358,11 +420,13 @@ def main() -> int:
     sys.stdout = captured_stdout
     sys.stderr = captured_stderr
 
+    ws_sdk = _WORKSPACE_SDK_CLS(rpc.call, _emit)
     user_globals: dict[str, Any] = {
         "__name__": "__main__",
         "__builtins__": _build_safe_builtins(),
         "emit": _emit,
         "host_rpc": rpc.call,
+        "ws": ws_sdk,
     }
 
     # Arm the irremovable runtime audit hook right before entering exec().
@@ -373,12 +437,14 @@ def main() -> int:
         exec(compiled, user_globals, user_globals)  # noqa: S102
     except BaseException as exc:  # noqa: BLE001
         code, message = _classify_exception(exc)
-        tb_lines = traceback.format_exception_only(type(exc), exc)
+        err_lineno, err_code_line, err_tb = _format_user_traceback(exc, script)
         error_payload = {
             "code": code,
             "type": type(exc).__name__,
             "message": message,
-            "traceback": "".join(tb_lines).strip(),
+            "lineno": err_lineno,
+            "code_line": err_code_line,
+            "traceback": err_tb,
         }
 
     rpc.send({

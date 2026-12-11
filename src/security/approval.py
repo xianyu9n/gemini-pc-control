@@ -25,12 +25,14 @@ DEFAULT_LEASE_IDLE_SECONDS = 600.0
 
 VALID_LEASE_CAPABILITIES = frozenset({
     "workspace_write",
+    "workspace_script",
     "dev_commands",
     "background_tasks",
     "all_high_risk",
 })
 
 _WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_binary_file"})
+_CODEMODE_TOOLS = frozenset({"run_workspace_script"})
 _SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command"})
 _TASK_TOOLS = frozenset({"start_background_task", "stop_background_task"})
 
@@ -113,11 +115,13 @@ class ScopedLease:
         if "all_high_risk" not in self.capabilities:
             if tool in _WRITE_TOOLS and "workspace_write" not in self.capabilities:
                 return False
+            elif tool in _CODEMODE_TOOLS and "workspace_script" not in self.capabilities:
+                return False
             elif tool in _SHELL_TOOLS and "dev_commands" not in self.capabilities:
                 return False
             elif tool in _TASK_TOOLS and "background_tasks" not in self.capabilities:
                 return False
-            elif tool not in (_WRITE_TOOLS | _SHELL_TOOLS | _TASK_TOOLS):
+            elif tool not in (_WRITE_TOOLS | _CODEMODE_TOOLS | _SHELL_TOOLS | _TASK_TOOLS):
                 return False
         if self.command_prefixes and tool in (_SHELL_TOOLS | {"start_background_task"}):
             cmd_text = str(arguments.get("command") or "").strip()
@@ -127,7 +131,12 @@ class ScopedLease:
             if first not in self.command_prefixes:
                 return False
         if self.workspaces:
-            target_path = arguments.get("path") or arguments.get("dest_path") or arguments.get("cwd")
+            target_path = (
+                arguments.get("path")
+                or arguments.get("dest_path")
+                or arguments.get("cwd")
+                or arguments.get("workspace_root")
+            )
             if target_path:
                 try:
                     resolved = Path(os.path.realpath(os.path.expanduser(str(target_path).strip())))
@@ -466,6 +475,29 @@ class ApprovalQueue:
                     self._persist_leases()
                 return lease
         return None
+
+    def match_lease_by_id(
+        self,
+        lease_id: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+        now: float | None = None,
+    ) -> ScopedLease | None:
+        """Verify that a specific *lease_id* is active and covers *tool* / *arguments*."""
+        now = time.time() if now is None else now
+        self._prune_leases(now)
+        lease = self._leases.get(lease_id)
+        if lease is None:
+            return None
+        if not lease.matches(tool, arguments, client_id=client_id, now=now):
+            return None
+        prev_used = lease.last_used_at
+        lease.touch(now)
+        if (now - prev_used) >= 5.0:
+            self._persist_leases()
+        return lease
 
     def list_leases(self, now: float | None = None) -> list[dict[str, Any]]:
         now = time.time() if now is None else now

@@ -1,0 +1,609 @@
+"""Host-side IPC bridge routing guest ``ws.*`` calls through Sandbox and UndoStore.
+
+Security invariants enforced on every RPC call:
+1. All paths are resolved relative to ``workspace_root`` and verified with both
+   ``deps.sandbox.check_read/check_write`` AND containment within ``workspace_root``.
+2. Write methods require ``access_mode == "read_write"``.
+3. L3 critical write targets (``is_critical_write_target``) are rejected
+   immediately with ``PermissionError`` — scripts NEVER block waiting for PIN.
+4. Every real write snapshots the file in ``deps.undo`` before atomic replace.
+5. Per-run read/write/size quotas trip a circuit breaker on runaway scripts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import fnmatch
+import os
+import re
+import stat as stat_mod
+import time
+from collections import deque
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal
+
+from ..mcp_server.proc import decode_console, hidden_subprocess_kwargs, terminate_process_tree
+from ..mcp_server.tools_fs import (
+    MAX_SEARCH_FILE_BYTES,
+    MAX_SEARCH_FILES,
+    MAX_SEARCH_QUERY_CHARS,
+    MAX_SEARCH_SECONDS,
+    MAX_SEARCH_TOTAL_BYTES,
+    SKIP_DIRS,
+    _atomic_write_text,
+    _decode_text,
+    _default_newline,
+    _detect_newline,
+    _is_reparse_or_symlink,
+    list_directory,
+)
+from ..security.sandbox import SecurityError, is_critical_write_target, is_within
+
+if TYPE_CHECKING:
+    from ..mcp_server.common import ToolDeps
+
+AccessMode = Literal["read_only", "read_write"]
+
+DEFAULT_MAX_READ_OPS = 500
+DEFAULT_MAX_WRITE_FILES = 50
+DEFAULT_MAX_WRITE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
+DEFAULT_GIT_TIMEOUT_SEC = 10.0
+MAX_GIT_DIFF_CHARS = 256 * 1024
+
+
+def _normalize_rel(target: Path, root: Path) -> str:
+    try:
+        rel = target.relative_to(root).as_posix()
+        return rel or "."
+    except ValueError:
+        return target.as_posix()
+
+
+def _matches_glob(rel_posix: str, pattern: str) -> bool:
+    pat = pattern.replace("\\", "/").strip()
+    if not pat:
+        return True
+    if fnmatch.fnmatch(rel_posix, pat):
+        return True
+    # Also support PurePosixPath.match for patterns like "**/*.py" or "*.py"
+    try:
+        if PurePosixPath(rel_posix).match(pat):
+            return True
+    except ValueError:
+        pass
+    # Handle leading "**/" matching root-level files (e.g. "**/*.py" -> "app.py")
+    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
+        return True
+    return False
+
+
+class WorkspaceBridge:
+    """Dispatches guest ``ws.*`` JSON-RPC calls with sandbox, undo, and quota guards."""
+
+    def __init__(
+        self,
+        deps: ToolDeps,
+        workspace_root: Path,
+        *,
+        access_mode: AccessMode = "read_only",
+        dry_run: bool = False,
+        max_read_ops: int = DEFAULT_MAX_READ_OPS,
+        max_write_files: int = DEFAULT_MAX_WRITE_FILES,
+        max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
+        max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
+    ) -> None:
+        self.deps = deps
+        self.workspace_root = Path(workspace_root).resolve()
+        self.access_mode: AccessMode = access_mode
+        self.dry_run = bool(dry_run)
+        self.max_read_ops = max(1, int(max_read_ops))
+        self.max_write_files = max(1, int(max_write_files))
+        self.max_write_bytes = max(1024, int(max_write_bytes))
+        self.max_read_bytes = max(1024, int(max_read_bytes))
+
+        self.read_ops: int = 0
+        self.write_ops: int = 0
+        self.modified_files: list[str] = []
+        self._modified_set: set[str] = set()
+        self.undo_ids: list[str] = []
+        self.denied_ops: list[dict[str, Any]] = []
+        self.dry_run_diffs: list[dict[str, Any]] = []
+
+    @property
+    def ops_count(self) -> dict[str, int]:
+        return {
+            "read": self.read_ops,
+            "write": self.write_ops,
+            "total": self.read_ops + self.write_ops,
+        }
+
+    # -- Guard helpers -----------------------------------------------------
+    def _deny(self, method: str, path: str | None, reason: str) -> PermissionError:
+        self.denied_ops.append({
+            "method": method,
+            "path": path,
+            "reason": reason,
+        })
+        return PermissionError(reason)
+
+    def _consume_read_quota(self, method: str, path: str | None = None) -> None:
+        if self.read_ops >= self.max_read_ops:
+            raise self._deny(method, path, f"超出单次运行读操作配额 ({self.max_read_ops})")
+        self.read_ops += 1
+
+    def _check_write_permission_and_quota(
+        self,
+        method: str,
+        raw_path: str,
+        rel_path: str,
+        byte_len: int,
+        *,
+        effective_dry_run: bool,
+    ) -> None:
+        if byte_len > self.max_write_bytes:
+            raise self._deny(
+                method,
+                raw_path,
+                f"单文件写入大小 ({byte_len} B) 超过配额上限 ({self.max_write_bytes} B)",
+            )
+        if not effective_dry_run:
+            projected_files = len(self._modified_set | {rel_path})
+            if projected_files > self.max_write_files:
+                raise self._deny(
+                    method,
+                    raw_path,
+                    f"超出单次运行可写入文件数配额 ({self.max_write_files})",
+                )
+
+    def _resolve_in_workspace(self, method: str, raw_path: str, *, for_write: bool) -> Path:
+        raw = str(raw_path or ".").strip()
+        if not raw or raw == ".":
+            candidate = str(self.workspace_root)
+        else:
+            # Preserve raw string for unsafe prefix/UNC/NUL checks when absolute or special.
+            norm_slash = raw.replace("/", "\\")
+            if (
+                "\x00" in raw
+                or norm_slash.startswith("\\\\")
+                or norm_slash.startswith("~")
+                or os.path.isabs(raw)
+                or (len(raw) >= 2 and raw[1] == ":")
+            ):
+                candidate = raw
+            else:
+                candidate = str(self.workspace_root / raw)
+
+        try:
+            resolved = (
+                self.deps.sandbox.check_write(candidate)
+                if for_write
+                else self.deps.sandbox.check_read(candidate)
+            )
+        except SecurityError as exc:
+            raise self._deny(method, raw_path, str(exc)) from exc
+
+        if not is_within(resolved, self.workspace_root):
+            raise self._deny(method, raw_path, f"路径超出当前 workspace_root 范围: {raw_path}")
+
+        if for_write:
+            critical_reason = is_critical_write_target(resolved)
+            if critical_reason is not None:
+                raise self._deny(method, raw_path, f"Code Mode 禁止写入高危目标: {critical_reason}")
+
+        return resolved
+
+    def _assert_write_mode(self, method: str, raw_path: str) -> None:
+        if self.access_mode != "read_write":
+            raise self._deny(
+                method,
+                raw_path,
+                "当前为 read_only 模式，禁止调用写入方法（请使用 access_mode='read_write'）",
+            )
+
+    def _record_modification(self, rel_path: str, undo_id: str | None) -> None:
+        self.write_ops += 1
+        if rel_path not in self._modified_set:
+            self._modified_set.add(rel_path)
+            self.modified_files.append(rel_path)
+        if undo_id:
+            self.undo_ids.append(undo_id)
+
+    # -- RPC Dispatcher ----------------------------------------------------
+    async def dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "ws.list_dir":
+            return await asyncio.to_thread(self._op_list_dir, params)
+        if method == "ws.glob":
+            return await asyncio.to_thread(self._op_glob, params)
+        if method == "ws.read_text":
+            return await asyncio.to_thread(self._op_read_text, params)
+        if method == "ws.grep":
+            return await asyncio.to_thread(self._op_grep, params)
+        if method == "ws.git_status":
+            return await self._op_git_status()
+        if method == "ws.git_diff":
+            return await self._op_git_diff(params)
+        if method == "ws.write_text":
+            return await asyncio.to_thread(self._op_write_text, params)
+        if method == "ws.apply_patch":
+            return await asyncio.to_thread(self._op_apply_patch, params)
+        raise ValueError(f"Unsupported workspace RPC method: {method}")
+
+    # -- L0 Read-Only Operations -------------------------------------------
+    def _op_list_dir(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(params.get("path", "."))
+        self._consume_read_quota("ws.list_dir", raw_path)
+        target = self._resolve_in_workspace("ws.list_dir", raw_path, for_write=False)
+        max_depth = int(params.get("max_depth", 3))
+        max_entries = int(params.get("max_entries", 200))
+        return list_directory(self.deps, str(target), max_depth=max_depth, max_entries=max_entries)
+
+    def _op_glob(self, params: dict[str, Any]) -> list[str]:
+        pattern = str(params.get("pattern") or "").strip()
+        if not pattern:
+            raise ValueError("glob pattern 不能为空")
+        raw_root = str(params.get("root", "."))
+        self._consume_read_quota("ws.glob", raw_root)
+        root = self._resolve_in_workspace("ws.glob", raw_root, for_write=False)
+        if not root.exists() or not root.is_dir():
+            raise ValueError(f"目录不存在或不是目录: {raw_root}")
+        max_results = max(1, min(int(params.get("max_results", 500)), 1000))
+
+        matches: list[str] = []
+        queue: deque[Path] = deque([root])
+        scanned = 0
+        while queue and len(matches) < max_results and scanned < MAX_SEARCH_FILES:
+            current = queue.popleft()
+            try:
+                with os.scandir(current) as it:
+                    items = sorted(it, key=lambda entry: entry.name.lower())
+            except OSError:
+                continue
+            for item in items:
+                if len(matches) >= max_results or scanned >= MAX_SEARCH_FILES:
+                    break
+                try:
+                    st = item.stat(follow_symlinks=False)
+                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected(item.path):
+                        continue
+                    is_dir = stat_mod.S_ISDIR(st.st_mode)
+                    if is_dir:
+                        if item.name not in SKIP_DIRS:
+                            queue.append(Path(item.path))
+                        continue
+                    scanned += 1
+                    rel = os.path.relpath(item.path, root).replace(os.sep, "/")
+                    if _matches_glob(rel, pattern):
+                        ws_rel = os.path.relpath(item.path, self.workspace_root).replace(os.sep, "/")
+                        matches.append(ws_rel)
+                except OSError:
+                    continue
+        return matches
+
+    def _op_read_text(self, params: dict[str, Any]) -> str:
+        raw_path = str(params.get("path") or "")
+        self._consume_read_quota("ws.read_text", raw_path)
+        target = self._resolve_in_workspace("ws.read_text", raw_path, for_write=False)
+        if not target.exists():
+            raise FileNotFoundError(f"文件不存在: {raw_path}")
+        if not target.is_file():
+            raise ValueError(f"不是文件: {raw_path}")
+
+        limit_bytes = self.max_read_bytes
+        if params.get("max_bytes") is not None:
+            limit_bytes = max(1024, min(int(params["max_bytes"]), self.max_read_bytes))
+        size = target.stat().st_size
+        if size > limit_bytes:
+            raise ValueError(f"文件过大 ({size} 字节)，超过读取上限 ({limit_bytes} 字节)")
+
+        raw = target.read_bytes()
+        if b"\x00" in raw[:1_000_000]:
+            raise ValueError("检测到 NUL 字节，文件为二进制格式，无法作为文本读取")
+        text = _decode_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+
+        start_line = params.get("start_line")
+        end_line = params.get("end_line")
+        if start_line is None and end_line is None:
+            return text
+        lines = text.splitlines()
+        start = max(1, int(start_line)) if start_line is not None else 1
+        end = min(len(lines), int(end_line)) if end_line is not None else len(lines)
+        if start > len(lines):
+            return ""
+        if end < start:
+            raise ValueError("end_line 必须大于等于 start_line")
+        return "\n".join(lines[start - 1 : end])
+
+    def _op_grep(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        pattern = str(params.get("pattern") or "")
+        if not pattern:
+            raise ValueError("grep pattern 不能为空")
+        if len(pattern) > MAX_SEARCH_QUERY_CHARS:
+            raise ValueError(f"grep pattern 超过长度上限 ({MAX_SEARCH_QUERY_CHARS})")
+        raw_path = str(params.get("path", "."))
+        self._consume_read_quota("ws.grep", raw_path)
+        root = self._resolve_in_workspace("ws.grep", raw_path, for_write=False)
+        if not root.exists():
+            raise FileNotFoundError(f"路径不存在: {raw_path}")
+
+        is_regex = bool(params.get("is_regex", False))
+        max_results = max(1, min(int(params.get("max_results", 200)), 500))
+        file_glob = str(params["file_glob"]).strip() if params.get("file_glob") else None
+
+        if is_regex:
+            try:
+                regex = re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"正则表达式无效: {exc}") from exc
+        else:
+            regex = None
+            needle = pattern.lower()
+
+        matches: list[dict[str, Any]] = []
+        deadline = time.monotonic() + MAX_SEARCH_SECONDS
+        scanned_files = 0
+        scanned_bytes = 0
+
+        def _scan_file(file_path: Path) -> None:
+            nonlocal scanned_files, scanned_bytes
+            if len(matches) >= max_results or time.monotonic() >= deadline:
+                return
+            try:
+                st = file_path.stat()
+            except OSError:
+                return
+            if st.st_size > MAX_SEARCH_FILE_BYTES:
+                return
+            if scanned_bytes + st.st_size > MAX_SEARCH_TOTAL_BYTES:
+                return
+            ws_rel = _normalize_rel(file_path, self.workspace_root)
+            if file_glob and not _matches_glob(ws_rel, file_glob):
+                return
+            scanned_files += 1
+            scanned_bytes += st.st_size
+            try:
+                raw = file_path.read_bytes()
+            except OSError:
+                return
+            if b"\x00" in raw[:65536]:
+                return
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("gbk", errors="ignore")
+            for idx, line in enumerate(text.splitlines(), start=1):
+                hit = bool(regex.search(line)) if regex is not None else (needle in line.lower())
+                if hit:
+                    matches.append({
+                        "path": ws_rel,
+                        "line": idx,
+                        "text": line[:300],
+                    })
+                    if len(matches) >= max_results:
+                        return
+
+        if root.is_file():
+            _scan_file(root)
+            return matches
+
+        queue: deque[Path] = deque([root])
+        while queue and len(matches) < max_results and scanned_files < MAX_SEARCH_FILES:
+            if time.monotonic() >= deadline:
+                break
+            current = queue.popleft()
+            try:
+                with os.scandir(current) as it:
+                    items = sorted(it, key=lambda entry: entry.name.lower())
+            except OSError:
+                continue
+            for item in items:
+                if len(matches) >= max_results or scanned_files >= MAX_SEARCH_FILES or time.monotonic() >= deadline:
+                    break
+                try:
+                    st = item.stat(follow_symlinks=False)
+                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected(item.path):
+                        continue
+                    if stat_mod.S_ISDIR(st.st_mode):
+                        if item.name not in SKIP_DIRS:
+                            queue.append(Path(item.path))
+                    else:
+                        _scan_file(Path(item.path))
+                except OSError:
+                    continue
+        return matches
+
+    async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            *args,
+            cwd=str(self.workspace_root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **hidden_subprocess_kwargs(),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            await terminate_process_tree(proc)
+            raise TimeoutError("git 只读命令执行超时") from None
+        return proc.returncode or 0, decode_console(stdout_b), decode_console(stderr_b)
+
+    async def _op_git_status(self) -> dict[str, Any]:
+        self._consume_read_quota("ws.git_status", ".")
+        rc, out, err = await self._run_git_readonly(["status", "--porcelain=v1", "-b"])
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"git status 失败 (exit={rc})")
+        lines = out.splitlines()
+        branch = ""
+        entries: list[dict[str, str]] = []
+        for line in lines:
+            if line.startswith("## "):
+                branch = line[3:].strip()
+            elif len(line) >= 4:
+                entries.append({"status": line[:2], "path": line[3:]})
+        return {
+            "branch": branch,
+            "clean": len(entries) == 0,
+            "entries": entries,
+            "raw": out,
+        }
+
+    async def _op_git_diff(self, params: dict[str, Any]) -> str:
+        raw_path = params.get("path")
+        self._consume_read_quota("ws.git_diff", str(raw_path) if raw_path else ".")
+        args = ["diff"]
+        if bool(params.get("staged", False)):
+            args.append("--cached")
+        if raw_path:
+            target = self._resolve_in_workspace("ws.git_diff", str(raw_path), for_write=False)
+            args.extend(["--", _normalize_rel(target, self.workspace_root)])
+        rc, out, err = await self._run_git_readonly(args)
+        if rc != 0:
+            raise RuntimeError(err.strip() or f"git diff 失败 (exit={rc})")
+        if len(out) > MAX_GIT_DIFF_CHARS:
+            return out[:MAX_GIT_DIFF_CHARS] + "\n... [git diff 已截断]"
+        return out
+
+    # -- L1 Reversible Write Operations ------------------------------------
+    def _op_write_text(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(params.get("path") or "")
+        content = params.get("content")
+        if not isinstance(content, str):
+            raise ValueError("write_text 的 content 必须是字符串")
+        overwrite = bool(params.get("overwrite", True))
+        call_dry_run = bool(params.get("dry_run", False))
+        effective_dry_run = self.dry_run or call_dry_run
+
+        self._assert_write_mode("ws.write_text", raw_path)
+        target = self._resolve_in_workspace("ws.write_text", raw_path, for_write=True)
+        rel_path = _normalize_rel(target, self.workspace_root)
+
+        encoded = content.encode("utf-8")
+        self._check_write_permission_and_quota(
+            "ws.write_text",
+            raw_path,
+            rel_path,
+            len(encoded),
+            effective_dry_run=effective_dry_run,
+        )
+
+        existed = target.exists()
+        if existed and target.is_dir():
+            raise ValueError(f"目标是目录，不能写入: {raw_path}")
+        if existed and not overwrite:
+            raise FileExistsError(f"目标已存在且 overwrite=False: {raw_path}")
+
+        old_text = ""
+        newline = _default_newline(target)
+        if existed:
+            raw_old = target.read_bytes()
+            if b"\x00" not in raw_old[:1_000_000]:
+                newline = _detect_newline(raw_old, target)
+                old_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
+
+        norm_new = content.replace("\r\n", "\n").replace("\r", "\n")
+        diff_text = "".join(
+            difflib.unified_diff(
+                old_text.splitlines(keepends=True),
+                norm_new.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+            )
+        )
+
+        if effective_dry_run:
+            self.dry_run_diffs.append({"path": rel_path, "created": not existed, "diff": diff_text})
+            return {
+                "path": rel_path,
+                "dry_run": True,
+                "created": not existed,
+                "diff": diff_text,
+            }
+
+        undo_entry = self.deps.undo.snapshot_before_write(target, tool="run_workspace_script")
+        _atomic_write_text(target, norm_new, newline=newline)
+        undo_id = undo_entry.id if undo_entry is not None else None
+        self._record_modification(rel_path, undo_id)
+        return {
+            "path": rel_path,
+            "dry_run": False,
+            "created": not existed,
+            "bytes": target.stat().st_size,
+            "undo_id": undo_id,
+        }
+
+    def _op_apply_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(params.get("path") or "")
+        old_text = params.get("old_text")
+        new_text = params.get("new_text")
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError("apply_patch 的 old_text 必须是非空字符串")
+        if not isinstance(new_text, str):
+            raise ValueError("apply_patch 的 new_text 必须是字符串")
+        call_dry_run = bool(params.get("dry_run", False))
+        effective_dry_run = self.dry_run or call_dry_run
+
+        self._assert_write_mode("ws.apply_patch", raw_path)
+        target = self._resolve_in_workspace("ws.apply_patch", raw_path, for_write=True)
+        rel_path = _normalize_rel(target, self.workspace_root)
+
+        if not target.exists():
+            raise FileNotFoundError(f"文件不存在: {raw_path}")
+        if not target.is_file():
+            raise ValueError(f"不是文件: {raw_path}")
+        if target.stat().st_size > self.max_read_bytes:
+            raise ValueError(f"文件过大，超过 apply_patch 上限 ({self.max_read_bytes} 字节)")
+
+        raw_old = target.read_bytes()
+        if b"\x00" in raw_old[:1_000_000]:
+            raise ValueError("检测到二进制文件，不能使用 apply_patch")
+        newline = _detect_newline(raw_old, target)
+        current_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
+
+        norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
+        norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
+        occurrences = current_text.count(norm_old)
+        if occurrences == 0:
+            raise ValueError(f"在 {rel_path} 中未找到 old_text")
+        if occurrences > 1:
+            raise ValueError(f"old_text 在 {rel_path} 中出现 {occurrences} 次，请提供更长上下文以唯一匹配")
+
+        updated_text = current_text.replace(norm_old, norm_new, 1)
+        self._check_write_permission_and_quota(
+            "ws.apply_patch",
+            raw_path,
+            rel_path,
+            len(updated_text.encode("utf-8")),
+            effective_dry_run=effective_dry_run,
+        )
+
+        diff_text = "".join(
+            difflib.unified_diff(
+                current_text.splitlines(keepends=True),
+                updated_text.splitlines(keepends=True),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+            )
+        )
+
+        if effective_dry_run:
+            self.dry_run_diffs.append({"path": rel_path, "created": False, "diff": diff_text})
+            return {
+                "path": rel_path,
+                "dry_run": True,
+                "diff": diff_text,
+            }
+
+        undo_entry = self.deps.undo.snapshot_before_write(target, tool="run_workspace_script")
+        _atomic_write_text(target, updated_text, newline=newline)
+        undo_id = undo_entry.id if undo_entry is not None else None
+        self._record_modification(rel_path, undo_id)
+        return {
+            "path": rel_path,
+            "dry_run": False,
+            "bytes": target.stat().st_size,
+            "diff": diff_text,
+            "undo_id": undo_id,
+        }

@@ -132,7 +132,7 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     response = await desktop.admin.get("/ui")
     assert response.status_code == 200
     html = response.text
-    assert "16 个工具开关" in html
+    assert "17 个工具开关" in html
     assert "急停" in html
     assert "approval-overlay" not in html
     assert "pill-approvals" not in html
@@ -181,7 +181,7 @@ async def test_state_api_config_fields(desktop: DesktopEnv) -> None:
     payload = (await desktop.admin.get("/api/state")).json()
     assert payload["config"]["mcp_url"] == desktop.settings.mcp_url
     assert payload["config"]["tunnel_provider"] == "none"
-    assert len(payload["tools"]) == 16
+    assert len(payload["tools"]) == 17
 
 
 # ---------------------------------------------------------------------------

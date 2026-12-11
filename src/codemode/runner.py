@@ -112,6 +112,9 @@ class RunResult:
     error_code: str | None = None
     error_type: str | None = None
     error_message: str | None = None
+    error_lineno: int | None = None
+    error_line: str | None = None
+    error_traceback: str | None = None
     validation_issues: tuple[dict[str, object], ...] = ()
     exit_code: int | None = None
     timed_out: bool = False
@@ -134,12 +137,19 @@ class RunResult:
             "stderr_truncated": self.stderr_truncated,
         }
         if not self.ok:
-            payload["error"] = {
+            error_obj: dict[str, Any] = {
                 "code": self.error_code,
                 "type": self.error_type,
                 "message": self.error_message,
                 "validation_issues": list(self.validation_issues),
             }
+            if self.error_lineno is not None:
+                error_obj["lineno"] = self.error_lineno
+            if self.error_line is not None:
+                error_obj["code_line"] = self.error_line
+            if self.error_traceback is not None:
+                error_obj["traceback"] = self.error_traceback
+            payload["error"] = error_obj
         return payload
 
 
@@ -412,6 +422,12 @@ class IsolatedRunner:
         ok = bool(res.get("ok")) and err_obj is None
         emitted_raw = res.get("emitted")
         emitted: dict[str, Any] = emitted_raw if isinstance(emitted_raw, dict) else {}
+        raw_lineno = err_obj.get("lineno") if isinstance(err_obj, dict) else None
+        err_lineno = int(raw_lineno) if isinstance(raw_lineno, int) else None
+        raw_code_line = err_obj.get("code_line") if isinstance(err_obj, dict) else None
+        err_code_line = str(raw_code_line) if isinstance(raw_code_line, str) and raw_code_line else None
+        raw_tb = err_obj.get("traceback") if isinstance(err_obj, dict) else None
+        err_tb = str(raw_tb) if isinstance(raw_tb, str) and raw_tb else None
         return RunResult(
             ok=ok,
             stdout=str(res.get("stdout", "")),
@@ -420,6 +436,9 @@ class IsolatedRunner:
             error_code=str(err_obj.get("code")) if isinstance(err_obj, dict) and err_obj.get("code") else None,
             error_type=str(err_obj.get("type")) if isinstance(err_obj, dict) and err_obj.get("type") else None,
             error_message=str(err_obj.get("message")) if isinstance(err_obj, dict) and err_obj.get("message") else None,
+            error_lineno=err_lineno,
+            error_line=err_code_line,
+            error_traceback=err_tb,
             exit_code=exit_code,
             duration_ms=duration_ms,
             stdout_truncated=bool(res.get("stdout_truncated", False)),

@@ -34,7 +34,7 @@ SandboxMode = Literal["whitelist", "full_disk"]
 ApprovalMode = Literal["gemini_chat"]
 TunnelProvider = Literal["tailscale", "ngrok", "none"]
 
-#: 16 tools registered on the MCP server (order matches the spec table).
+#: 17 controllable tools registered on the MCP server (order matches the spec table).
 TOOL_NAMES: tuple[str, ...] = (
     "list_directory",
     "read_file",
@@ -52,6 +52,7 @@ TOOL_NAMES: tuple[str, ...] = (
     "stop_background_task",
     "get_system_status",
     "take_screenshot",
+    "run_workspace_script",
 )
 
 SHELL_NAMES: tuple[str, ...] = ("git_bash", "pwsh")
