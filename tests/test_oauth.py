@@ -21,7 +21,7 @@ from mcp.server.auth.provider import RefreshToken
 from src.config import Settings, StateStore
 from src.main_server import DualPortServer
 from src.mcp_server.server import build_service
-from src.oauth.store import AttemptLimiter, LocalOwnerProvider, OAuthStore
+from src.oauth.store import ACCESS_TOKEN_TTL, AttemptLimiter, LocalOwnerProvider, OAuthStore
 
 REDIRECT_URI = "https://gemini.google.com/callback"
 STATE = "state-xyz"
@@ -403,7 +403,8 @@ async def test_unknown_ticket_is_410(oauth: LiveOAuth) -> None:
 async def test_authorization_code_with_pkce(oauth: LiveOAuth) -> None:
     client, tokens, _code = await full_token_flow(oauth)
     assert tokens["token_type"] == "Bearer"
-    assert tokens["expires_in"] == 3600
+    assert ACCESS_TOKEN_TTL == 86400
+    assert tokens["expires_in"] == ACCESS_TOKEN_TTL
     assert tokens["refresh_token"]
     assert "mcp" in (tokens.get("scope") or "")
 
@@ -645,3 +646,75 @@ def test_provider_rejects_http_public_redirect() -> None:
 
     with pytest.raises(RegistrationError):
         asyncio.run(LocalOwnerProvider.register_client(provider, info))
+
+
+async def test_bearer_auth_gate_logs_secret_free_reasons(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from src.oauth.middleware import BearerAuthGate
+
+    async def _ok_app(scope: dict, receive: Any, send: Any) -> None:
+        raise AssertionError("should not reach app")
+
+    gate = BearerAuthGate(_ok_app, metadata_url="https://example.test/.well-known/oauth-protected-resource")
+    caplog.set_level(logging.WARNING, logger="src.oauth.middleware")
+
+    async def _call(headers: list[tuple[bytes, bytes]]) -> int:
+        status = 0
+
+        async def _send(msg: dict[str, Any]) -> None:
+            nonlocal status
+            if msg["type"] == "http.response.start":
+                status = msg["status"]
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        await gate(
+            {"type": "http", "method": "POST", "path": "/mcp", "headers": headers, "client": ("10.0.0.1", 1234)},
+            _receive,
+            _send,
+        )
+        return status
+
+    assert await _call([]) == 401
+    assert await _call([(b"authorization", b"Basic super-secret-cred")]) == 401
+    assert await _call([(b"authorization", b"Bearer   ")]) == 401
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "src.oauth.middleware"]
+    assert any("reason=missing_authorization_header" in m for m in messages)
+    assert any("reason=unsupported_auth_scheme:Basic" in m for m in messages)
+    assert any("reason=empty_bearer_token" in m for m in messages)
+    assert all("super-secret-cred" not in m for m in messages)
+
+
+def test_store_load_access_token_logs_secret_free_reasons(tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    code = store.issue_authorization_code("cid-1", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid-1", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+    assert tokens.refresh_token is not None
+
+    caplog.set_level(logging.WARNING, logger="src.oauth.store")
+    bogus = "secret-bogus-access-token"
+    assert store.load_access_token(bogus) is None
+    assert store.load_access_token(tokens.refresh_token) is None
+
+    digest = store._digest(tokens.access_token)
+    store._tokens[digest].expires_at = int(time.time()) - 10
+    assert store.load_access_token(tokens.access_token) is None
+
+    store._tokens[digest].expires_at = int(time.time()) + 3600
+    store._tokens[digest].revoked_at = int(time.time()) - 5
+    store._tokens[digest].reason = "revoked"
+    assert store.load_access_token(tokens.access_token) is None
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "src.oauth.store"]
+    assert any("reason=unknown_token" in m for m in messages)
+    assert any("reason=wrong_token_kind" in m for m in messages)
+    assert any("reason=expired" in m for m in messages)
+    assert any("reason=revoked" in m for m in messages)
+    assert all(bogus not in m and tokens.access_token not in m and tokens.refresh_token not in m for m in messages)

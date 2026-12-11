@@ -313,3 +313,36 @@ async def test_reload_blocks_with_active_task_and_notifies_schema_change(
         await pub_client.aclose()
         await adm_client.aclose()
         await supervisor.shutdown()
+
+
+async def test_drain_pipe_forwards_worker_logs_without_access_duplicates(caplog: Any) -> None:
+    import logging
+    from collections import deque
+
+    from src.hot_reload import _drain_pipe
+
+    reader = asyncio.StreamReader()
+    lines = [
+        b"22:59:19 INFO src.oauth.store: refresh token rotated (fam edc81ef9)\n",
+        b"22:59:21 INFO src.server: [public] POST /mcp -> 401 (1.9ms) 108.177.69.70\n",
+        b"22:59:21 WARNING src.oauth.middleware: rejected /mcp (401): reason=expired\n",
+        b"22:59:22 ERROR asyncio: boom\n",
+        b"Traceback (most recent call last):\n",
+        b"  File \"x.py\", line 1, in <module>\n",
+    ]
+    for raw in lines:
+        reader.feed_data(raw)
+    reader.feed_eof()
+
+    sink: deque[str] = deque(maxlen=20)
+    caplog.set_level(logging.DEBUG, logger="src.hot_reload")
+    await _drain_pipe(reader, sink, "worker-g1-err")
+
+    assert len(sink) == len(lines)
+    by_msg = [(r.levelno, r.getMessage()) for r in caplog.records if r.name == "src.hot_reload"]
+    assert any(lvl == logging.INFO and "src.oauth.store: refresh token rotated" in msg for lvl, msg in by_msg)
+    assert any(lvl == logging.DEBUG and "[public] POST /mcp -> 401" in msg for lvl, msg in by_msg)
+    assert not any(lvl >= logging.INFO and "[public] POST /mcp -> 401" in msg for lvl, msg in by_msg)
+    assert any(lvl == logging.WARNING and "src.oauth.middleware: rejected /mcp (401)" in msg for lvl, msg in by_msg)
+    assert any(lvl == logging.ERROR and "Traceback (most recent call last):" in msg for lvl, msg in by_msg)
+    assert any(lvl == logging.ERROR and 'File "x.py"' in msg for lvl, msg in by_msg)

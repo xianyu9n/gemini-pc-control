@@ -7,7 +7,7 @@ Security model
   does not yield usable credentials.
 * Refresh tokens rotate on every use; the previous token is revoked and
   recorded as "rotated".  Replaying it revokes the whole token family --
-  except within replay_grace_seconds (default: one access-token lifetime),
+  except within replay_grace_seconds (default: 3600 s / 1 hour),
   where a concurrent holder of the previous generation is tolerated so that
   several Gemini conversations sharing one connector do not kill each other.
   Replay of anything already revoked with reason "refresh_replay" (or after
@@ -49,7 +49,7 @@ from .models import ApprovalTicket, CodeRecord, TokenRecord
 
 logger = logging.getLogger("src.oauth.store")
 
-ACCESS_TOKEN_TTL = 3600  # 1 hour
+ACCESS_TOKEN_TTL = 24 * 3600  # 24 hours
 REFRESH_TOKEN_TTL = 30 * 86400  # 30 days
 #: Authorization code TTL. The browser must hop from the approval page back to
 #: Google over the user's proxy and only then exchanges the code; 60 s was too
@@ -61,9 +61,9 @@ APPROVAL_TICKET_TTL = 300  # seconds
 #: A freshly rotated refresh token stays tolerated for this many seconds so a
 #: concurrent holder of the previous generation can finish its refresh instead
 #: of having its whole family revoked (multi-conversation use of one connector).
-#: Default = one access-token lifetime: any legitimate holder must refresh
-#: within that window.  0 restores the strict zero-tolerance behaviour.
-REPLAY_GRACE_SECONDS = ACCESS_TOKEN_TTL
+#: Default = 3600 s (1 hour), kept separate from ACCESS_TOKEN_TTL so a longer
+#: access token does not widen the replay grace window.  0 restores strict mode.
+REPLAY_GRACE_SECONDS = 3600
 #: Maximum number of grace replays allowed for a single rotated refresh token
 #: within REPLAY_GRACE_SECONDS; beyond this cap the token family is revoked.
 MAX_GRACE_REPLAYS = 2
@@ -379,9 +379,11 @@ class OAuthStore:
         with self._lock:
             record = self._codes.pop(self._digest(code_model.code), None)
             if record is None:
+                logger.warning("拒绝 authorization_code 兑换: reason=unknown_or_used_code client=%s", code_model.client_id[:12])
                 raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
             if record.expires_at < time.time():
                 self._save()
+                logger.warning("拒绝 authorization_code 兑换: reason=code_expired client=%s", code_model.client_id[:12])
                 raise TokenError(error="invalid_grant", error_description="authorization code has expired")
             if record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
                 self._save()
@@ -467,6 +469,8 @@ class OAuthStore:
         with self._lock:
             record = self._tokens.get(digest)
             if record is None or record.kind != "refresh" or record.client_id != client_id:
+                reason = "unknown_token" if record is None else ("wrong_token_kind" if record.kind != "refresh" else "client_mismatch")
+                logger.warning("拒绝 refresh token: reason=%s digest=%s client=%s", reason, digest[:10], client_id[:12])
                 return None
             if record.revoked_at is not None:
                 if not self._is_grace_replay(record, now):
@@ -480,6 +484,12 @@ class OAuthStore:
                     family_id_short(record.family_id), now - (record.revoked_at or now),
                 )
             if record.expires_at is not None and record.expires_at < now:
+                logger.warning(
+                    "拒绝 refresh token: reason=expired expired_ago=%ss family=%s client=%s",
+                    now - record.expires_at,
+                    family_id_short(record.family_id),
+                    client_id[:12],
+                )
                 return None
         return RefreshToken(
             token=token,
@@ -537,9 +547,38 @@ class OAuthStore:
         digest = self._digest(token)
         with self._lock:
             record = self._tokens.get(digest)
-            if record is None or record.kind != "access" or record.revoked_at is not None:
+            if record is None:
+                logger.warning(
+                    "拒绝 access token (401): reason=unknown_token digest=%s whitespace=%s",
+                    digest[:10],
+                    token != token.strip(),
+                )
+                return None
+            if record.kind != "access":
+                logger.warning(
+                    "拒绝 access token (401): reason=wrong_token_kind kind=%s family=%s client=%s",
+                    record.kind,
+                    family_id_short(record.family_id),
+                    record.client_id[:12],
+                )
+                return None
+            if record.revoked_at is not None:
+                logger.warning(
+                    "拒绝 access token (401): reason=revoked rev_reason=%s age=%ss family=%s client=%s",
+                    record.reason,
+                    now - record.revoked_at,
+                    family_id_short(record.family_id),
+                    record.client_id[:12],
+                )
                 return None
             if record.expires_at is not None and record.expires_at < now:
+                logger.warning(
+                    "拒绝 access token (401): reason=expired expired_ago=%ss issued_at=%s family=%s client=%s",
+                    now - record.expires_at,
+                    record.issued_at,
+                    family_id_short(record.family_id),
+                    record.client_id[:12],
+                )
                 return None
             return AccessToken(
                 token=token,

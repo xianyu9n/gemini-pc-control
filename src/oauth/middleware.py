@@ -13,7 +13,10 @@ It never buffers a response body, so SSE streams are unaffected.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger("src.oauth.middleware")
 
 
 class BearerAuthGate:
@@ -40,6 +43,21 @@ class BearerAuthGate:
         if authorization.lower().startswith("bearer ") and authorization[7:].strip():
             await self.app(scope, receive, send)
             return
+        if not authorization:
+            reason = "missing_authorization_header"
+        elif not authorization.lower().startswith("bearer "):
+            scheme = authorization.split(None, 1)[0][:16]
+            reason = f"unsupported_auth_scheme:{scheme}"
+        else:
+            reason = "empty_bearer_token"
+        client = scope.get("client") or ("-", 0)
+        logger.warning(
+            "拒绝 %s 请求 (401): reason=%s method=%s client=%s",
+            path,
+            reason,
+            scope.get("method", "?"),
+            client[0],
+        )
         body = json.dumps(
             {"error": "invalid_token", "error_description": "Authentication required"},
             ensure_ascii=False,

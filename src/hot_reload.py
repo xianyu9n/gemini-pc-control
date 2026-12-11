@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -272,9 +273,56 @@ def default_worker_command(ready_file: Path, *, log_level: str = "info") -> list
     ]
 
 
+_WORKER_LOG_RE = re.compile(
+    r"^(?P<ts>\d{2}:\d{2}:\d{2})\s+(?P<level>DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+(?P<name>[^:]+):\s*(?P<msg>.*)$"
+)
+_WORKER_LEVELS: dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def _forward_worker_line(label: str, line: str, current_level: int) -> int:
+    """Forward a Worker stdout/stderr line to the parent logger at an appropriate level.
+
+    Access logs from ``src.server`` (``[public]`` / ``[admin]``) are already
+    emitted by the parent reverse proxy, so they stay at DEBUG to avoid
+    duplicating every polled request in ``desktop.log``.  All other Worker logs
+    (OAuth, security, errors, tracebacks) are preserved at their native level.
+    """
+    match = _WORKER_LOG_RE.match(line)
+    if match:
+        level_num = _WORKER_LEVELS[match.group("level")]
+        logger_name = match.group("name").strip()
+        msg = match.group("msg")
+        if (
+            logger_name == "src.server"
+            and level_num == logging.INFO
+            and (msg.startswith("[public] ") or msg.startswith("[admin] "))
+        ):
+            logger.debug("[%s] %s", label, line)
+        else:
+            logger.log(level_num, "[%s] %s: %s", label, logger_name, msg)
+        return level_num
+
+    if line.startswith("Traceback (most recent call last):"):
+        current_level = logging.ERROR
+    if current_level >= logging.WARNING:
+        logger.log(current_level, "[%s] %s", label, line)
+    elif label.endswith("-err"):
+        logger.warning("[%s] %s", label, line)
+    else:
+        logger.debug("[%s] %s", label, line)
+    return current_level
+
+
 async def _drain_pipe(stream: asyncio.StreamReader | None, sink: deque[str], label: str) -> None:
     if stream is None:
         return
+    current_level = logging.INFO
     try:
         while True:
             raw = await stream.readline()
@@ -283,7 +331,7 @@ async def _drain_pipe(stream: asyncio.StreamReader | None, sink: deque[str], lab
             line = raw.decode("utf-8", errors="replace").rstrip()
             if line:
                 sink.append(line)
-                logger.debug("[%s] %s", label, line)
+                current_level = _forward_worker_line(label, line, current_level)
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001, S110

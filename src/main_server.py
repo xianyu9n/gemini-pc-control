@@ -58,12 +58,34 @@ async def _send_json(send: Any, status: int, payload: dict[str, Any]) -> None:
     await send({"type": "http.response.body", "body": body})
 
 
+_QUIET_ADMIN_POLL_PATHS: frozenset[str] = frozenset({
+    "/api/audit",
+    "/api/leases",
+    "/api/ping",
+    "/api/reload/status",
+    "/api/system",
+    "/api/tasks",
+    "/api/tunnel",
+    "/api/undo",
+})
+
+
 class AccessLogMiddleware:
     """Minimal pure-ASGI access log (works for SSE; logs at stream end)."""
 
-    def __init__(self, app: Any, *, label: str) -> None:
+    def __init__(
+        self,
+        app: Any,
+        *,
+        label: str,
+        quiet_get_paths: Sequence[str] | frozenset[str] | None = None,
+    ) -> None:
         self.app = app
         self.label = label
+        if quiet_get_paths is None:
+            self.quiet_get_paths = _QUIET_ADMIN_POLL_PATHS if label in {"admin", "proxy-admin"} else frozenset()
+        else:
+            self.quiet_get_paths = frozenset(quiet_get_paths)
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -83,11 +105,19 @@ class AccessLogMiddleware:
         finally:
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             client = scope.get("client") or ("-", 0)
-            logger.info(
+            method = scope.get("method", "?")
+            path = scope.get("path", "?")
+            log_level = (
+                logging.DEBUG
+                if method == "GET" and status_code == 200 and path in self.quiet_get_paths
+                else logging.INFO
+            )
+            logger.log(
+                log_level,
                 "[%s] %s %s -> %s (%.1fms) %s",
                 self.label,
-                scope.get("method", "?"),
-                scope.get("path", "?"),
+                method,
+                path,
                 status_code,
                 elapsed_ms,
                 client[0],
