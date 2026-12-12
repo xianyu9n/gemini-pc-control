@@ -426,6 +426,13 @@ def summarize_action(
         caps = ", ".join(str(c) for c in (arguments.get("capabilities") or [])) or "默认权限"
         return ActionSummary("申请租约", f"[申请租约] 申请 {minutes} 分钟免确认租约（{caps}）")
 
+    if tool == "run_readonly_workspace_script":
+        intent = _sanitize_snippet(str(arguments.get("intent_summary") or "").strip(), max_len=MAX_SUMMARY_SNIPPET)
+        if intent:
+            return ActionSummary("code_mode_read", intent)
+        display = _display_path(arguments.get("workspace_root"), workspaces)
+        return ActionSummary("code_mode_read", f"[Code Mode] 只读分析 {display}")
+
     if tool == "run_workspace_script":
         access_mode = str(arguments.get("access_mode") or "read_only")
         dry_run = bool(arguments.get("dry_run", False))

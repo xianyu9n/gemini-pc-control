@@ -181,7 +181,7 @@ async def test_state_api_config_fields(desktop: DesktopEnv) -> None:
     payload = (await desktop.admin.get("/api/state")).json()
     assert payload["config"]["mcp_url"] == desktop.settings.mcp_url
     assert payload["config"]["tunnel_provider"] == "none"
-    assert len(payload["tools"]) == 17
+    assert len(payload["tools"]) == 18
 
 
 # ---------------------------------------------------------------------------

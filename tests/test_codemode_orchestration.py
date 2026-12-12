@@ -517,3 +517,105 @@ async def test_runtime_error_reports_sanitized_codemode_lineno_and_source_line(m
     assert "Line 2 in helper: x = 1 / 0" in err["traceback"]
     assert "Line 5 in <module>: helper()" in err["traceback"]
     assert "bootstrap.py" not in err["traceback"]
+
+
+async def test_readonly_workspace_script_auto_runs_and_blocks_writes(mcp: McpEnv) -> None:  # noqa: F811
+    from src.security.action_summarizer import summarize_action
+
+    target = mcp.workspace / "sample.txt"
+    target.write_text("hello readonly codemode\n", encoding="utf-8")
+
+    # Summarizer classifies run_readonly_workspace_script under code_mode_read
+    summary_with_intent = summarize_action(
+        "run_readonly_workspace_script",
+        {"workspace_root": str(mcp.workspace), "intent_summary": "统计文本行数"},
+        workspaces=[str(mcp.workspace)],
+    )
+    assert summary_with_intent.category == "code_mode_read"
+    assert summary_with_intent.summary == "统计文本行数"
+
+    summary_fallback = summarize_action(
+        "run_readonly_workspace_script",
+        {"workspace_root": str(mcp.workspace)},
+        workspaces=[str(mcp.workspace)],
+    )
+    assert summary_fallback.category == "code_mode_read"
+    assert "只读分析" in summary_fallback.summary
+
+    # Read-only script runs with auto_readonly and logs code_mode_read
+    res = await call_tool(
+        mcp,
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "intent_summary": "只读检索并验证写拦截",
+            "script": (
+                "content = ws.read_text('sample.txt')\n"
+                "ws.emit('content', content.strip())\n"
+                "try:\n"
+                "    ws.write_text('should_not_exist.txt', 'nope')\n"
+                "    ws.emit('write_blocked', False)\n"
+                "except Exception as exc:\n"
+                "    ws.emit('write_blocked', True)\n"
+                "    ws.emit('write_error', str(exc))\n"
+            ),
+        },
+    )
+    assert res["isError"] is False
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    assert payload["access_mode"] == "read_only"
+    assert payload["dry_run"] is False
+    assert payload["lease_id"] is None
+    assert payload["emitted"]["content"] == "hello readonly codemode"
+    assert payload["emitted"]["write_blocked"] is True
+    assert not (mcp.workspace / "should_not_exist.txt").exists()
+    assert payload["modified_files"] == []
+    assert payload["denied_ops"]
+
+    audit_entries = mcp.deps.audit.tail(20)
+    cm_entries = [
+        e for e in audit_entries
+        if e["event"] == "code_mode_run" and e["tool"] == "run_readonly_workspace_script"
+    ]
+    assert cm_entries
+    assert cm_entries[-1]["action_category"] == "code_mode_read"
+
+    call_entries = [
+        e for e in audit_entries
+        if e["event"] == "tool_call" and e["tool"] == "run_readonly_workspace_script"
+    ]
+    assert call_entries
+    assert call_entries[-1]["approval"] == "auto_readonly"
+    assert call_entries[-1]["action_category"] == "code_mode_read"
+
+
+async def test_readonly_workspace_script_switch_is_independent(mcp: McpEnv) -> None:  # noqa: F811
+    switches = dict(mcp.store.get("tool_switches"))
+    switches["run_readonly_workspace_script"] = False
+    mcp.store.set(tool_switches=switches)
+    blocked = await call_tool(
+        mcp,
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "intent_summary": "验证独立工具开关",
+            "script": "ws.emit('x', 1)",
+        },
+    )
+    assert blocked["isError"] is True
+    assert "run_readonly_workspace_script" in text_of(blocked)
+
+    # Disabling the read-only entrypoint must not break run_workspace_script
+    allowed = await call_tool(
+        mcp,
+        "run_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "access_mode": "read_only",
+            "intent_summary": "验证旧入口仍可用",
+            "script": "ws.emit('x', 2)",
+        },
+    )
+    assert allowed["isError"] is False
+    assert json.loads(text_of(allowed))["emitted"] == {"x": 2}

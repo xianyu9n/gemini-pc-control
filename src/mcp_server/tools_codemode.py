@@ -1,4 +1,14 @@
-"""MCP tool for Code Mode workspace script orchestration (``run_workspace_script``)."""
+"""MCP tools for Code Mode workspace script orchestration.
+
+Provides two entrypoints sharing the same isolated runner, bridge, output guard,
+and ``ToolGuard`` pipeline:
+
+* ``run_readonly_workspace_script``: statically annotated with ``readOnlyHint=True``
+  and hard-locked to ``access_mode="read_only"`` so MCP clients can auto-approve
+  pure read-only workspace analysis without confirmation prompts.
+* ``run_workspace_script``: full read/write orchestration entrypoint preserving
+  ``workspace_script`` lease, PIN protection, and ``dry_run`` backwards compatibility.
+"""
 
 from __future__ import annotations
 
@@ -32,42 +42,53 @@ def _runs_dir_for_deps(deps: ToolDeps) -> Path:
     return deps.settings.data_dir.parent / ".runtime" / "codemode_runs"
 
 
-async def run_workspace_script(
+async def _run_codemode_script(
     deps: ToolDeps,
+    *,
+    tool_name: str,
     workspace_root: str,
-    access_mode: Literal["read_only", "read_write"],
+    access_mode: AccessMode,
     intent_summary: str,
     script: str,
-    lease_id: str | None = None,
-    dry_run: bool = False,
-    timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
-    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    lease_id: str | None,
+    dry_run: bool,
+    timeout_sec: int,
+    max_output_chars: int,
+    readonly_only: bool,
 ) -> dict[str, Any]:
-    """Execute a bounded Python orchestration script via the isolated Code Mode runner."""
-    mode = str(access_mode or "").strip()
-    if mode not in _VALID_ACCESS_MODES:
-        raise ToolError("access_mode 必须为 'read_only' 或 'read_write'")
-    typed_mode: AccessMode = "read_write" if mode == "read_write" else "read_only"
-
     summary_text = str(intent_summary or "").strip()
     if not summary_text:
         raise ToolError("intent_summary 不能为空")
 
     clamped_timeout = max(MIN_SCRIPT_TIMEOUT_SEC, min(int(timeout_sec), MAX_SCRIPT_TIMEOUT_SEC))
     clamped_output = clamp_output_budget(max_output_chars)
-    is_dry_run = bool(dry_run)
-    requested_lease_id = lease_id.strip() if isinstance(lease_id, str) and lease_id.strip() else None
+    typed_mode: AccessMode = "read_only" if readonly_only else access_mode
+    is_dry_run = False if readonly_only else bool(dry_run)
+    requested_lease_id = (
+        None
+        if readonly_only
+        else (lease_id.strip() if isinstance(lease_id, str) and lease_id.strip() else None)
+    )
 
-    args_for_gate: dict[str, Any] = {
-        "workspace_root": workspace_root,
-        "access_mode": typed_mode,
-        "intent_summary": summary_text,
-        "script": script,
-        "lease_id": requested_lease_id,
-        "dry_run": is_dry_run,
-        "timeout_sec": clamped_timeout,
-        "max_output_chars": clamped_output,
-    }
+    if readonly_only:
+        args_for_gate: dict[str, Any] = {
+            "workspace_root": workspace_root,
+            "intent_summary": summary_text,
+            "script": script,
+            "timeout_sec": clamped_timeout,
+            "max_output_chars": clamped_output,
+        }
+    else:
+        args_for_gate = {
+            "workspace_root": workspace_root,
+            "access_mode": typed_mode,
+            "intent_summary": summary_text,
+            "script": script,
+            "lease_id": requested_lease_id,
+            "dry_run": is_dry_run,
+            "timeout_sec": clamped_timeout,
+            "max_output_chars": clamped_output,
+        }
 
     matched_lease_holder: dict[str, str | None] = {"lease_id": requested_lease_id}
 
@@ -151,7 +172,7 @@ async def run_workspace_script(
         effective_lease_id = matched_lease_holder["lease_id"]
         deps.audit.record(
             "code_mode_run",
-            tool="run_workspace_script",
+            tool=tool_name,
             ok=result.ok,
             error=result.error_message if not result.ok else None,
             duration_ms=result.duration_ms,
@@ -218,7 +239,7 @@ async def run_workspace_script(
         return payload
 
     result_obj: dict[str, Any] = await deps.guard.run(
-        "run_workspace_script",
+        tool_name,
         args_for_gate,
         "read_only",
         _execute,
@@ -227,7 +248,102 @@ async def run_workspace_script(
     return result_obj
 
 
+async def run_readonly_workspace_script(
+    deps: ToolDeps,
+    workspace_root: str,
+    intent_summary: str,
+    script: str,
+    timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+) -> dict[str, Any]:
+    """Execute a read-only Python orchestration script via the isolated Code Mode runner."""
+    return await _run_codemode_script(
+        deps,
+        tool_name="run_readonly_workspace_script",
+        workspace_root=workspace_root,
+        access_mode="read_only",
+        intent_summary=intent_summary,
+        script=script,
+        lease_id=None,
+        dry_run=False,
+        timeout_sec=timeout_sec,
+        max_output_chars=max_output_chars,
+        readonly_only=True,
+    )
+
+
+async def run_workspace_script(
+    deps: ToolDeps,
+    workspace_root: str,
+    access_mode: Literal["read_only", "read_write"],
+    intent_summary: str,
+    script: str,
+    lease_id: str | None = None,
+    dry_run: bool = False,
+    timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
+    max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+) -> dict[str, Any]:
+    """Execute a bounded Python orchestration script via the isolated Code Mode runner."""
+    mode = str(access_mode or "").strip()
+    if mode not in _VALID_ACCESS_MODES:
+        raise ToolError("access_mode 必须为 'read_only' 或 'read_write'")
+    typed_mode: AccessMode = "read_write" if mode == "read_write" else "read_only"
+    return await _run_codemode_script(
+        deps,
+        tool_name="run_workspace_script",
+        workspace_root=workspace_root,
+        access_mode=typed_mode,
+        intent_summary=intent_summary,
+        script=script,
+        lease_id=lease_id,
+        dry_run=dry_run,
+        timeout_sec=timeout_sec,
+        max_output_chars=max_output_chars,
+        readonly_only=False,
+    )
+
+
 def register(server: MCPServer, deps: ToolDeps) -> None:
+    @server.tool(
+        name="run_readonly_workspace_script",
+        annotations=ToolAnnotations(
+            title="工作区只读脚本编排",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def tool_run_readonly_workspace_script(
+        workspace_root: str,
+        intent_summary: str,
+        script: str,
+        timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
+        max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    ) -> dict[str, Any]:
+        """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排纯只读工作区检索与分析（支持 MCP readOnlyHint 免确认放行）。
+
+        跨文件检索、统计、依赖分析等只读场景优先使用本工具；需要修改文件请改用 `run_workspace_script`。
+
+        内置只读 `ws` API：
+        - ws.list_dir(path=".", max_depth=3, max_entries=200) -> dict
+        - ws.glob(pattern, root=".", max_results=500) -> list[str]
+        - ws.read_text(path, start_line=None, end_line=None) -> str
+        - ws.grep(pattern, path=".", is_regex=False, max_results=200, file_glob=None) -> list[dict]
+        - ws.git_status() -> dict
+        - ws.git_diff(path=None, staged=False) -> str
+        - ws.emit(key, value)（结构化结果输出，独立 16KB 上限，与 print 调试日志分离）
+
+        沙箱约束：服务端硬锁定只读模式，任何写入调用（ws.write_text / ws.apply_patch）都会被立即拒绝；仅允许标准库 re/json/math/collections/itertools/functools/datetime/difflib/ast/statistics/fnmatch 及 `from pathlib import PurePath, PureWindowsPath`；禁止 os/sys/subprocess/socket/open。"""
+        return await run_readonly_workspace_script(
+            deps,
+            workspace_root=workspace_root,
+            intent_summary=intent_summary,
+            script=script,
+            timeout_sec=timeout_sec,
+            max_output_chars=max_output_chars,
+        )
+
     @server.tool(
         name="run_workspace_script",
         annotations=ToolAnnotations(
@@ -248,7 +364,9 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> dict[str, Any]:
-        """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排批量工作区只读分析或可逆修改。
+        """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排批量工作区可逆修改（或兼容只读分析）。
+
+        跨文件纯只读分析优先使用 `run_readonly_workspace_script`（免确认放行）；批量可逆修改使用本工具。
 
         内置 `ws` API：
         - 只读（read_only / read_write 均可用）：

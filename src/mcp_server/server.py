@@ -97,7 +97,7 @@ def build_transport_security(settings: Settings) -> TransportSecuritySettings:
 
 
 def register_tools(server: MCPServer, deps: ToolDeps) -> None:
-    """Register the 17 controllable tools + in-chat approval tools through the shared ToolGuard pipeline."""
+    """Register the 18 controllable tools + in-chat approval tools through the shared ToolGuard pipeline."""
     from .tools_approval import register as register_approval_tools
     from .tools_codemode import register as register_codemode_tools
     from .tools_fs import register as register_fs_tools
@@ -136,7 +136,8 @@ def build_service(settings: Settings, state: StateStore) -> MCPService:
         version=settings.version,
         instructions=(
             "本机 Windows 控制面板：文件、传输、Shell/后台任务与系统监控工具。"
-            "跨文件批量检索、代码分析或批量可逆修改优先使用 run_workspace_script，单文件小改使用 read_file/edit_file。"
+            "跨文件只读检索与代码分析优先使用 run_readonly_workspace_script（纯只读免确认），"
+            "批量可逆修改使用 run_workspace_script，单文件小改使用 read_file/edit_file。"
         ),
         auth=auth,
         auth_server_provider=provider,

@@ -26,7 +26,8 @@ EXPECTED_TOOLS = {
     "read_binary_file", "write_binary_file", "download_url_to_workspace",
     "run_bash", "run_powershell", "run_command",
     "start_background_task", "get_task_status", "stop_background_task",
-    "get_system_status", "take_screenshot", "run_workspace_script",
+    "get_system_status", "take_screenshot",
+    "run_workspace_script", "run_readonly_workspace_script",
 }
 
 
@@ -131,12 +132,12 @@ def text_of(result: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Registration and basic file tools
 # ---------------------------------------------------------------------------
-async def test_tools_list_returns_exactly_17(mcp: McpEnv) -> None:
+async def test_tools_list_returns_exactly_18(mcp: McpEnv) -> None:
     payload = await rpc(mcp, "tools/list")
     tools = payload["result"]["tools"]
     names = {tool["name"] for tool in tools}
     assert names == (EXPECTED_TOOLS | {"confirm_pending_action", "request_work_lease"})
-    assert len(tools) == 19
+    assert len(tools) == 20
     for tool in tools:
         assert tool["description"]
         assert "inputSchema" in tool
@@ -163,6 +164,9 @@ EXPECTED_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
     },
     "take_screenshot": {
+        "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
+    },
+    "run_readonly_workspace_script": {
         "readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False,
     },
     # Local mutating tools
@@ -206,13 +210,13 @@ EXPECTED_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
 }
 
 
-async def test_tools_list_wire_annotations_cover_all_19_tools(mcp: McpEnv) -> None:
+async def test_tools_list_wire_annotations_cover_all_20_tools(mcp: McpEnv) -> None:
     payload = await rpc(mcp, "tools/list")
     tools = payload["result"]["tools"]
     by_name = {tool["name"]: tool for tool in tools}
 
     assert set(by_name) == set(EXPECTED_TOOL_ANNOTATIONS)
-    assert len(by_name) == 19
+    assert len(by_name) == 20
 
     hint_keys = ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
     for name, expected_hints in EXPECTED_TOOL_ANNOTATIONS.items():
