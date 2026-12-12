@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
-from typing import Any, Awaitable, Callable, Literal, Mapping
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import Settings, StateStore
-from .action_summarizer import ActionSummary, summarize_action
+from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
 from .approval import ApprovalQueue, redact_arguments
 from .audit import AuditLog
 from .sandbox import SecurityError
@@ -29,6 +31,7 @@ logger = logging.getLogger("src.security.gate")
 Risk = Literal["read_only", "reversible_write", "high_risk", "critical"]
 DynamicRiskFn = Callable[[], tuple[Risk, str]]
 APPROVAL_REJECTED_MESSAGE = "Approval timed out or rejected by user"
+MAX_AUDIT_ERROR_PREVIEW = 200
 
 
 class ToolGuard:
@@ -58,15 +61,22 @@ class ToolGuard:
         arguments = dict(arguments)
         client_id, subject = _current_client()
         snapshot = self.state.snapshot()
-        summary = summarize_action(tool, arguments, workspaces=snapshot.get("workspaces") or ())
+        workspaces: Sequence[str] = snapshot.get("workspaces") or ()
+        summary = summarize_action(tool, arguments, workspaces=workspaces)
 
         if snapshot["emergency_stop"]:
-            self._audit_failure(tool, arguments, "Emergency stop is active", client_id, subject, started, summary=summary)
+            self._audit_failure(
+                tool, arguments, "Emergency stop is active", client_id, subject, started,
+                summary=summary, workspaces=workspaces,
+            )
             raise ToolError("Emergency stop is active")
 
         if not snapshot["tool_switches"].get(tool, True):
             message = "工具已在桌面面板关闭: " + tool
-            self._audit_failure(tool, arguments, message, client_id, subject, started, summary=summary)
+            self._audit_failure(
+                tool, arguments, message, client_id, subject, started,
+                summary=summary, workspaces=workspaces,
+            )
             raise ToolError(message)
 
         effective_risk: Risk = risk
@@ -75,7 +85,10 @@ class ToolGuard:
             try:
                 effective_risk, risk_reason = dynamic_risk_fn()
             except SecurityError as exc:
-                self._audit_failure(tool, arguments, str(exc), client_id, subject, started, summary=summary)
+                self._audit_failure(
+                    tool, arguments, str(exc), client_id, subject, started,
+                    summary=summary, workspaces=workspaces,
+                )
                 raise ToolError(str(exc)) from exc
 
         if effective_risk == "critical":
@@ -100,20 +113,33 @@ class ToolGuard:
         try:
             value = await action()
         except ToolError as exc:
-            self._audit_failure(tool, arguments, str(exc), client_id, subject, started, approval_reason, summary=summary)
+            self._audit_failure(
+                tool, arguments, str(exc), client_id, subject, started, approval_reason,
+                summary=summary, workspaces=workspaces,
+            )
             raise
         except SecurityError as exc:
-            self._audit_failure(tool, arguments, str(exc), client_id, subject, started, approval_reason, summary=summary)
+            self._audit_failure(
+                tool, arguments, str(exc), client_id, subject, started, approval_reason,
+                summary=summary, workspaces=workspaces,
+            )
             raise ToolError(str(exc)) from exc
         except asyncio.CancelledError:
-            self._audit_failure(tool, arguments, "cancelled", client_id, subject, started, approval_reason, summary=summary)
+            self._audit_failure(
+                tool, arguments, "cancelled", client_id, subject, started, approval_reason,
+                summary=summary, workspaces=workspaces,
+            )
             raise
         except Exception as exc:
             logger.exception("工具 %s 执行失败", tool)
             message = "工具执行失败: " + type(exc).__name__ + ": " + str(exc)
-            self._audit_failure(tool, arguments, message, client_id, subject, started, approval_reason, summary=summary)
+            self._audit_failure(
+                tool, arguments, message, client_id, subject, started, approval_reason,
+                summary=summary, workspaces=workspaces,
+            )
             raise ToolError(message) from exc
 
+        detail = _build_tool_call_detail(arguments, value, workspaces)
         self.audit.tool_call(
             tool=tool,
             ok=True,
@@ -124,6 +150,7 @@ class ToolGuard:
             approval=approval_reason,
             action_category=summary.category,
             action_summary=summary.summary,
+            detail=detail,
         )
         return value
 
@@ -219,7 +246,18 @@ class ToolGuard:
         approval: str | None = None,
         *,
         summary: ActionSummary | None = None,
+        workspaces: Sequence[str] = (),
     ) -> None:
+        workspace = _match_workspace(
+            workspaces,
+            (
+                arguments.get("cwd"),
+                arguments.get("workspace_root"),
+                arguments.get("path"),
+                arguments.get("dest_path"),
+            ),
+        )
+        detail = {"workspace": workspace} if workspace is not None else None
         self.audit.tool_call(
             tool=tool,
             ok=False,
@@ -231,7 +269,103 @@ class ToolGuard:
             approval=approval,
             action_category=summary.category if summary else None,
             action_summary=summary.summary if summary else None,
+            detail=detail,
         )
+
+
+def _extract_error_preview(
+    value: Mapping[str, Any],
+    *,
+    max_len: int = MAX_AUDIT_ERROR_PREVIEW,
+) -> str | None:
+    """Extract a concise, secret-redacted failure preview from a command result mapping."""
+    raw = ""
+    for field in ("stderr", "stdout", "tail"):
+        candidate = value.get(field)
+        if isinstance(candidate, str) and candidate.strip():
+            raw = candidate.strip()
+            break
+    if not raw:
+        return None
+    tail_window = raw[-(max_len * 4) :] if len(raw) > max_len * 4 else raw
+    sanitized = _sanitize_snippet(tail_window, max_len=max_len * 4)
+    if len(sanitized) > max_len:
+        return "…" + sanitized[-(max_len - 1) :]
+    return sanitized
+
+
+def _match_workspace(workspaces: Sequence[str], candidates: Sequence[Any]) -> str | None:
+    """Resolve the most specific whitelisted workspace covering any candidate path."""
+    normalized_workspaces: list[tuple[str, str]] = []
+    for ws in workspaces:
+        ws_clean = str(ws or "").strip()
+        if not ws_clean:
+            continue
+        try:
+            ws_resolved = Path(os.path.realpath(os.path.expanduser(ws_clean)))
+        except OSError:
+            continue
+        norm_ws = os.path.normcase(str(ws_resolved)).rstrip("\\/")
+        normalized_workspaces.append((norm_ws, str(ws_resolved)))
+    if not normalized_workspaces:
+        return None
+    normalized_workspaces.sort(key=lambda item: len(item[0]), reverse=True)
+
+    for raw_candidate in candidates:
+        if not isinstance(raw_candidate, str):
+            continue
+        text = raw_candidate.strip()
+        if not text:
+            continue
+        try:
+            resolved = Path(os.path.realpath(os.path.expanduser(text)))
+        except OSError:
+            continue
+        norm_target = os.path.normcase(str(resolved)).rstrip("\\/")
+        for norm_ws, ws_str in normalized_workspaces:
+            if norm_target == norm_ws or norm_target.startswith(norm_ws + os.sep):
+                return ws_str
+    return None
+
+
+def _build_tool_call_detail(
+    arguments: Mapping[str, Any],
+    value: Any,
+    workspaces: Sequence[str],
+) -> dict[str, Any] | None:
+    """Build structured observability detail for successful tool_call audit entries."""
+    detail: dict[str, Any] = {}
+    candidates: list[Any] = []
+
+    if isinstance(value, Mapping):
+        if "exit_code" in value or "timed_out" in value:
+            exit_code = value.get("exit_code")
+            if exit_code is not None:
+                detail["exit_code"] = exit_code
+            if "timed_out" in value and value.get("timed_out") is not None:
+                detail["timed_out"] = bool(value["timed_out"])
+            cwd_val = value.get("cwd")
+            if isinstance(cwd_val, str) and cwd_val.strip():
+                detail["cwd"] = cwd_val.strip()
+            if (exit_code is not None and exit_code != 0) or bool(value.get("timed_out")):
+                preview = _extract_error_preview(value)
+                if preview:
+                    detail["error_preview"] = preview
+        candidates.extend((value.get("cwd"), value.get("workspace_root")))
+
+    candidates.extend(
+        (
+            arguments.get("cwd"),
+            arguments.get("workspace_root"),
+            arguments.get("path"),
+            arguments.get("dest_path"),
+        )
+    )
+    workspace = _match_workspace(workspaces, candidates)
+    if workspace is not None:
+        detail["workspace"] = workspace
+
+    return detail or None
 
 
 def _elapsed_ms(started: float) -> float:

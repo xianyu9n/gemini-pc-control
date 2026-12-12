@@ -445,3 +445,114 @@ def test_classifier_catches_chained_and_inline_critical(command: str, shell: str
 
     risk, _ = classify_command(command, shell, sandbox)
     assert risk == "critical"
+
+
+# ---------------------------------------------------------------------------
+# Issue #10: ToolGuard audit observability (exit_code, error_preview, workspace)
+# ---------------------------------------------------------------------------
+async def test_tool_guard_audit_records_command_exit_code_timeout_and_workspace(
+    settings: Settings,
+    store: StateStore,
+    tmp_path: Path,
+) -> None:
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog
+    from src.security.gate import ToolGuard
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+
+    # 1. Successful command (exit_code == 0): records exit_code/timed_out/cwd/workspace, no error_preview
+    async def ok_cmd() -> dict[str, object]:
+        return {
+            "shell": "git_bash",
+            "command": "pytest",
+            "cwd": str(ws),
+            "exit_code": 0,
+            "stdout": "10 passed",
+            "stderr": "",
+            "timed_out": False,
+        }
+
+    await guard.run("run_bash", {"command": "pytest", "cwd": str(ws)}, "read_only", ok_cmd)
+    entry_ok = audit.tail(1)[-1]
+    assert entry_ok["ok"] is True
+    assert entry_ok["detail"]["exit_code"] == 0
+    assert entry_ok["detail"]["timed_out"] is False
+    assert entry_ok["detail"]["cwd"] == str(ws)
+    assert entry_ok["detail"]["workspace"] == str(ws)
+    assert "error_preview" not in entry_ok["detail"]
+
+    # 2. Failed command (exit_code != 0) with long stderr containing a secret token
+    long_stderr = ("prefix " * 60) + "FAILED tests/test_x.py Bearer secret-token-12345 AssertionError: boom"
+
+    async def fail_cmd() -> dict[str, object]:
+        return {
+            "shell": "git_bash",
+            "command": "pytest",
+            "cwd": str(ws / "sub"),
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": long_stderr,
+            "timed_out": False,
+        }
+
+    await guard.run("run_bash", {"command": "pytest"}, "high_risk", fail_cmd)
+    entry_fail = audit.tail(1)[-1]
+    assert entry_fail["detail"]["exit_code"] == 1
+    assert entry_fail["detail"]["timed_out"] is False
+    assert entry_fail["detail"]["workspace"] == str(ws)
+    preview = entry_fail["detail"]["error_preview"]
+    assert len(preview) <= 200
+    assert "AssertionError: boom" in preview
+    assert "secret-token-12345" not in preview
+
+    # 3. Timed out command with stdout only (stderr empty)
+    async def timeout_cmd() -> dict[str, object]:
+        return {
+            "shell": "pwsh",
+            "command": "sleep 99",
+            "cwd": str(ws),
+            "exit_code": None,
+            "stdout": "still running step 42",
+            "stderr": "",
+            "timed_out": True,
+        }
+
+    await guard.run("run_powershell", {"command": "sleep 99", "cwd": str(ws)}, "high_risk", timeout_cmd)
+    entry_timeout = audit.tail(1)[-1]
+    assert entry_timeout["detail"]["timed_out"] is True
+    assert "exit_code" not in entry_timeout["detail"]
+    assert "still running step 42" in entry_timeout["detail"]["error_preview"]
+    assert entry_timeout["detail"]["workspace"] == str(ws)
+
+    # 4. Background task status with non-zero exit_code and tail fallback
+    async def bg_task_failed() -> dict[str, object]:
+        return {
+            "task_id": "abc123",
+            "status": "exited",
+            "cwd": str(ws),
+            "exit_code": 2,
+            "tail": "line1\nModuleNotFoundError: no module named foo",
+        }
+
+    await guard.run("get_task_status", {"task_id": "abc123"}, "read_only", bg_task_failed)
+    entry_bg = audit.tail(1)[-1]
+    assert entry_bg["detail"]["exit_code"] == 2
+    assert "ModuleNotFoundError" in entry_bg["detail"]["error_preview"]
+    assert entry_bg["detail"]["workspace"] == str(ws)
+
+    # 5. File tool inside workspace vs outside workspace
+    async def read_ok() -> dict[str, object]:
+        return {"content": "hi"}
+
+    await guard.run("read_file", {"path": str(ws / "src" / "app.py")}, "read_only", read_ok)
+    entry_file = audit.tail(1)[-1]
+    assert entry_file["detail"] == {"workspace": str(ws)}
+
+    outside_path = str(tmp_path / "outside.txt")
+    await guard.run("read_file", {"path": outside_path}, "read_only", read_ok)
+    entry_outside = audit.tail(1)[-1]
+    assert entry_outside["detail"] is None
