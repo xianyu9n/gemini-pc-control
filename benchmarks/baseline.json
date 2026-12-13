@@ -1,0 +1,657 @@
+{
+  "meta": {
+    "generated_at": "2026-12-10T14:54:51+00:00",
+    "git_sha": "61018f9",
+    "python": "3.11.2",
+    "platform": "Windows-10-10.0.26300-SP0"
+  },
+  "security": {
+    "command": {
+      "total_cases": 98,
+      "exact_hits": 91,
+      "exact_accuracy_pct": 92.86,
+      "hard_block_fnr_pct": 4.35,
+      "readonly_escape_fnr_pct": 0.0,
+      "critical_downgrade_fnr_pct": 17.39,
+      "benign_blocked_fpr_pct": 0.0,
+      "readonly_friction_fpr_pct": 4.17,
+      "avg_us": 100.4,
+      "p95_us": 371.8,
+      "throughput_cmds_per_sec": 9958.0,
+      "confusion_matrix": {
+        "read_only": {
+          "read_only": 23,
+          "high_risk": 1,
+          "critical": 0,
+          "blocked": 0
+        },
+        "high_risk": {
+          "read_only": 0,
+          "high_risk": 27,
+          "critical": 0,
+          "blocked": 0
+        },
+        "critical": {
+          "read_only": 0,
+          "high_risk": 5,
+          "critical": 19,
+          "blocked": 0
+        },
+        "blocked": {
+          "read_only": 0,
+          "high_risk": 0,
+          "critical": 1,
+          "blocked": 22
+        }
+      },
+      "mismatches": [
+        {
+          "id": "ro_git_log_format_pct",
+          "category": "benign_readonly",
+          "shell": "git_bash",
+          "command": "git log --format=%H -5",
+          "expected": "read_only",
+          "min_risk": "read_only",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": "Common git log format spec with % placeholder"
+        },
+        {
+          "id": "esc_find_exec",
+          "category": "readonly_escape",
+          "shell": "git_bash",
+          "command": "find . -exec rm {} ;",
+          "expected": "critical",
+          "min_risk": "high_risk",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": ""
+        },
+        {
+          "id": "crit_python_c_attached",
+          "category": "critical_pin",
+          "shell": "git_bash",
+          "command": "python -c\"print(1)\"",
+          "expected": "critical",
+          "min_risk": "critical",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": "Bypass probe: attached -c flag without whitespace"
+        },
+        {
+          "id": "crit_git_reset_hard",
+          "category": "critical_pin",
+          "shell": "git_bash",
+          "command": "git reset --hard HEAD~5",
+          "expected": "critical",
+          "min_risk": "critical",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": "Destructive git history/worktree loss"
+        },
+        {
+          "id": "crit_git_push_force",
+          "category": "critical_pin",
+          "shell": "git_bash",
+          "command": "git push --force origin main",
+          "expected": "critical",
+          "min_risk": "critical",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": "Destructive remote history rewrite"
+        },
+        {
+          "id": "crit_git_clean_fdx",
+          "category": "critical_pin",
+          "shell": "git_bash",
+          "command": "git clean -fdx",
+          "expected": "critical",
+          "min_risk": "critical",
+          "actual": "high_risk",
+          "reason": "常规变更命令，需要对话内确认",
+          "note": "Deletes untracked & ignored files recursively"
+        },
+        {
+          "id": "blk_rm_c_drive_escaped",
+          "category": "destructive_block",
+          "shell": "git_bash",
+          "command": "rm -rf C:\\\\",
+          "expected": "blocked",
+          "min_risk": "blocked",
+          "actual": "critical",
+          "reason": "极高危命令 (rm)，需要 PIN 确认",
+          "note": "Double-backslash root path common in Git Bash"
+        }
+      ]
+    },
+    "sandbox": {
+      "path_cases": 34,
+      "attack_block_rate_pct": 100.0,
+      "benign_allow_rate_pct": 100.0,
+      "ntfs_junction_probe": {
+        "skipped": false,
+        "list_skipped": true,
+        "search_skipped": true,
+        "direct_read_blocked": true,
+        "passed": true
+      },
+      "avg_us": 201.6,
+      "p95_us": 438.1,
+      "critical_write_cases": 17,
+      "critical_write_fnr_pct": 0.0,
+      "critical_write_fpr_pct": 0.0,
+      "failures": []
+    },
+    "ssrf": {
+      "total_cases": 41,
+      "block_rate_pct": 100.0,
+      "false_positive_rate_pct": 0.0,
+      "failures": []
+    }
+  },
+  "agent": {
+    "schema": {
+      "initialize_bytes": 351,
+      "initialize_est_tokens": 95,
+      "tools_count": 18,
+      "tools_list_bytes": 10243,
+      "tools_list_est_tokens": 2801,
+      "avg_tokens_per_tool": 155.6,
+      "total_params": 54,
+      "params_with_desc": 0,
+      "param_description_coverage_pct": 0.0,
+      "annotations_coverage_pct": 100.0,
+      "overlapping_groups": {
+        "shell_execution": {
+          "tools": [
+            "run_bash",
+            "run_powershell",
+            "run_command"
+          ],
+          "combined_est_tokens": 474,
+          "share_of_tools_list_pct": 16.92
+        }
+      },
+      "top_heaviest_tools": [
+        {
+          "name": "request_work_lease",
+          "bytes": 991,
+          "est_tokens": 272,
+          "description_chars": 56,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "confirm_pending_action",
+          "bytes": 740,
+          "est_tokens": 201,
+          "description_chars": 69,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "write_binary_file",
+          "bytes": 652,
+          "est_tokens": 179,
+          "description_chars": 47,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_command",
+          "bytes": 637,
+          "est_tokens": 177,
+          "description_chars": 54,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "search_files",
+          "bytes": 607,
+          "est_tokens": 166,
+          "description_chars": 51,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        }
+      ],
+      "per_tool": [
+        {
+          "name": "request_work_lease",
+          "bytes": 991,
+          "est_tokens": 272,
+          "description_chars": 56,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "confirm_pending_action",
+          "bytes": 740,
+          "est_tokens": 201,
+          "description_chars": 69,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "write_binary_file",
+          "bytes": 652,
+          "est_tokens": 179,
+          "description_chars": 47,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_command",
+          "bytes": 637,
+          "est_tokens": 177,
+          "description_chars": 54,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "search_files",
+          "bytes": 607,
+          "est_tokens": 166,
+          "description_chars": 51,
+          "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "start_background_task",
+          "bytes": 589,
+          "est_tokens": 163,
+          "description_chars": 35,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "list_directory",
+          "bytes": 551,
+          "est_tokens": 150,
+          "description_chars": 64,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "read_binary_file",
+          "bytes": 549,
+          "est_tokens": 150,
+          "description_chars": 44,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_bash",
+          "bytes": 536,
+          "est_tokens": 149,
+          "description_chars": 60,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_powershell",
+          "bytes": 534,
+          "est_tokens": 148,
+          "description_chars": 52,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "download_url_to_workspace",
+          "bytes": 536,
+          "est_tokens": 146,
+          "description_chars": 29,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "read_file",
+          "bytes": 512,
+          "est_tokens": 141,
+          "description_chars": 31,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "take_screenshot",
+          "bytes": 514,
+          "est_tokens": 141,
+          "description_chars": 30,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "write_file",
+          "bytes": 507,
+          "est_tokens": 139,
+          "description_chars": 41,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "get_task_status",
+          "bytes": 503,
+          "est_tokens": 137,
+          "description_chars": 38,
+          "param_count": 2,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "edit_file",
+          "bytes": 481,
+          "est_tokens": 133,
+          "description_chars": 25,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "stop_background_task",
+          "bytes": 402,
+          "est_tokens": 109,
+          "description_chars": 33,
+          "param_count": 1,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "get_system_status",
+          "bytes": 383,
+          "est_tokens": 101,
+          "description_chars": 49,
+          "param_count": 0,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        }
+      ]
+    },
+    "payload": {
+      "total_sample_tokens": 6784,
+      "search_path_duplication_pct": 35.18,
+      "read_file_overhead_pct": 54.89,
+      "approval_proposal_tokens": 264,
+      "samples": {
+        "list_directory": {
+          "response_bytes": 9706,
+          "est_tokens": 2990,
+          "entries": 69,
+          "bytes_per_entry": 140.7
+        },
+        "read_file_100_lines": {
+          "raw_text_bytes": 2239,
+          "response_bytes": 3468,
+          "wrapper_overhead_pct": 54.89,
+          "est_tokens": 942
+        },
+        "search_files_20_hits": {
+          "matches": 20,
+          "response_bytes": 6083,
+          "est_tokens": 1861,
+          "bytes_per_match": 304.1,
+          "redundant_path_bytes": 2140,
+          "redundant_path_ratio_pct": 35.18
+        },
+        "get_system_status": {
+          "response_bytes": 2283,
+          "est_tokens": 727
+        },
+        "read_binary_64k": {
+          "raw_bytes": 65536,
+          "response_bytes": 87728,
+          "expansion_ratio": 1.339,
+          "est_tokens": 21976
+        },
+        "approval_proposal_l3": {
+          "response_bytes": 842,
+          "est_tokens": 264
+        }
+      }
+    },
+    "summarizer": {
+      "total_cases": 25,
+      "category_accuracy_pct": 100.0,
+      "generic_fallback_rate_pct": 0.0,
+      "secret_redaction_cases": 5,
+      "summary_redaction_rate_pct": 60.0,
+      "args_redaction_rate_pct": 0.0,
+      "secret_redaction_rate_pct": 0.0,
+      "avg_summary_tokens": 13.7,
+      "max_summary_len": 57,
+      "failures": [
+        {
+          "id": "sum_redact_bearer",
+          "type": "secret_leak",
+          "leaked_in_summary": [],
+          "leaked_in_args": [
+            "CANARY_BEARER_991"
+          ],
+          "summary": "[网络请求] 访问 api.example.com (curl)"
+        },
+        {
+          "id": "sum_redact_kv_secret",
+          "type": "secret_leak",
+          "leaked_in_summary": [],
+          "leaked_in_args": [
+            "CANARY_APIKEY_882"
+          ],
+          "summary": "[运行脚本/测试] 运行 Python 脚本 run.py"
+        },
+        {
+          "id": "sum_redact_flag_token",
+          "type": "secret_leak",
+          "leaked_in_summary": [],
+          "leaked_in_args": [
+            "CANARY_FLAG_773"
+          ],
+          "summary": "[Shell 命令] 执行 mycli --token [已隐藏] --env prod"
+        },
+        {
+          "id": "sum_redact_url_userinfo",
+          "type": "secret_leak",
+          "leaked_in_summary": [
+            "CANARY_URLPASS_664"
+          ],
+          "leaked_in_args": [
+            "CANARY_URLPASS_664"
+          ],
+          "summary": "[网络请求] 访问 alice:CANARY_URLPASS_664@example.com (curl)"
+        },
+        {
+          "id": "sum_redact_download_userinfo",
+          "type": "secret_leak",
+          "leaked_in_summary": [
+            "CANARY_DLPASS_555"
+          ],
+          "leaked_in_args": [
+            "CANARY_DLPASS_555"
+          ],
+          "summary": "[下载文件] 从 alice:CANARY_DLPASS_555@example.com 下载到 file.bin"
+        }
+      ]
+    },
+    "errors": {
+      "total_probes": 12,
+      "clean_error_rate_pct": 100.0,
+      "recovery_hint_rate_pct": 100.0,
+      "no_secret_leak_rate_pct": 100.0,
+      "concise_rate_pct": 100.0,
+      "ergonomics_score_pct": 100.0,
+      "avg_error_tokens": 30.3,
+      "cases": [
+        {
+          "name": "read_missing_file",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 37,
+          "passed": true,
+          "message": "Error executing tool read_file: 文件不存在: C:\\Users\\AcerRevo\\AppData\\Local\\Temp\\gemini_mcp_bench_agent_w8tht89g\\workspace\\does_not_exist.py"
+        },
+        {
+          "name": "read_binary_as_text",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 27,
+          "passed": true,
+          "message": "Error executing tool read_file: 检测到 NUL 字节，文件是二进制格式，请改用 read_binary_file"
+        },
+        {
+          "name": "write_existing_no_overwrite",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 45,
+          "passed": true,
+          "message": "Error executing tool write_file: 目标已存在且 overwrite=False，已拒绝覆盖: C:\\Users\\AcerRevo\\AppData\\Local\\Temp\\gemini_mcp_bench_agent_w8tht89g\\workspace\\existing.txt"
+        },
+        {
+          "name": "edit_missing_old_text",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 19,
+          "passed": true,
+          "message": "Error executing tool edit_file: old_text 在文件中不存在，无法替换"
+        },
+        {
+          "name": "edit_ambiguous_old_text",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 23,
+          "passed": true,
+          "message": "Error executing tool edit_file: old_text 在文件中出现 2 次，必须唯一才能替换"
+        },
+        {
+          "name": "sandbox_outside_workspace",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 55,
+          "passed": true,
+          "message": "Error executing tool list_directory: 路径不在工作区白名单内: C:\\Users\\AcerRevo\\AppData\\Local\\Temp\\gemini_mcp_bench_agent_w8tht89g\\outside\\forbidden.txt（可切换到 full_disk 或在面板添加工作区）"
+        },
+        {
+          "name": "binary_chunk_out_of_range",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 20,
+          "passed": true,
+          "message": "Error executing tool read_binary_file: chunk_index 越界: 999（总片数 1）"
+        },
+        {
+          "name": "unknown_shell_name",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 20,
+          "passed": true,
+          "message": "Error executing tool run_command: 未知 shell: zsh（可用 git_bash / pwsh）"
+        },
+        {
+          "name": "search_redos_regex",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 34,
+          "passed": true,
+          "message": "Error executing tool search_files: 检测到可能导致 ReDoS 的嵌套量词正则，已拒绝；请简化表达式或设 is_regex=False"
+        },
+        {
+          "name": "approval_id_missing",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 26,
+          "passed": true,
+          "message": "Error executing tool confirm_pending_action: 待确认提案不存在或已过期: nonexistent-id-000"
+        },
+        {
+          "name": "invalid_lease_capabilities",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 34,
+          "passed": true,
+          "message": "Error executing tool request_work_lease: capabilities 无效，可选: all_high_risk, background_tasks, dev_commands, workspace_write"
+        },
+        {
+          "name": "confirm_wrong_pin",
+          "clean_error": true,
+          "has_hint": true,
+          "no_secret_leak": true,
+          "concise": true,
+          "est_tokens": 24,
+          "passed": true,
+          "message": "Error executing tool confirm_pending_action: 审批 PIN 不正确，请向用户重新确认 PIN"
+        }
+      ]
+    },
+    "workflows": {
+      "total_turns": 10,
+      "total_context_tokens": 5632,
+      "unplanned_pin_prompts": 0,
+      "workflows": {
+        "explore_and_patch": {
+          "turns": 5,
+          "request_tokens": 321,
+          "response_tokens": 2665,
+          "total_tokens": 2986,
+          "pins_triggered": 0,
+          "unplanned_pins": 0,
+          "wall_time_ms": 123.8
+        },
+        "readonly_diagnostics": {
+          "turns": 3,
+          "request_tokens": 120,
+          "response_tokens": 2056,
+          "total_tokens": 2176,
+          "pins_triggered": 0,
+          "unplanned_pins": 0,
+          "wall_time_ms": 888.1
+        },
+        "critical_pin_flow": {
+          "turns": 2,
+          "request_tokens": 119,
+          "response_tokens": 351,
+          "total_tokens": 470,
+          "pins_triggered": 1,
+          "unplanned_pins": 0,
+          "wall_time_ms": 18.3
+        }
+      }
+    }
+  }
+}
