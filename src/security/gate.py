@@ -23,7 +23,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
 from .approval import ApprovalQueue, redact_arguments
-from .audit import AuditLog
+from .audit import AuditLog, build_io_metrics
 from .sandbox import SecurityError
 
 logger = logging.getLogger("src.security.gate")
@@ -257,7 +257,9 @@ class ToolGuard:
                 arguments.get("dest_path"),
             ),
         )
-        detail = {"workspace": workspace} if workspace is not None else None
+        detail: dict[str, Any] = build_io_metrics(arguments, error)
+        if workspace is not None:
+            detail["workspace"] = workspace
         self.audit.tool_call(
             tool=tool,
             ok=False,
@@ -332,9 +334,9 @@ def _build_tool_call_detail(
     arguments: Mapping[str, Any],
     value: Any,
     workspaces: Sequence[str],
-) -> dict[str, Any] | None:
+) -> dict[str, Any]:
     """Build structured observability detail for successful tool_call audit entries."""
-    detail: dict[str, Any] = {}
+    detail: dict[str, Any] = build_io_metrics(arguments, value)
     candidates: list[Any] = []
 
     if isinstance(value, Mapping):
@@ -365,7 +367,7 @@ def _build_tool_call_detail(
     if workspace is not None:
         detail["workspace"] = workspace
 
-    return detail or None
+    return detail
 
 
 def _elapsed_ms(started: float) -> float:

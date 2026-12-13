@@ -144,6 +144,8 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "pendingReloadGitPull" in html
     # A "none" tunnel must explain itself instead of pretending to start.
     assert "当前 TUNNEL_PROVIDER=none（本地模式）" in html
+    assert "token-stats-card" in html
+    assert "/audit/stats" in html
 
 
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
@@ -419,4 +421,26 @@ async def test_access_log_quiets_admin_polls_but_keeps_writes_and_errors(caplog:
     assert any(lvl == logging.INFO and "[proxy-admin] POST /api/reload -> 200" in msg for lvl, msg in records)
     assert any(lvl == logging.INFO and "[proxy-admin] PATCH /api/state -> 200" in msg for lvl, msg in records)
     assert any(lvl == logging.INFO and "[proxy-public] GET /api/tasks -> 200" in msg for lvl, msg in records)
+
+
+async def test_audit_token_stats_endpoint(desktop: DesktopEnv) -> None:
+    target = desktop.workspace / "tok_sample.txt"
+    r1 = await call_tool(desktop, "write_file", {"path": str(target), "content": "hello token stats"})
+    assert r1["isError"] is False
+    r2 = await call_tool(desktop, "read_file", {"path": str(target)})
+    assert r2["isError"] is False
+
+    resp = await desktop.admin.get("/api/audit/stats?recent=20")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["estimator"] == "cjk_json_heuristic_v1"
+    totals = data["session"]["totals"]
+    assert totals["calls"] >= 2
+    assert totals["request_bytes"] > 0
+    assert totals["response_bytes"] > 0
+    assert totals["est_total_tokens"] == totals["est_request_tokens"] + totals["est_response_tokens"]
+    by_tool = {item["tool"]: item for item in data["session"]["by_tool"]}
+    assert "write_file" in by_tool
+    assert "read_file" in by_tool
+    assert len(data["recent"]) >= 2
 

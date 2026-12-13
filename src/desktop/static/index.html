@@ -76,7 +76,25 @@ td.right { text-align:right; }
 .audit .tool { font-family:Consolas,monospace; color:#93c5fd; }
 .audit .ok { color:var(--ok); }
 .audit .bad { color:var(--bad); }
+.audit .tok { font-family:Consolas,monospace; font-size:11px; color:#5eead4; background:#082625; border:1px solid #134e4a; border-radius:6px; padding:1px 6px; white-space:nowrap; }
 .audit .msg { color:var(--muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.tok-head { display:flex; align-items:center; gap:8px; margin-left:auto; }
+.seg { display:inline-flex; background:#0b1524; border:1px solid var(--line); border-radius:8px; padding:2px; gap:2px; }
+.seg button { padding:4px 9px; font-size:11.5px; border:0; background:transparent; color:var(--muted); border-radius:6px; }
+.seg button.active { background:#16233a; color:#e0f2fe; font-weight:600; }
+.kpi-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:12px; }
+.kpi { background:#0b1524; border:1px solid var(--line); border-radius:10px; padding:10px 12px; min-width:0; }
+.kpi .label { font-size:11.5px; color:var(--muted); margin-bottom:4px; }
+.kpi .num { font-family:Consolas,monospace; font-size:18px; font-weight:700; color:#e6edf7; }
+.kpi .sub { font-family:Consolas,monospace; font-size:11px; color:var(--muted); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.tok-trend { display:flex; align-items:flex-end; gap:3px; height:58px; padding:8px 8px 4px; background:#070d16; border:1px solid #142035; border-radius:10px; margin-bottom:12px; }
+.tok-bar { flex:1; min-width:4px; max-width:22px; border-radius:3px 3px 0 0; background:#38bdf8; opacity:.85; transition:opacity .15s; }
+.tok-bar.cm { background:#2dd4bf; }
+.tok-bar.err { background:#ef4444; }
+.tok-bar:hover { opacity:1; }
+.tag-cm { display:inline-block; padding:1px 6px; border-radius:6px; font-size:10.5px; color:#5eead4; background:#082625; border:1px solid #134e4a; }
+.tag-reg { display:inline-block; padding:1px 6px; border-radius:6px; font-size:10.5px; color:#93c5fd; background:#0c1d36; border:1px solid #1e3a5f; }
+@media (max-width:860px) { .kpi-grid { grid-template-columns:1fr 1fr; } }
 .footer { margin-top:16px; display:flex; justify-content:space-between; color:var(--muted); font-size:11.5px; }
 .overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center; background:rgba(3,7,13,.72); backdrop-filter:blur(4px); z-index:50; }
 .overlay.show { display:flex; }
@@ -194,6 +212,61 @@ td.right { text-align:right; }
       </div>
     </section>
 
+    <section class="card span2" id="token-stats-card">
+      <h2>
+        <span class="dot"></span>工具 I/O 估算 Token
+        <span class="tok-head">
+          <span class="seg" role="tablist" aria-label="统计范围">
+            <button id="btn-tok-session" class="active" type="button">本次运行</button>
+            <button id="btn-tok-ring" type="button">近期日志</button>
+          </span>
+        </span>
+      </h2>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="label">估算总 Token（I/O）</div>
+          <div class="num" id="tok-total">-</div>
+          <div class="sub" id="tok-split">入参 - · 出参 -</div>
+        </div>
+        <div class="kpi">
+          <div class="label">工具调用次数</div>
+          <div class="num" id="tok-calls">-</div>
+          <div class="sub" id="tok-ok-err">成功 - · 失败 -</div>
+        </div>
+        <div class="kpi">
+          <div class="label">I/O 传输体积</div>
+          <div class="num" id="tok-bytes">-</div>
+          <div class="sub" id="tok-bytes-split">入参 - · 出参 -</div>
+        </div>
+        <div class="kpi">
+          <div class="label">Code Mode vs 常规</div>
+          <div class="num" id="tok-cm-share">-</div>
+          <div class="sub" id="tok-cm-detail">Code Mode - · 常规 -</div>
+        </div>
+      </div>
+      <div class="opt-note" style="margin-bottom:6px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <span>近期调用 Token 趋势（青色 = Code Mode，蓝色 = 常规工具，红色 = 失败）</span>
+        <span id="tok-trend-meta"></span>
+      </div>
+      <div id="tok-trend" class="tok-trend"><div class="empty" style="padding:0;align-self:center">暂无工具调用趋势</div></div>
+      <table>
+        <thead>
+          <tr>
+            <th>工具</th>
+            <th>类型</th>
+            <th class="right">调用</th>
+            <th class="right">入参 Tok</th>
+            <th class="right">出参 Tok</th>
+            <th class="right">合计 Tok</th>
+            <th class="right">均次</th>
+            <th class="right">I/O 体积</th>
+          </tr>
+        </thead>
+        <tbody id="tok-tool-body"><tr><td colspan="8" class="empty">暂无统计数据</td></tr></tbody>
+      </table>
+      <div class="opt-note" style="margin-top:8px">说明：仅基于工具入参/出参 UTF-8 体积的确定性启发式估算（est_*_tokens），不包含模型系统提示词、历史对话或真实计费账单。</div>
+    </section>
+
     <section class="card span2">
       <h2><span class="dot"></span>审计日志（data/audit.jsonl）</h2>
       <div id="audit-list" class="audit"><div class="empty">暂无记录</div></div>
@@ -261,6 +334,7 @@ td.right { text-align:right; }
     refreshSystem();
     refreshTasks();
     refreshAudit();
+    refreshTokenStats();
     refreshLeases();
     refreshUndo();
     refreshReload();
@@ -272,7 +346,7 @@ td.right { text-align:right; }
     setInterval(function () { if (!document.hidden) refreshReload(); }, 4000);
     setInterval(function () { if (!document.hidden) text('footer-clock', new Date().toLocaleTimeString()); }, 1000);
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { refreshSystem(); refreshTasks(); refreshLeases(); refreshUndo(); refreshReload(); }
+      if (!document.hidden) { refreshSystem(); refreshTasks(); refreshLeases(); refreshUndo(); refreshReload(); refreshTokenStats(); }
     });
     text('footer-clock', new Date().toLocaleTimeString());
   }
@@ -406,6 +480,8 @@ td.right { text-align:right; }
         refreshState();
       }).catch(function (err) { toast(err.message); });
     });
+    el('btn-tok-session').addEventListener('click', function () { setTokenScope('session'); });
+    el('btn-tok-ring').addEventListener('click', function () { setTokenScope('ring'); });
     el('btn-copy').addEventListener('click', function () {
       var value = el('mcp-url').textContent;
       if (!value || value === '-') return;
@@ -732,6 +808,149 @@ td.right { text-align:right; }
     }).catch(function () {});
   }
 
+  // ---------- token stats ----------
+  var tokenStatsData = null;
+  var tokenStatsScope = 'session';
+  var tokenStatsTimer = null;
+
+  function formatInt(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  function formatBytes(bytes) {
+    var b = Number(bytes || 0);
+    if (b < 1024) return b + ' B';
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+    return (b / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function setTokenScope(scope) {
+    tokenStatsScope = scope === 'ring' ? 'ring' : 'session';
+    el('btn-tok-session').className = tokenStatsScope === 'session' ? 'active' : '';
+    el('btn-tok-ring').className = tokenStatsScope === 'ring' ? 'active' : '';
+    renderTokenStats();
+  }
+
+  function scheduleTokenStatsRefresh() {
+    clearTimeout(tokenStatsTimer);
+    tokenStatsTimer = setTimeout(refreshTokenStats, 250);
+  }
+
+  function refreshTokenStats() {
+    fetchJson(API + '/audit/stats?recent=40').then(function (data) {
+      tokenStatsData = data;
+      renderTokenStats();
+    }).catch(function () {});
+  }
+
+  function renderTokenStats() {
+    if (!tokenStatsData) return;
+    var bucket = tokenStatsScope === 'ring' ? tokenStatsData.ring : tokenStatsData.session;
+    var totals = (bucket && bucket.totals) || {};
+    var cmp = (bucket && bucket.comparison) || {};
+    var cm = cmp.codemode || {};
+    var reg = cmp.regular || {};
+    var reqTok = totals.est_request_tokens || 0;
+    var resTok = totals.est_response_tokens || 0;
+    var totTok = totals.est_total_tokens || 0;
+    var reqB = totals.request_bytes || 0;
+    var resB = totals.response_bytes || 0;
+
+    text('tok-total', '~' + formatInt(totTok));
+    text('tok-split', '入参 ~' + formatInt(reqTok) + ' · 出参 ~' + formatInt(resTok));
+    text('tok-calls', formatInt(totals.calls || 0));
+    text('tok-ok-err', '成功 ' + formatInt(totals.ok_calls || 0) + ' · 失败 ' + formatInt(totals.error_calls || 0));
+    text('tok-bytes', formatBytes(reqB + resB));
+    text('tok-bytes-split', '入参 ' + formatBytes(reqB) + ' · 出参 ' + formatBytes(resB));
+
+    var cmCalls = cm.calls || 0;
+    var regCalls = reg.calls || 0;
+    var totalCalls = cmCalls + regCalls;
+    var cmShare = totalCalls ? Math.round((cmCalls / totalCalls) * 100) + '% 调用' : '-';
+    text('tok-cm-share', cmShare);
+    text(
+      'tok-cm-detail',
+      'CM ' + cmCalls + '次(~' + formatInt(cm.est_total_tokens || 0) + ') · 常规 ' + regCalls + '次(~' + formatInt(reg.est_total_tokens || 0) + ')'
+    );
+
+    var recent = tokenStatsData.recent || [];
+    var trendEl = el('tok-trend');
+    trendEl.textContent = '';
+    if (!recent.length) {
+      var emptyTrend = document.createElement('div');
+      emptyTrend.className = 'empty';
+      emptyTrend.style.padding = '0';
+      emptyTrend.style.alignSelf = 'center';
+      emptyTrend.textContent = '暂无工具调用趋势';
+      trendEl.appendChild(emptyTrend);
+      text('tok-trend-meta', '');
+    } else {
+      var maxTok = 1;
+      recent.forEach(function (pt) {
+        if ((pt.est_total_tokens || 0) > maxTok) maxTok = pt.est_total_tokens;
+      });
+      text('tok-trend-meta', '近 ' + recent.length + ' 次 · 峰值 ~' + formatInt(maxTok) + ' tok');
+      recent.forEach(function (pt) {
+        var bar = document.createElement('div');
+        var cls = 'tok-bar';
+        if (pt.ok === false) cls += ' err';
+        else if (pt.category === 'codemode') cls += ' cm';
+        bar.className = cls;
+        var pct = Math.max(8, Math.round(((pt.est_total_tokens || 0) / maxTok) * 100));
+        bar.style.height = pct + '%';
+        bar.title =
+          formatLocalTime(pt.ts) + ' · ' + pt.tool +
+          '\n估算 Token: ~' + formatInt(pt.est_total_tokens || 0) +
+          ' (入参 ~' + formatInt(pt.est_request_tokens || 0) + ' / 出参 ~' + formatInt(pt.est_response_tokens || 0) + ')' +
+          '\nI/O 体积: ' + formatBytes((pt.request_bytes || 0) + (pt.response_bytes || 0)) +
+          (pt.duration_ms != null ? (' · ' + pt.duration_ms + 'ms') : '');
+        trendEl.appendChild(bar);
+      });
+    }
+
+    var tbody = el('tok-tool-body');
+    tbody.textContent = '';
+    var rows = (bucket && bucket.by_tool) || [];
+    if (!rows.length) {
+      var trEmpty = document.createElement('tr');
+      var tdEmpty = document.createElement('td');
+      tdEmpty.colSpan = 8;
+      tdEmpty.className = 'empty';
+      tdEmpty.textContent = tokenStatsScope === 'session' ? '本次运行暂无工具调用' : '近期日志暂无工具调用';
+      trEmpty.appendChild(tdEmpty);
+      tbody.appendChild(trEmpty);
+      return;
+    }
+    rows.forEach(function (row) {
+      var tr = document.createElement('tr');
+      var tdName = document.createElement('td');
+      tdName.textContent = row.tool;
+      tr.appendChild(tdName);
+
+      var tdCat = document.createElement('td');
+      var tag = document.createElement('span');
+      tag.className = row.category === 'codemode' ? 'tag-cm' : 'tag-reg';
+      tag.textContent = row.category === 'codemode' ? 'Code Mode' : '常规';
+      tdCat.appendChild(tag);
+      tr.appendChild(tdCat);
+
+      [
+        formatInt(row.calls),
+        '~' + formatInt(row.est_request_tokens),
+        '~' + formatInt(row.est_response_tokens),
+        '~' + formatInt(row.est_total_tokens),
+        '~' + row.avg_tokens_per_call,
+        formatBytes((row.request_bytes || 0) + (row.response_bytes || 0))
+      ].forEach(function (val) {
+        var td = document.createElement('td');
+        td.className = 'right';
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
   // ---------- audit ----------
   function refreshAudit() {
     fetchJson(API + '/audit?limit=60').then(function (data) {
@@ -765,6 +984,13 @@ td.right { text-align:right; }
     item.appendChild(time);
     item.appendChild(tool);
     item.appendChild(ok);
+    if (entry.detail && typeof entry.detail.est_total_tokens === 'number') {
+      var tok = document.createElement('span');
+      tok.className = 'tok';
+      tok.textContent = '~' + formatInt(entry.detail.est_total_tokens) + ' tok';
+      tok.title = '入参 ~' + formatInt(entry.detail.est_request_tokens || 0) + ' tok / 出参 ~' + formatInt(entry.detail.est_response_tokens || 0) + ' tok';
+      item.appendChild(tok);
+    }
     item.appendChild(msg);
     return item;
   }
@@ -856,6 +1082,7 @@ td.right { text-align:right; }
         if (container.firstChild && container.firstChild.className === 'empty') container.textContent = '';
         container.insertBefore(auditItem(entry), container.firstChild);
         while (container.children.length > 60) container.removeChild(container.lastChild);
+        if (entry && entry.event === 'tool_call') scheduleTokenStatsRefresh();
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {

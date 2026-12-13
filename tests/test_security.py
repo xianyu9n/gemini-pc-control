@@ -550,9 +550,116 @@ async def test_tool_guard_audit_records_command_exit_code_timeout_and_workspace(
 
     await guard.run("read_file", {"path": str(ws / "src" / "app.py")}, "read_only", read_ok)
     entry_file = audit.tail(1)[-1]
-    assert entry_file["detail"] == {"workspace": str(ws)}
+    assert entry_file["detail"]["workspace"] == str(ws)
+    assert entry_file["detail"]["request_bytes"] > 0
+    assert entry_file["detail"]["response_bytes"] > 0
+    assert entry_file["detail"]["est_total_tokens"] == (
+        entry_file["detail"]["est_request_tokens"] + entry_file["detail"]["est_response_tokens"]
+    )
 
     outside_path = str(tmp_path / "outside.txt")
     await guard.run("read_file", {"path": outside_path}, "read_only", read_ok)
     entry_outside = audit.tail(1)[-1]
-    assert entry_outside["detail"] is None
+    assert "workspace" not in entry_outside["detail"]
+    assert entry_outside["detail"]["est_total_tokens"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Issue #11: Tool I/O estimated token metrics & AuditLog.token_stats()
+# ---------------------------------------------------------------------------
+async def test_audit_io_token_metrics_and_aggregation(
+    settings: Settings,
+    store: StateStore,
+    tmp_path: Path,
+) -> None:
+    import math
+
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog, estimate_tokens, measure_payload
+    from src.security.gate import ToolGuard
+
+    # 1. Deterministic CJK + JSON token estimation
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("hello world") == math.ceil(11 * 0.25)
+    assert estimate_tokens("中文") == math.ceil(2 * 0.72)
+    assert estimate_tokens('{"a":1}') == math.ceil(5 * 0.35 + 2 * 0.25)
+    assert estimate_tokens("中文混合JSON: [1, 2, 3]") > estimate_tokens("hello world")
+
+    # 2. Binary / Image-like payload measurement
+    class _FakeImage:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+    assert measure_payload(None) == (0, 0, 0)
+    assert measure_payload(b"abcd" * 10) == (40, 0, 10)
+    assert measure_payload(_FakeImage(b"x" * 100)) == (100, 0, 25)
+
+    # 3. ToolGuard records I/O metrics on success and failure without leaking secrets
+    ws = Path(settings.default_workspaces[0]).resolve()
+    audit_path = tmp_path / "audit_tokens.jsonl"
+    # Pre-seed a legacy entry without est_* fields to verify backward compatibility
+    audit_path.write_text(
+        '{"ts":"2026-12-12T00:00:00.000+00:00","event":"tool_call","tool":"read_file","ok":true,"detail":null}\n',
+        encoding="utf-8",
+    )
+    audit = AuditLog(audit_path)
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+
+    async def ok_regular() -> dict[str, object]:
+        return {"content": "hello " * 40}
+
+    async def ok_codemode() -> dict[str, object]:
+        return {"ok": True, "emitted": {"count": 42}}
+
+    await guard.run(
+        "read_file",
+        {"path": str(ws / "a.txt"), "token": "super-secret-value"},
+        "read_only",
+        ok_regular,
+    )
+    await guard.run(
+        "run_readonly_workspace_script",
+        {"workspace_root": str(ws), "script": "ws.emit('count', 42)", "intent_summary": "统计"},
+        "read_only",
+        ok_codemode,
+    )
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    async def fail_tool() -> dict[str, object]:
+        raise ToolError("boom failure")
+
+    with pytest.raises(ToolError):
+        await guard.run("write_file", {"path": str(ws / "b.txt"), "content": "abc"}, "reversible_write", fail_tool)
+
+    tail = audit.tail(10)
+    # Secret must still be redacted in stored arguments
+    read_entry = [e for e in tail if e.get("tool") == "read_file"][-1]
+    assert "super-secret-value" not in str(read_entry.get("arguments"))
+    assert read_entry["detail"]["est_request_tokens"] > 0
+    assert read_entry["detail"]["est_response_tokens"] > 0
+
+    fail_entry = [e for e in tail if e.get("tool") == "write_file"][-1]
+    assert fail_entry["ok"] is False
+    assert fail_entry["detail"]["request_bytes"] > 0
+    assert fail_entry["detail"]["response_bytes"] == len("boom failure".encode("utf-8"))
+
+    # 4. Session vs ring aggregation and Code Mode comparison
+    stats = audit.token_stats(recent_limit=10)
+    assert stats["estimator"] == "cjk_json_heuristic_v1"
+    assert stats["session"]["totals"]["calls"] == 3
+    assert stats["session"]["totals"]["ok_calls"] == 2
+    assert stats["session"]["totals"]["error_calls"] == 1
+    assert stats["session"]["comparison"]["codemode"]["calls"] == 1
+    assert stats["session"]["comparison"]["regular"]["calls"] == 2
+    # Ring includes the pre-seeded legacy read_file entry
+    assert stats["ring"]["totals"]["calls"] == 4
+    assert len(stats["recent"]) == 4
+
+    # 5. Reloading AuditLog preserves ring stats while resetting session stats
+    reloaded = AuditLog(audit_path)
+    reloaded_stats = reloaded.token_stats(recent_limit=10)
+    assert reloaded_stats["session"]["totals"]["calls"] == 0
+    assert reloaded_stats["ring"]["totals"]["calls"] == 4
+    assert reloaded_stats["ring"]["totals"]["est_total_tokens"] == stats["session"]["totals"]["est_total_tokens"]

@@ -109,6 +109,13 @@ def build_admin_routes(
             limit = 200
         return _json({"entries": deps.audit.tail(limit), "path": str(deps.audit.path)})
 
+    async def audit_stats(request: Request) -> JSONResponse:
+        try:
+            recent = int(request.query_params.get("recent", "40"))
+        except ValueError:
+            recent = 40
+        return _json(deps.audit.token_stats(recent_limit=recent))
+
     # -- system / tasks ----------------------------------------------------
     async def system_status(request: Request) -> JSONResponse:
         payload = await asyncio.to_thread(get_system_status, deps)
@@ -226,6 +233,7 @@ def build_admin_routes(
         Route("/api/undo", list_undo, methods=["GET"]),
         Route("/api/undo/{entry_id}", restore_undo, methods=["POST"]),
         Route("/api/audit", audit_tail, methods=["GET"]),
+        Route("/api/audit/stats", audit_stats, methods=["GET"]),
         Route("/api/system", system_status, methods=["GET"]),
         Route("/api/tasks", tasks, methods=["GET"]),
         Route("/api/tasks/{task_id}", task_detail, methods=["GET"]),

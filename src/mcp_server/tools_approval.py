@@ -13,6 +13,7 @@ from mcp.types import ToolAnnotations
 
 from ..security.action_summarizer import summarize_action
 from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
+from ..security.audit import build_io_metrics
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
 from .common import ToolDeps
@@ -165,6 +166,7 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
+            detail=build_io_metrics(popped.arguments, str(exc)),
         )
         raise
     except SecurityError as exc:
@@ -179,6 +181,7 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
+            detail=build_io_metrics(popped.arguments, str(exc)),
         )
         raise ToolError(str(exc)) from exc
     except Exception as exc:
@@ -195,6 +198,7 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
+            detail=build_io_metrics(popped.arguments, message),
         )
         raise ToolError(message) from exc
 
@@ -208,6 +212,7 @@ async def confirm_pending_action(
         approval="approved_in_chat",
         action_category=popped.action_category or None,
         action_summary=popped.action_summary or None,
+        detail=build_io_metrics(popped.arguments, result),
     )
     return result
 
