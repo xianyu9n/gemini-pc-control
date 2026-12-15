@@ -212,6 +212,20 @@ td.right { text-align:right; }
       </div>
     </section>
 
+    <section class="card span2" id="decision-card">
+      <h2><span class="dot"></span>操作复核（仅本地模拟）</h2>
+      <div class="row">
+        <label class="chk"><input id="decision-enabled" type="checkbox">启用 L2 人工复核</label>
+      </div>
+      <p class="opt-note">默认关闭。开启后，原本受本地规则保护的 L2 操作会再请求确认。不调用外部模型，不上传数据；极高危操作始终需要 PIN。</p>
+      <form id="decision-config" class="row" style="flex-wrap:wrap">
+        <label>超时（毫秒） <input id="decision-timeout" type="number" min="20" max="10000" step="1" required></label>
+        <label>置信度阈值 <input id="decision-threshold" type="number" min="0.5" max="1" step="any" required></label>
+        <button type="submit">保存复核参数</button>
+      </form>
+      <p class="opt-note">阈值和超时用于模拟测试；结果不可靠时转为人工确认。</p>
+    </section>
+
     <section class="card span2" id="token-stats-card">
       <h2>
         <span class="dot"></span>工具 I/O 估算 Token
@@ -369,6 +383,9 @@ td.right { text-align:right; }
   function applyState(next) {
     state.state = next;
     state.tools = next.tool_switches || {};
+    el('decision-enabled').checked = next.gemini_decision_enabled === true;
+    el('decision-timeout').value = next.gemini_decision_timeout_ms || 1000;
+    el('decision-threshold').value = next.gemini_decision_threshold || 0.9;
     renderEmergency(next.emergency_stop);
     renderWorkspaces(next.workspaces || []);
     renderToolGrid();
@@ -473,6 +490,22 @@ td.right { text-align:right; }
   }
 
   function bindControls() {
+    el('decision-enabled').addEventListener('change', function () {
+      var input = this;
+      input.disabled = true;
+      patchState({gemini_decision_enabled: input.checked}, '本地复核开关已保存')
+        .finally(function () {
+          input.checked = Boolean(state.state && state.state.gemini_decision_enabled);
+          input.disabled = false;
+        });
+    });
+    el('decision-config').addEventListener('submit', function (event) {
+      event.preventDefault();
+      patchState({
+        gemini_decision_timeout_ms: el('decision-timeout').valueAsNumber,
+        gemini_decision_threshold: el('decision-threshold').valueAsNumber
+      }, '本地复核参数已保存');
+    });
     el('btn-estop').addEventListener('click', function () {
       var active = !(state.state && state.state.emergency_stop);
       postJson(API + '/emergency-stop', { active: active }).then(function () {

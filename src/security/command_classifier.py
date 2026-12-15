@@ -357,6 +357,20 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
     if shell == "pwsh":
         return cmd in _PWSH_READONLY_CMDS
     # git_bash
+    if cmd == "sed" and shell == "git_bash":
+        # Only a single numeric print range against one ordinary local file.
+        # sed is a programming language, so never add it to the generic read list.
+        if cwd is None or tokens[0] != "sed" or len(args) != 3 or args[0] != "-n":
+            return False
+        if not re.fullmatch(r"[1-9][0-9]{0,8}(?:,[1-9][0-9]{0,8})?p", args[1]):
+            return False
+        if not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*", args[2]):
+            return False
+        try:
+            target = sandbox.check_read(str(cwd / args[2]))
+            return target.is_relative_to(cwd.resolve()) and target.is_file()
+        except (SecurityError, OSError, ValueError):
+            return False
     if cmd == "find":
         if any(a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
             return False

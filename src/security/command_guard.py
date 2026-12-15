@@ -41,7 +41,7 @@ _DISK_CMD_BLOCKERS = {
 
 _WRAPPER_PREFIXES = frozenset({"&", ".", "call", "env", "nohup", "sudo", "command"})
 _PWSH_REMOVE_CMDS = frozenset({"remove-item", "ri", "rm", "del", "rd", "rmdir", "erase"})
-_ROOT_DRIVE_RE = re.compile(r"^(?:[a-zA-Z]:[/\\]\*?|[a-zA-Z]:)$")
+_ROOT_DRIVE_RE = re.compile(r"^(?:[a-zA-Z]:[/\\]+\*?|[a-zA-Z]:)$")
 _MSYS_ROOT_RE = re.compile(r"^/(?:[a-zA-Z](?:/\*?)?|\*)?$")
 _REG_HIVES = frozenset({"hklm", "hkcu", "hkcr", "hku", "hkcc"})
 

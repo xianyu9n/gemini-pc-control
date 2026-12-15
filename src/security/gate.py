@@ -3,7 +3,7 @@
 Every tool runs through ToolGuard.run, in this order:
 
     emergency stop -> tool switch -> dynamic risk check ->
-    L0/L1/L2 engineering-guarded auto / L3 critical in-chat PIN proposal -> execute -> audit
+    L0/L1 local / optional L2 advisory / L3 critical in-chat PIN proposal -> execute -> audit
 
 SecurityError from the sandbox / command guard is converted into ToolError so
 the SDK never hides it inside a generic UnexpectedToolError.
@@ -24,6 +24,7 @@ from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
 from .approval import ApprovalQueue, redact_arguments
 from .audit import AuditLog, build_io_metrics
+from .decision import Reviewer, ReviewRequest, local_mock, review
 from .sandbox import SecurityError
 
 logger = logging.getLogger("src.security.gate")
@@ -42,11 +43,13 @@ class ToolGuard:
         *,
         audit: AuditLog,
         approvals: ApprovalQueue,
+        reviewer: Reviewer = local_mock,
     ) -> None:
         self.settings = settings
         self.state = state
         self.audit = audit
         self.approvals = approvals
+        self._reviewer = reviewer
 
     async def run(
         self,
@@ -102,6 +105,61 @@ class ToolGuard:
                 subject=subject,
                 summary=summary,
             )
+
+        # L3 was handled above. An advisory can only add friction to the ordinary
+        # local L2 route; an "allow" response never grants a lease or changes risk.
+        if effective_risk == "high_risk" and snapshot["gemini_decision_enabled"]:
+            request = ReviewRequest.for_action(tool, summary.category)
+            result = await review(
+                request, self._reviewer,
+                timeout_ms=snapshot["gemini_decision_timeout_ms"],
+                threshold=snapshot["gemini_decision_threshold"],
+            )
+            self.audit.record(
+                "decision_review",
+                tool=request.tool,
+                approval="offline_review_" + result.decision,
+                detail={
+                    "mode": "offline",
+                    "local_risk": request.local_risk,
+                    "effect": request.effect,
+                    "decision": result.decision,
+                    "reason": result.reason,
+                    "confidence": result.confidence,
+                },
+            )
+            if result.decision == "deny":
+                message = "本地复核拒绝了本次操作"
+                self._audit_failure(
+                    tool, arguments, message, client_id, subject, started, "offline_review_deny",
+                    summary=summary, workspaces=workspaces,
+                )
+                raise ToolError(message)
+
+            # Recheck at the point of use, including delayed in-chat confirmations.
+            # A changed policy must never reuse the earlier classification.
+            def _assert_current() -> None:
+                if self.state.snapshot() != snapshot:
+                    raise ToolError("复核期间安全策略已变化，请重新发起操作")
+                if dynamic_risk_fn is not None:
+                    try:
+                        current, _ = dynamic_risk_fn()
+                    except SecurityError as exc:
+                        raise ToolError(str(exc)) from exc
+                    if current != "high_risk":
+                        raise ToolError("复核期间风险等级已变化，请重新发起操作")
+
+            _assert_current()
+            if result.decision == "require_user":
+                async def _confirmed_action() -> Any:
+                    _assert_current()
+                    return await action()
+
+                return self._build_chat_proposal(
+                    tool=tool, arguments=arguments, effective_risk=effective_risk,
+                    risk_reason="本地模拟复核需要人工确认：" + result.reason,
+                    action=_confirmed_action, client_id=client_id, subject=subject, summary=summary,
+                )
 
         if effective_risk == "read_only":
             approval_reason = "auto_readonly"
@@ -197,6 +255,11 @@ class ToolGuard:
             "此操作属于极高危级别，请优先向用户展示 action_summary 及核心参数（目标路径/完整命令/风险原因），"
             "请用户回复审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 执行。"
         )
+        if not requires_pin:
+            instruction = (
+                "请先向用户展示操作摘要和复核原因，得到用户明确同意后再调用 "
+                "confirm_pending_action(approval_id=..., approved=True)。"
+            )
         return {
             "status": "approval_required",
             "approval_id": proposal.id,
@@ -223,7 +286,7 @@ class ToolGuard:
             "risk_policy": {
                 "read_only": "auto_readonly",
                 "reversible_write": "auto_reversible",
-                "high_risk": "auto_guarded",
+                "high_risk": "offline_review" if snapshot["gemini_decision_enabled"] else "auto_guarded",
                 "critical": "in_chat_pin",
             },
             "leases": {

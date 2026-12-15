@@ -489,6 +489,10 @@ class RuntimeState(BaseModel):
     sandbox_mode: SandboxMode = "whitelist"
     workspaces: list[str] = Field(default_factory=lambda: [str(home_dir() / "Workspace")])
     approval_mode: ApprovalMode = "gemini_chat"
+    # Offline #3 review is strictly opt-in and never substitutes for an approval.
+    gemini_decision_enabled: bool = Field(default=False, strict=True)
+    gemini_decision_timeout_ms: int = Field(default=1000, strict=True, ge=20, le=10000)
+    gemini_decision_threshold: float = Field(default=0.9, strict=True, ge=0.5, le=1.0, allow_inf_nan=False)
     enabled_shells: list[ShellName] = Field(default_factory=default_enabled_shells)
     default_shell: ShellName = "git_bash"
     tool_switches: dict[str, bool] = Field(default_factory=default_tool_switches)

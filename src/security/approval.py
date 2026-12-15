@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from ..oauth.store import AttemptLimiter
+from .redaction import HIDDEN, redact_inline
 from .sandbox import is_within
 
 logger = logging.getLogger("src.security.approval")
@@ -241,20 +242,36 @@ def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
     return digest.hexdigest()
 
 
-def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVIEW_CHARS) -> dict[str, Any]:
-    """Trim long values so previews stay readable and secrets are not shown."""
+_SENSITIVE_KEYS = ("password", "passwd", "secret", "token", "key", "pin", "authorization", "cookie", "credential")
+
+
+def _preview(value: Any, limit: int, depth: int = 0) -> str:
+    """Mask named fields before stringifying a container; bound recursive previews."""
+    if depth > 8:
+        return HIDDEN
+    if isinstance(value, Mapping):
+        value = _redacted_fields(value, limit, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        value = [_preview(item, limit, depth + 1) for item in value]
+    text = value if isinstance(value, str) else str(value)
+    clipped = len(text) > limit
+    # Never scan a multi-megabyte file just to display a short prefix.
+    preview = redact_inline(text[:limit], clipped=clipped)
+    return preview[:limit] + (f"…({len(text)} 字符)" if clipped else "")
+
+
+def _redacted_fields(arguments: Mapping[str, Any], limit: int, depth: int) -> dict[str, Any]:
     redacted: dict[str, Any] = {}
     for key, value in arguments.items():
         name = str(key)
-        if any(token in name.lower() for token in ("password", "secret", "token", "key", "pin")):
-            redacted[name] = "[已隐藏]"
-            continue
-        text = value if isinstance(value, str) else str(value)
-        total_len = len(text)
-        if total_len > max_chars:
-            text = text[:max_chars] + "…(" + str(total_len) + " 字符)"
-        redacted[name] = text
+        sensitive = any(token in name.lower() for token in _SENSITIVE_KEYS)
+        redacted[redact_inline(name)] = HIDDEN if sensitive else _preview(value, limit, depth)
     return redacted
+
+
+def redact_arguments(arguments: Mapping[str, Any], *, max_chars: int = MAX_PREVIEW_CHARS) -> dict[str, Any]:
+    """Return display-only previews; never change the arguments used for approval or execution."""
+    return _redacted_fields(arguments, max(0, max_chars), 0)
 
 
 class ApprovalQueue:

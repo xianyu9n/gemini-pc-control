@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlparse
 
 from .command_classifier import _strip_exe
+from .redaction import redact_inline
 
 MAX_SUMMARY_SNIPPET = 120
 
@@ -23,13 +24,6 @@ _SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command", "start_ba
 _CD_CMDS = frozenset({"cd", "set-location", "sl", "chdir", "pushd"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
-_BEARER_RE = re.compile(r"(?i)(Bearer\s+)([^\s'\"`]+)")
-_KV_SECRET_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_.-]*(?:token|password|passwd|secret|api[_-]?key|pin))\s*([=:])\s*([^\s'\"`&;|]+)"
-)
-_FLAG_SECRET_RE = re.compile(
-    r"(?i)(--?(?:token|password|passwd|secret|api-key|pin)\s+)([^\s'\"`&;|]+)"
-)
 _URL_RE = re.compile(r"https?://[^\s'\"`]+", re.IGNORECASE)
 
 _GIT_SUBCOMMAND_LABELS: dict[str, str] = {
@@ -90,13 +84,25 @@ class ActionSummary:
 
 
 def _sanitize_snippet(text: str, *, max_len: int = MAX_SUMMARY_SNIPPET) -> str:
-    cleaned = _BEARER_RE.sub(r"\1[已隐藏]", text)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2[已隐藏]", cleaned)
-    cleaned = _FLAG_SECRET_RE.sub(r"\1[已隐藏]", cleaned)
+    cleaned = redact_inline(text)
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > max_len:
         return cleaned[: max_len - 1] + "…"
     return cleaned
+
+
+def _display_host(url: str) -> str:
+    """Only show the host and optional port; never the raw network location."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host:
+            return ""
+        if ":" in host:
+            host = f"[{host}]"
+        return host if parsed.port is None else f"{host}:{parsed.port}"
+    except ValueError:
+        return ""
 
 
 def _format_bytes(size: int) -> str:
@@ -223,6 +229,8 @@ def _format_pkg_list(args: list[str]) -> str:
 
 
 def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str] | None:
+    # Redact before tokenization drops quotes or extracts individual arguments.
+    segment = redact_inline(segment)
     tokens = _tokenize(segment, is_pwsh=is_pwsh)
     if not tokens:
         return None
@@ -317,7 +325,7 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
 
     if cmd in _NETWORK_CMDS:
         url_match = _URL_RE.search(segment)
-        host = urlparse(url_match.group(0)).netloc if url_match else ""
+        host = _display_host(url_match.group(0)) if url_match else ""
         if host:
             return "网络请求", f"[网络请求] 访问 {host} ({cmd})"
         return "网络请求", f"[网络请求] 执行 {cmd} ({snippet})"
@@ -413,7 +421,7 @@ def summarize_action(
 
     if tool == "download_url_to_workspace":
         url = str(arguments.get("url") or "").strip()
-        host = urlparse(url).netloc or "<未知域名>"
+        host = _display_host(url) or "<未知域名>"
         display = _display_path(arguments.get("dest_path"), workspaces)
         return ActionSummary("下载文件", f"[下载文件] 从 {host} 下载到 {display}")
 
