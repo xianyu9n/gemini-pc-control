@@ -63,6 +63,89 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
     MetricSpec("agent.errors.recovery_hint_rate_pct", "Actionable Error Hint Rate", "%", "higher"),
     MetricSpec("agent.workflows.total_context_tokens", "Multi-Step Workflows Total Context", "tok", "lower", noise_tol=15.0),
     MetricSpec("agent.workflows.unplanned_pin_prompts", "Unplanned PIN Prompts (Benign Flows)", "cnt", "lower", redline=0.0),
+    # Isolated local performance workloads; no latency threshold is a hard invariant.
+    MetricSpec("tools.fs.deadline_misses", "Synthetic expired search budget misses", "cnt", "lower", redline=0.0),
+    MetricSpec("tools.fs.list.files_s", "Listed files / second", "files/s", "higher", noise_tol=50),
+    MetricSpec("tools.fs.search.files_s", "Searched files / second", "files/s", "higher", noise_tol=5),
+    MetricSpec("tools.fs.search.mib_s", "Search throughput", "MiB/s", "higher", noise_tol=1),
+    MetricSpec("tools.fs.logical_write_ratio", "Logical snapshot + content amplification", "x", "lower", noise_tol=0.01),
+    MetricSpec("tools.binary.pull_mib_s", "Binary pull throughput", "MiB/s", "higher", noise_tol=5),
+    MetricSpec("tools.binary.push_mib_s", "Binary write and append throughput", "MiB/s", "higher", noise_tol=5),
+    MetricSpec("tools.binary.read_peak_bytes", "Binary pull Python peak", "B", "lower", noise_tol=524288),
+    MetricSpec("tools.binary.write_peak_bytes", "Binary push Python peak", "B", "lower", noise_tol=524288),
+    MetricSpec("tools.binary.hash_read_ratio", "Bytes hashed per byte pulled", "x", "lower", noise_tol=0.05),
+    MetricSpec("tools.binary.mock_download_mib_s", "In-memory HTTP transport to disk", "MiB/s", "higher", noise_tol=5),
+    MetricSpec("tools.binary.mock_peak_bytes", "Mock HTTP download Python peak", "B", "lower", noise_tol=524288),
+    MetricSpec("tools.media.mock_image_ms", "Synthetic screenshot pipeline", "ms", "lower", noise_tol=30),
+    MetricSpec("tools.media.synthetic_status.p95_ms", "Synthetic system status P95", "ms", "lower", noise_tol=3),
+    MetricSpec("tools.media.resize_ms", "Synthetic LANCZOS resize", "ms", "lower", noise_tol=10),
+    MetricSpec("tools.media.jpeg_ms", "Synthetic optimized JPEG", "ms", "lower", noise_tol=10),
+    MetricSpec("tools.media.jpeg_bytes", "Synthetic JPEG size", "B", "lower", noise_tol=500),
+    MetricSpec("tools.process.residual_processes", "Stopped task: remaining processes", "cnt", "lower", redline=0.0),
+    MetricSpec("tools.process.drop_count_error", "Ring drop count error", "cnt", "lower", redline=0.0),
+    MetricSpec("tools.process.ring_payload_bytes", "Ring payload bytes", "B", "info"),
+    MetricSpec("tools.process.lines_s", "Output reader throughput", "lines/s", "higher", noise_tol=5000),
+    MetricSpec("tools.process.reader_cpu_ms", "Parent reader CPU", "ms", "lower", noise_tol=20),
+    MetricSpec("tools.process.stop_ms", "Task stop delay", "ms", "lower", noise_tol=500),
+    MetricSpec("codemode.validation.invalid_rejected_pct", "Invalid script rejection (syntax only)", "%", "higher", redline=100.0),
+    MetricSpec("codemode.validation.benign_false_positive_pct", "Benign script rejection", "%", "lower", redline=0.0),
+    MetricSpec("codemode.cleanup.residual_processes", "Code Mode timeout: remaining processes", "cnt", "lower", redline=0.0),
+    MetricSpec("codemode.cleanup.residual_temp_dirs", "Code Mode timeout: leftover directories", "cnt", "lower", redline=0.0),
+    MetricSpec("codemode.cleanup.timeout_wall_ms", "Code Mode timeout incl. cleanup", "ms", "lower", noise_tol=500),
+    MetricSpec("codemode.workflow.turn_reduction_pct", "Read workflow round trips saved", "%", "higher"),
+    MetricSpec("codemode.workflow.tokens_saved_pct", "Read workflow estimated tokens saved", "%", "higher", noise_tol=1),
+    MetricSpec("gateway.cold_ms", "Synthetic supervisor startup", "ms", "lower", noise_tol=1500),
+    MetricSpec("gateway.overhead_ms", "Proxy minus direct median", "ms", "lower", noise_tol=25),
+    MetricSpec("gateway.reload.failure_pct", "Reload finite request failure", "%", "lower", redline=0.0),
+    MetricSpec("gateway.reload.admin_sse_disconnect_pct", "Reload persistent admin SSE loss", "%", "lower", redline=0.0),
+    MetricSpec("gateway.reload.max_tick_lag_ms", "Supervisor loop max lag", "ms", "lower", noise_tol=150),
+    MetricSpec("gateway.reload.ready_p95_ms", "Worker cutover P95", "ms", "lower", noise_tol=2000),
+    MetricSpec("gateway.reload.drain_p95_ms", "Old worker drain P95", "ms", "lower", noise_tol=500),
+    MetricSpec("gateway.reload.residual_workers", "Gateway leftover workers", "cnt", "lower", redline=0.0),
+    MetricSpec("gateway.reload.ready_files", "Gateway leftover ready files", "cnt", "lower", redline=0.0),
+    MetricSpec("auth.sessions.concurrent_success_pct", "Concurrent synthetic refresh success", "%", "higher", redline=100.0),
+    MetricSpec("gateway.components.header_gate_mean_us", "Bearer header gate mean", "us", "lower", noise_tol=2),
+    MetricSpec("auth.sessions.cap_revoked_pct", "Synthetic family revocation at grace cap", "%", "higher", redline=100.0),
+    MetricSpec("auth.sessions.outside_grace_revoked_pct", "Expired grace family revocation", "%", "higher", redline=100.0),
+    MetricSpec("auth.limiter.transition_errors", "Limiter transition failures", "cnt", "lower", redline=0.0),
+    MetricSpec("auth.limiter.excess_keys", "Limiter tracked keys above cap", "cnt", "lower", redline=0.0),
+    MetricSpec("auth.persistence.file_bytes", "Synthetic store size", "B", "lower", noise_tol=1024),
+    MetricSpec("auth.persistence.issue_peak_bytes", "Store write Python peak", "B", "lower", noise_tol=262144),
+    MetricSpec("soak.idle_rss_mib", "Supervisor + worker idle RSS", "MiB", "lower", noise_tol=50),
+    MetricSpec("soak.idle_handles", "Supervisor + worker idle handles", "cnt", "lower", noise_tol=50),
+    MetricSpec("soak.idle_cpu_pct", "Idle CPU (one core = 100%)", "%", "lower", noise_tol=10),
+    MetricSpec("soak.calls_s_including_reload", "Mixed workload throughput incl. reloads", "calls/s", "higher", noise_tol=2),
+    MetricSpec("soak.rss_slope", "RSS slope per 1000 requests", "MiB", "info"),
+    MetricSpec("soak.handles_slope", "Handle slope per 1000 requests", "handles", "info"),
+    MetricSpec("soak.audit_excess_bytes", "Audit bytes above retention budget", "B", "lower", redline=0.0),
+    MetricSpec("soak.rotation_excess_bytes", "Forced-rotation retention overrun", "B", "lower", redline=0.0),
+    MetricSpec("soak.residual_temp_files", "Soak leftover temporary files", "cnt", "lower", redline=0.0),
+    MetricSpec("soak.residual_workers", "Soak leftover workers", "cnt", "lower", redline=0.0),
+    MetricSpec("soak.ready_files", "Soak leftover ready files", "cnt", "lower", redline=0.0),
+    MetricSpec("tools.fs.list.p95_ms", "Tree list P95", "ms", "lower", noise_tol=30),
+    MetricSpec("tools.fs.search.p95_ms", "Tree search P95", "ms", "lower", noise_tol=150),
+    MetricSpec("tools.fs.write.p95_ms", "Text write w/ undo P95", "ms", "lower", noise_tol=25),
+    MetricSpec("tools.fs.edit.p95_ms", "Text edit w/ undo P95", "ms", "lower", noise_tol=25),
+    MetricSpec("tools.media.synthetic_process_table.p95_ms", "Synthetic process table P95", "ms", "lower", noise_tol=1),
+    MetricSpec("tools.process.bash.p50_ms", "Git Bash cold P50", "ms", "lower", noise_tol=75),
+    MetricSpec("tools.process.bash.p95_ms", "Git Bash cold P95", "ms", "lower", noise_tol=75),
+    MetricSpec("tools.process.pwsh.p50_ms", "PowerShell cold P50", "ms", "lower", noise_tol=300),
+    MetricSpec("tools.process.pwsh.p95_ms", "PowerShell cold P95", "ms", "lower", noise_tol=300),
+    MetricSpec("codemode.readonly.p50_ms", "Read-only workspace P50", "ms", "lower", noise_tol=100),
+    MetricSpec("codemode.readonly.p95_ms", "Read-only workspace P95", "ms", "lower", noise_tol=100),
+    MetricSpec("codemode.generic.p50_ms", "Generic workspace (read-only) P50", "ms", "lower", noise_tol=100),
+    MetricSpec("codemode.generic.p95_ms", "Generic workspace (read-only) P95", "ms", "lower", noise_tol=100),
+    MetricSpec("gateway.direct.p50_ms", "Worker RPC P50", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.direct.p95_ms", "Worker RPC P95", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.direct.p99_ms", "Worker RPC P99", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.proxy.p50_ms", "Proxied RPC P50", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.proxy.p95_ms", "Proxied RPC P95", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.proxy.p99_ms", "Proxied RPC P99", "ms", "lower", noise_tol=50),
+    MetricSpec("gateway.components.summary.p95_ms", "Action summary P95", "ms", "lower", noise_tol=5),
+    MetricSpec("gateway.components.audit.p95_ms", "Audit record P95", "ms", "lower", noise_tol=5),
+    MetricSpec("gateway.components.guard_inclusive.p95_ms", "Guard inclusive P95", "ms", "lower", noise_tol=15),
+    MetricSpec("auth.validation.p99_ms", "Synthetic token validation P99", "ms", "lower", noise_tol=0.2),
+    MetricSpec("auth.persistence.p95_ms", "Synthetic client persistence P95", "ms", "lower", noise_tol=10),
 )
 
 _SPEC_BY_KEY: dict[str, MetricSpec] = {spec.key: spec for spec in METRIC_SPECS}
@@ -125,6 +208,30 @@ def flatten_metrics(report: dict[str, Any]) -> dict[str, float]:
         if isinstance(cur, (int, float)) and not isinstance(cur, bool):
             metrics[spec.key] = float(cur)
     return metrics
+
+
+def hard_failures(report: dict[str, Any]) -> list[str]:
+    """Hard invariants are absolute; an already broken baseline cannot excuse one."""
+    metrics = flatten_metrics(report)
+    suite = report.get("meta", {}).get("suite")
+    required = {"security", "agent", "tools", "codemode", "gateway", "auth"} if suite == "all" else {suite}
+    failed = []
+    for spec in METRIC_SPECS:
+        if spec.redline is None:
+            continue
+        value = metrics.get(spec.key)
+        if value is None:
+            # Small partial reports are useful in tests. CLI reports declare a suite
+            # and must not turn green if a mandatory measurement disappears.
+            if spec.key.startswith("tools.process.") and report.get("tools", {}).get("process", {}).get("skipped"):
+                continue
+            if spec.key.split(".", 1)[0] in required:
+                failed.append(spec.key)
+        elif (not math.isfinite(value)
+              or (spec.polarity == "lower" and value > spec.redline)
+              or (spec.polarity == "higher" and value < spec.redline)):
+            failed.append(spec.key)
+    return failed
 
 
 def git_short_sha(repo_root: Path) -> str:
@@ -259,6 +366,23 @@ def format_summary_markdown(
             redline_str = format_value(spec.redline, spec.unit) if spec.redline is not None else "-"
             goal = "Higher" if spec.polarity == "higher" else ("Lower" if spec.polarity == "lower" else "Info")
             lines.append(f"| {spec.label} | {format_value(val, spec.unit)} | {redline_str} | {goal} |")
+
+    failures = hard_failures(report)
+    if failures:
+        lines.extend(["", "## Failed hard invariants", ""])
+        lines.extend(f"- `{key}`" for key in failures)
+    if report.get("gateway", {}).get("switches"):
+        lines.extend(["", "## Persistent admin SSE at cutover", ""])
+        for n, cut in enumerate(report["gateway"]["switches"], start=1):
+            lines.append(f"- Switch {n}: {cut['admin_sse_end']}; "
+                         f"{cut['failed_requests']}/{cut['requests']} finite requests failed.")
+    process_skip = report.get("tools", {}).get("process", {}).get("skipped")
+    if process_skip:
+        lines.extend(["", f"- Process probes skipped: {process_skip}"])
+    for shell in ("bash", "pwsh"):
+        skip = report.get("tools", {}).get("process", {}).get(shell, {}).get("skipped")
+        if skip:
+            lines.extend(["", f"- {shell} skipped: {skip}"])
 
     # Highlight actionable findings
     sec = report.get("security", {})

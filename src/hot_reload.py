@@ -70,6 +70,7 @@ class WorkerHandle:
     process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     stderr_lines: deque[str] = field(default_factory=lambda: deque(maxlen=80), repr=False)
     drain_tasks: list[asyncio.Task[Any]] = field(default_factory=list, repr=False)
+    retired: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
 
     def public_view(self) -> dict[str, Any]:
         return {
@@ -144,6 +145,87 @@ class AsyncReverseProxy:
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
+
+    async def follow_admin_events(
+        self, current: Callable[[], WorkerHandle | None], scope: dict[str, Any], receive: Any, send: Any
+    ) -> None:
+        """Keep one guarded admin GET alive across *successful* worker changes only."""
+        headers = _filter_request_headers(scope.get("headers") or [])
+        query = scope.get("query_string") or b""
+        body = await _read_request_body(receive)
+        started = False
+        greeted = False
+
+        async def disconnected() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        async def pump(worker: WorkerHandle) -> None:
+            nonlocal started, greeted
+            # Never merge cookies from other requests, or substitute the supervisor's
+            # credentials. The new worker must authorize the original subscription.
+            url = httpx.URL(f"http://{self._upstream_host}:{worker.admin_port}/api/events", query=query or None)
+            req = httpx.Request("GET", url, headers=headers, content=body or None)
+            response = await self._client.send(req, stream=True, follow_redirects=False, auth=None)
+            try:
+                media = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                is_feed = (response.status_code == 200 and media == "text/event-stream"
+                           and response.headers.get("content-encoding", "identity") == "identity")
+                if started and not is_feed:
+                    return  # fail closed; never splice a denial/error into the feed
+                if not started:
+                    await send({"type": "http.response.start", "status": response.status_code,
+                                "headers": _filter_response_headers(response.headers.raw)})
+                    started = True
+                if not is_feed:
+                    async for chunk in response.aiter_raw():
+                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                    return
+
+                # Forward one complete SSE frame at a time. Do not join fragments
+                # across workers or re-emit the route's retry/hello preamble.
+                pending = bytearray()
+                async for chunk in response.aiter_raw():
+                    pending.extend(chunk)
+                    while match := re.search(rb"\r?\n\r?\n", pending):
+                        frame = bytes(pending[:match.end()])
+                        del pending[:match.end()]
+                        first = frame.partition(b"\n")[0].rstrip(b"\r")
+                        hello = first == b"event: hello"
+                        if not (greeted and (hello or first.startswith(b"retry:"))):
+                            await send({"type": "http.response.body", "body": frame, "more_body": True})
+                            greeted |= hello
+            finally:
+                await response.aclose()
+
+        disconnect = asyncio.create_task(disconnected())
+        try:
+            while (worker := current()) is not None and not worker.retired.is_set():
+                stream = asyncio.create_task(pump(worker))
+                retired = asyncio.create_task(worker.retired.wait())
+                try:
+                    done, _ = await asyncio.wait((disconnect, stream, retired), return_when=asyncio.FIRST_COMPLETED)
+                    if disconnect in done:
+                        return
+                    if stream in done:
+                        await stream
+                        break  # EOF is not permission to reconnect
+                except httpx.HTTPError:
+                    if not started:
+                        await _send_json(send, 502, {"detail": "upstream worker connection failed"})
+                        return
+                    break
+                finally:
+                    stream.cancel()
+                    retired.cancel()
+                    await asyncio.gather(stream, retired, return_exceptions=True)
+            if started:
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+            else:
+                await _send_json(send, 503, {"detail": "worker unavailable"})
+        finally:
+            disconnect.cancel()
+            await asyncio.gather(disconnect, return_exceptions=True)
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -535,6 +617,8 @@ class SupervisorRuntime:
         if self._watcher is not None:
             await self._watcher.stop()
             self._watcher = None
+        if self._active is not None:
+            self._active.retired.set()
         if self.server is not None:
             await self.server.stop()
             self.server = None
@@ -566,6 +650,9 @@ class SupervisorRuntime:
             path = scope.get("path") or ""
             method = (scope.get("method") or "GET").upper()
 
+            if path == "/api/events" and method == "GET":
+                await proxy.follow_admin_events(lambda: supervisor.active_worker, scope, receive, send)
+                return
             if path == "/api/tunnel" and method == "GET":
                 await _send_json(send, 200, {"tunnel": supervisor.tunnel.snapshot()})
                 return
@@ -700,6 +787,8 @@ class SupervisorRuntime:
 
             # 4. Atomic upstream switch
             self._active = new_worker
+            if old is not None:
+                old.retired.set()
             self._generation = next_gen
             self._reload_count += 1
 
