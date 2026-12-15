@@ -92,6 +92,10 @@ class RunnerConfig:
     active_process_limit: int = 1
     max_ipc_line_bytes: int = DEFAULT_MAX_IPC_LINE_BYTES
     python_executable: str = field(default_factory=resolve_base_python_executable)
+    # Host-only opt-in. Never exposed as a guest or public MCP parameter.
+    require_low_integrity: bool = field(default_factory=lambda: os.environ.get(
+        "CODEMODE_LOW_INTEGRITY", ""
+    ).strip().lower() not in {"", "0", "false", "off", "no"})
 
     def clamped_timeout(self) -> float:
         return max(MIN_TIMEOUT_SEC, min(float(self.timeout_sec), MAX_TIMEOUT_SEC))
@@ -153,6 +157,10 @@ class RunResult:
         return payload
 
 
+class _HardeningError(RuntimeError):
+    """Do not send a script until the isolated guest confirms the required label."""
+
+
 class IsolatedRunner:
     """Executes untrusted workspace scripts inside an isolated Python (-I) process."""
 
@@ -200,6 +208,7 @@ class IsolatedRunner:
             active_process_limit=self._config.active_process_limit,
             max_ipc_line_bytes=self._config.max_ipc_line_bytes,
             python_executable=self._config.python_executable,
+            require_low_integrity=self._config.require_low_integrity,
         )
         effective_timeout = effective_config.clamped_timeout()
         memory_limit_bytes = effective_config.clamped_memory_bytes()
@@ -253,6 +262,13 @@ class IsolatedRunner:
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
 
+        except _HardeningError:
+            return RunResult(
+                ok=False, error_code="isolation_failed", error_type="PermissionError",
+                error_message="Required Windows low integrity could not be verified; script was not sent",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                pid=child_pid, temp_dir=str(temp_dir),
+            )
         except asyncio.TimeoutError:
             job.terminate(1)
             job.close()
@@ -297,6 +313,16 @@ class IsolatedRunner:
     ) -> dict[str, Any] | None:
         assert process.stdin is not None  # noqa: S101
         assert process.stdout is not None  # noqa: S101
+
+        if self._config.require_low_integrity:
+            try:
+                process.stdin.write(b'{"jsonrpc":"2.0","id":0,"method":"require_low_integrity"}\n')
+                await process.stdin.drain()
+                response = json.loads(await process.stdout.readline())
+            except (OSError, ValueError) as exc:
+                raise _HardeningError from exc
+            if response != {"jsonrpc": "2.0", "id": 0, "result": "low"}:
+                raise _HardeningError
 
         run_req = {
             "jsonrpc": "2.0",

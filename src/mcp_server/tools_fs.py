@@ -13,12 +13,14 @@ Hardening & efficiency:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import secrets
 import stat as stat_mod
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from ..security.sandbox import is_critical_write_target, is_within
+from ..security.undo import UndoEntry
 from .common import ToolDeps
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
@@ -71,17 +74,34 @@ def _detect_newline(raw: bytes, target: Path) -> str:
     return _default_newline(target)
 
 
-def _atomic_write_text(target: Path, content: str, *, newline: str = "\n") -> None:
+def _normalized_text(content: str, newline: str) -> str:
+    return content.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
+
+
+def _written_sha256(content: str, newline: str) -> str:
+    return hashlib.sha256(_normalized_text(content, newline).encode("utf-8")).hexdigest()
+
+
+def _validate_staged_write(deps: ToolDeps, target: Path, entry: UndoEntry | None) -> None:
+    if deps.sandbox.check_write(str(target)) != target:
+        raise ToolError("写入路径发生变化，已拒绝覆盖: " + str(target))
+    if entry is not None and not entry.matches_preimage(target):
+        raise ToolError("文件在读取后发生变化，已拒绝覆盖: " + str(target))
+
+
+def _atomic_write_text(
+    target: Path, content: str, *, newline: str = "\n", before_replace: Callable[[], None] | None = None,
+) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / (".write-" + secrets.token_hex(6) + ".tmp")
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    if newline != "\n":
-        normalized = normalized.replace("\n", newline)
+    normalized = _normalized_text(content, newline)
     try:
         with tmp.open("w", encoding="utf-8", newline="") as handle:
             handle.write(normalized)
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, target)
-    except OSError:
+    except BaseException:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
@@ -216,10 +236,17 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
         raise ToolError("目标是目录，不能写入: " + str(target))
     if existed and not overwrite:
         raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
-    undo_entry = deps.undo.snapshot_before_write(target, tool="write_file")
     newline = _default_newline(target)
     try:
-        _atomic_write_text(target, content, newline=newline)
+        with deps.undo.staged_write(
+            target, tool="write_file", sha256_after=_written_sha256(content, newline),
+        ) as undo_entry:
+            if not overwrite and os.path.lexists(target):
+                raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
+            _atomic_write_text(
+                target, content, newline=newline,
+                before_replace=lambda: _validate_staged_write(deps, target, undo_entry),
+            )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
     result: dict[str, Any] = {
@@ -259,9 +286,16 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     updated_bytes = updated.encode("utf-8")
     if len(updated_bytes) > MAX_WRITE_BYTES:
         raise ToolError("编辑后文件超过 8MB 上限")
-    undo_entry = deps.undo.snapshot_before_write(target, tool="edit_file")
     try:
-        _atomic_write_text(target, updated, newline=newline)
+        with deps.undo.staged_write(
+            target, tool="edit_file", sha256_after=_written_sha256(updated, newline),
+        ) as undo_entry:
+            if undo_entry is not None and undo_entry.sha256_before != hashlib.sha256(raw).hexdigest():
+                raise ToolError("文件在读取后发生变化，已拒绝覆盖: " + str(target))
+            _atomic_write_text(
+                target, updated, newline=newline,
+                before_replace=lambda: _validate_staged_write(deps, target, undo_entry),
+            )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
     result: dict[str, Any] = {

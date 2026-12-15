@@ -134,9 +134,11 @@ class WorkspaceSDK:
     def apply_patch(
         self,
         path: str,
-        old_text: str,
-        new_text: str,
+        old_text: str | None = None,
+        new_text: str | None = None,
         *,
+        hunks: list[dict[str, str]] | None = None,
+        ignore_whitespace: bool = False,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Replace a unique occurrence of *old_text* with *new_text* in *path*."""
@@ -146,10 +148,28 @@ class WorkspaceSDK:
                 "path": path,
                 "old_text": old_text,
                 "new_text": new_text,
+                "hunks": hunks,
+                "ignore_whitespace": ignore_whitespace,
                 "dry_run": dry_run,
             },
         )
         return dict(result) if isinstance(result, dict) else {}
+
+    def help(self, topic: str = "") -> dict[str, str]:
+        """List API signatures or obtain help for a named method."""
+        return dict(self._rpc("ws.help", {"topic": topic}))
+
+    def run_check(self, name: str, targets: list[str]) -> dict[str, Any]:
+        """Run one fixed, explicitly authorized development check."""
+        return dict(self._rpc("ws.run_check", {"name": name, "targets": targets}))
+
+    def save_state(self, key: str, obj: Any, *, ttl_sec: int = 600) -> dict[str, int]:
+        """Stage a bounded JSON value until this run completes successfully."""
+        return dict(self._rpc("ws.save_state", {"key": key, "obj": obj, "ttl_sec": ttl_sec}))
+
+    def load_state(self, key: str) -> Any:
+        """Return a scoped value, or None if missing/expired."""
+        return self._rpc("ws.load_state", {"key": key})
 
     # -- Structured output channel (separate from print() debug logs) ------
     def emit(self, key: str, value: Any) -> None:

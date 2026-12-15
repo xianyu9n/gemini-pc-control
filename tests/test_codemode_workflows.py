@@ -1,0 +1,543 @@
+"""Issue #8: real MCP entry points plus host-only deterministic error paths."""
+# ruff: noqa: F811
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from src.codemode import scratch
+from src.codemode.bridge import WorkspaceBridge
+from src.codemode.checks import _authorize, _checked_targets
+from src.codemode.patches import replace_hunks
+from src.codemode.runner import IsolatedRunner, RunnerConfig
+from src.codemode.scratch import ScratchSession
+from src.mcp_server import tools_codemode
+from tests.test_tools import McpEnv, call_tool, mcp, text_of  # noqa: F401
+
+
+def _lease(mcp: McpEnv, *, caps=("workspace_script",), prefixes=(), client="pytest-client"):
+    return mcp.deps.approvals.grant_scoped_lease(
+        minutes=5, workspaces=[str(mcp.workspace)], client_id=client,
+        capabilities=caps, command_prefixes=prefixes,
+    )
+
+
+async def _write(mcp: McpEnv, script: str, *, lease=None, **kwargs: Any) -> dict:
+    lease = lease or _lease(mcp)
+    res = await call_tool(mcp, "run_workspace_script", {
+        "workspace_root": str(mcp.workspace), "intent_summary": "local validation",
+        "access_mode": "read_write", "lease_id": lease.lease_id, "script": script, **kwargs,
+    })
+    assert not res["isError"], text_of(res)
+    return json.loads(text_of(res))
+
+
+async def _read(mcp: McpEnv, script: str) -> dict:
+    res = await call_tool(mcp, "run_readonly_workspace_script", {
+        "workspace_root": str(mcp.workspace), "intent_summary": "inspect", "script": script,
+    })
+    assert not res["isError"], text_of(res)
+    return json.loads(text_of(res))
+
+
+async def test_atomic_mcp_rollback_is_reverse_and_byte_exact(mcp: McpEnv) -> None:
+    target = mcp.workspace / "before.txt"
+    original = b"\xef\xbb\xbfhello\r\nworld\r\n"
+    target.write_bytes(original)
+    out = await _write(mcp, """
+ws.write_text("before.txt", "changed")
+ws.write_text("generated/nested/new.txt", "example")
+ws.apply_patch("before.txt", "changed", "again")
+raise ValueError("abort")
+""", atomic=True)
+    assert not out["ok"] and out["transaction"]["status"] == "rolled_back"
+    assert out["transaction"]["restored_ids"] == out["undo_ids"][::-1]
+    assert len(out["undo_ids"]) == 3
+    assert target.read_bytes() == original and not (mcp.workspace / "generated").exists()
+    audits = [a for a in mcp.deps.audit.tail(20) if a.get("event") == "code_mode_run"]
+    assert audits[0]["detail"]["transaction"] == out["transaction"]
+
+
+async def test_atomic_false_preserves_existing_partial_behavior(mcp: McpEnv) -> None:
+    out = await _write(mcp, 'ws.write_text("value.txt","value")\nraise ValueError("expected")')
+    assert not out["ok"] and "transaction" not in out
+    assert (mcp.workspace / "value.txt").read_text() == "value"
+
+
+async def test_hunks_commit_and_dry_run(mcp: McpEnv) -> None:
+    path = mcp.workspace / "file.txt"
+    path.write_bytes(b"one \t two\r\nother\r\nthree\r\n")
+    script = """
+hunks = [{"old_text":"three","new_text":"four"}, {"old_text":"one two","new_text":"three"}]
+ws.apply_patch("file.txt", hunks=hunks, ignore_whitespace=True)
+ws.emit("help", ws.help("apply_patch"))
+"""
+    dry = await _write(mcp, script, atomic=True, dry_run=True)
+    assert dry["ok"] and dry["dry_run_diffs"] and not dry["undo_ids"]
+    assert path.read_bytes().startswith(b"one")
+    out = await _write(mcp, script, atomic=True)
+    assert out["ok"] and out["transaction"]["status"] == "committed"
+    assert len(out["undo_ids"]) == 1 and "hunks" in out["emitted"]["help"]["apply_patch"]
+    assert path.read_bytes() == b"three\r\nother\r\nfour\r\n"
+
+
+@pytest.mark.parametrize(("text", "args"), [
+    ("aaa", {"old_text": "aa", "new_text": "x"}),
+    ("a b a  b", {"old_text": "a b", "new_text": "c", "ignore_whitespace": True}),
+    ("abc", {"hunks": [{"old_text": "ab", "new_text": "z"}, {"old_text": "bc", "new_text": "x"}]}),
+    ("a\nb", {"old_text": "a b", "new_text": "c", "ignore_whitespace": True}),
+    ("abc", {"old_text": "abc", "new_text": "x", "hunks": []}),
+    ("abc", {"hunks": [{"old_text": "foo", "new_text": ""}]}),
+])
+def test_hunks_refuse_ambiguous_or_invalid_input(text, args) -> None:
+    with pytest.raises(ValueError):
+        replace_hunks(text, args)
+
+
+async def test_atomic_caught_failure_and_dry_scratch(mcp: McpEnv) -> None:
+    out = await _write(mcp, """
+ws.write_text("a.txt", "first")
+ws.save_state("pending", [1,2,3])
+try:
+    ws.apply_patch("a.txt", "does not exist", "x")
+except Exception:
+    pass
+""", atomic=True)
+    assert not out["ok"] and out["error"]["code"] == "transaction_aborted"
+    assert not (mcp.workspace / "a.txt").exists()
+    assert not (await _write(mcp, 'ws.save_state("pending", [4])', dry_run=True))["ok"]
+    assert not (await _read(mcp, 'ws.save_state("pending", [5])'))["ok"]
+    read = await _read(mcp, 'ws.emit("x",ws.load_state("pending"))\nws.emit("help",ws.help())')
+    assert read["ok"] and read["emitted"]["x"] is None
+    assert not {"save_state", "run_check", "apply_patch"} & set(read["emitted"]["help"])
+
+
+async def test_atomic_refuses_no_snapshot_and_preserves_concurrent_edit(mcp: McpEnv, monkeypatch) -> None:
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    path = mcp.workspace / "file.txt"
+    path.write_text("before")
+    await bridge.dispatch("ws.write_text", {"path": "file.txt", "content": "own"})
+    path.write_text("external")
+    report = bridge.journal.finish(rollback=True)
+    assert report["status"] == "rollback_incomplete" and report["errors"][0]["path"] == "file.txt"
+    assert path.read_text() == "external"
+    monkeypatch.setattr(mcp.deps.undo, "snapshot_before_write", lambda *a, **kw: None)
+    out = await _write(mcp, 'ws.write_text("file.txt", "should not land")', atomic=True)
+    assert not out["ok"] and "snapshot" in out["error"]["message"]
+    assert path.read_text() == "external"
+
+
+async def test_cancelled_atomic_run_restores_files(mcp: McpEnv, monkeypatch) -> None:
+    async def cancelled(self, script, *, workspace_root, rpc_handler):
+        await rpc_handler("ws.write_text", {"path": "partial.txt", "content": "first"})
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(tools_codemode.IsolatedRunner, "run", cancelled)
+    monkeypatch.setattr(tools_codemode, "_current_client", lambda: ("pytest-client", "owner"))
+    with pytest.raises(asyncio.CancelledError):
+        await tools_codemode.run_workspace_script(
+            mcp.deps, str(mcp.workspace), "read_write", "cancel", "pass",
+            lease_id=_lease(mcp).lease_id, atomic=True,
+        )
+    assert not (mcp.workspace / "partial.txt").exists()
+
+
+async def test_scratch_across_guest_runs_and_expiry(mcp: McpEnv, monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    out = await _write(mcp, 'ws.save_state("x", {"a":[1,2]}, ttl_sec=10)\nws.emit("ok",ws.load_state("x"))')
+    assert out["ok"] and out["emitted"]["ok"] == {"a": [1, 2]}
+    read = 'ws.emit("x",ws.load_state("x"))'
+    assert (await _read(mcp, read))["emitted"]["x"] == {"a": [1, 2]}
+    now[0] += 10
+    assert (await _read(mcp, read))["emitted"]["x"] is None
+
+
+async def test_scratch_quotas_and_scope(mcp: McpEnv, monkeypatch) -> None:
+    def make(ws="ws", client="owner1", subject="one"):
+        return ScratchSession(mcp.deps.approvals, ws, client, subject)
+    session = make()
+    session.save("a", [3], 60)
+    session.commit()
+    assert make().load("a") == [3]
+    assert make(client="owner2").load("a") is None
+    assert make(ws="b").load("a") is None
+    assert make(subject="two").load("a") is None
+    with pytest.raises(PermissionError):
+        make(client=None, subject=None).load("a")
+    with pytest.raises(ValueError):
+        session.save("b", "a" * (1 << 20), 60)
+    with pytest.raises(ValueError):
+        session.save("b", [2], 0)
+    monkeypatch.setattr(scratch, "MAX_STORE_BYTES", 4)
+    with pytest.raises(ValueError):
+        session.save("b", [3], 60)
+
+
+async def test_checks_require_exact_lease_and_safe_targets(mcp: McpEnv) -> None:
+    caps = ("workspace_script", "dev_commands")
+    both = _lease(mcp, caps=caps)
+    for lease in (_lease(mcp), _lease(mcp, caps=("dev_commands",)), _lease(mcp, caps=("all_high_risk",)),
+                  _lease(mcp, caps=caps, prefixes=("mypy",)), _lease(mcp, caps=caps, client="other")):
+        with pytest.raises(PermissionError):
+            _authorize(mcp.deps, mcp.workspace, "ruff", lease.lease_id, "pytest-client")
+    with pytest.raises(PermissionError):
+        _authorize(mcp.deps, mcp.workspace, "pytest", both.lease_id, "pytest-client")
+    path = mcp.workspace / "valid.py"
+    path.write_text("x=42\n")
+    assert _checked_targets(mcp.deps, mcp.workspace, ["valid.py"]) == [str(path)]
+    for bad in ([], ["-flag.py"], ["../x.py"], [str(path)], ["@a.py"], [".env"], ["valid.py", 1]):
+        with pytest.raises((ValueError, PermissionError)):
+            _checked_targets(mcp.deps, mcp.workspace, bad)
+    assert not (await _read(mcp, 'ws.run_check("ruff", ["valid.py"])'))["ok"]
+    assert not (await _write(mcp, 'ws.run_check("unknown", ["valid.py"])', lease=both))["ok"]
+    assert not (await _write(mcp, 'ws.run_check("ruff", ["valid.py"])', lease=both, dry_run=True))["ok"]
+    mcp.deps.approvals.revoke_lease(both.lease_id)
+    with pytest.raises(PermissionError):
+        _authorize(mcp.deps, mcp.workspace, "ruff", both.lease_id, "pytest-client")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object required")
+@pytest.mark.parametrize("name", ["ruff", "mypy"])
+async def test_check_real_mcp_on_temporary_file(mcp: McpEnv, name: str) -> None:
+    path = mcp.workspace / "test_check.py"
+    path.write_text("def test_add() -> None:\n    assert 1 + 1 == 2\n", encoding="utf-8")
+    # These invalid local settings must not reach the check or load any project plugin.
+    (mcp.workspace / "pyproject.toml").write_text(
+        '[tool.ruff]\nunknown-rule = true\n[tool.mypy]\nplugins = ["unused_fixture_plugin"]\n',
+        encoding="utf-8",
+    )
+    dual = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=(name,))
+    out = await _write(mcp, f'ws.emit("check",ws.run_check("{name}",["test_check.py"]))', lease=dual)
+    assert out["ok"], out
+    assert out["emitted"]["check"]["exit_code"] == 0, out
+    assert out["checks"] == [{"name": name, "exit_code": 0, "timed_out": False}]
+    assert out["emitted"]["check"]["targets"] == {"source_000.py": "test_check.py"}
+    assert sorted(f.name for f in mcp.workspace.iterdir()) == ["pyproject.toml", "test_check.py"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows mandatory integrity control")
+async def test_opt_in_low_integrity_proves_guest_before_rpc(tmp_path) -> None:
+    runner = IsolatedRunner(RunnerConfig(require_low_integrity=True))
+    result = await runner.run(
+        'ws.emit("answer", ws.read_text("probe.py"))', workspace_root=tmp_path,
+        rpc_handler=lambda name, args: "approved" if name == "ws.read_text" else None,
+    )
+    assert result.ok, result.error_message
+    assert result.emitted == {"answer": "approved"}
+
+
+async def test_low_integrity_rejects_unverified_guest_before_script(tmp_path, monkeypatch) -> None:
+    from src.codemode import runner as runner_module
+
+    fake = tmp_path / "mock_guest.py"
+    fake.write_text(
+        "import sys, json\n"
+        "assert json.loads(sys.stdin.readline())['method'] == 'require_low_integrity'\n"
+        "print(json.dumps({'jsonrpc':'2.0','id':0,'result':'not verified'}),flush=True)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(runner_module, "BOOTSTRAP_PATH", fake)
+    result = await IsolatedRunner(RunnerConfig(require_low_integrity=True)).run(
+        'ws.emit("unreached", 1)', workspace_root=tmp_path,
+    )
+    assert not result.ok and result.error_code == "isolation_failed"
+    assert not result.emitted
+
+
+async def test_rollback_does_not_overwrite_previous_image_from_concurrent_writer(mcp: McpEnv) -> None:
+    path = mcp.workspace / "history.txt"
+    path.write_text("initial")
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    await bridge.dispatch("ws.write_text", {"path": "history.txt", "content": "first"})
+    await bridge.dispatch("ws.write_text", {"path": "other.txt", "content": "another"})
+    await bridge.dispatch("ws.write_text", {"path": "history.txt", "content": "second"})
+    # Concurrent editor independently returned to the first intermediate state.
+    path.write_text("first")
+    report = bridge.journal.finish(rollback=True)
+    assert report["status"] == "rollback_incomplete" and len(report["errors"]) == 2
+    assert path.read_text() == "first" and not (mcp.workspace / "other.txt").exists()
+    with pytest.raises(ValueError, match="较新记录"):
+        mcp.deps.undo.restore(bridge.undo_ids[0], mcp.deps.sandbox)
+    with pytest.raises(ValueError, match="变化"):
+        mcp.deps.undo.restore(bridge.undo_ids[-1], mcp.deps.sandbox)
+    assert path.read_text() == "first"
+
+
+async def test_retry_after_one_rollback_io_failure_is_guarded(mcp: McpEnv, monkeypatch) -> None:
+    from src.codemode import transaction
+
+    target = mcp.workspace / "busy.txt"
+    target.write_bytes(b"original\r\n")
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    await bridge.dispatch("ws.write_text", {"path": target.name, "content": "pending"})
+    await bridge.dispatch("ws.write_text", {"path": "other.txt", "content": "temporary"})
+    pending, done = bridge.undo_ids
+    undo, sandbox = mcp.deps.undo, mcp.deps.sandbox
+
+    def busy_once(src, dst):
+        assert dst == target
+        raise OSError("temporary sharing violation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(transaction, "os", SimpleNamespace(path=transaction.os.path, replace=busy_once))
+        report = bridge.journal.finish(rollback=True)
+    assert report["status"] == "rollback_incomplete" and report["restored_ids"] == [done]
+    assert report["errors"][0]["undo_id"] == pending and target.read_text() == "pending"
+    assert [e["id"] for e in undo.list_entries()] == [pending]
+    assert not list(target.parent.glob(".cm-restore-*.tmp"))
+    target.write_text("owner edit")
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(pending, sandbox)
+    assert target.read_text() == "owner edit"
+    target.write_text("pending")
+    assert undo.restore(pending, sandbox)["action"] == "restored"
+    assert target.read_bytes() == b"original\r\n"
+    with pytest.raises(ValueError, match="已撤销"):
+        undo.restore(pending, sandbox)
+
+
+async def test_rollback_independent_of_eviction(mcp: McpEnv, monkeypatch) -> None:
+    monkeypatch.setattr(mcp.deps.undo, "_max_entries", 1)
+    first, second = mcp.workspace / "a.txt", mcp.workspace / "b.txt"
+    first.write_bytes(b"a\r\n")
+    second.write_bytes(b"b\n")
+    out = await _write(mcp, """
+ws.write_text("a.txt", "changed")
+ws.write_text("b.txt", "changed")
+raise ValueError("rollback")
+""", atomic=True)
+    assert not out["ok"] and len(out["transaction"]["restored_ids"]) == 2
+    assert first.read_bytes() == b"a\r\n" and second.read_bytes() == b"b\n"
+
+
+async def test_timeout_atomic_undo(mcp: McpEnv) -> None:
+    out = await _write(mcp, 'ws.write_text("new.txt","hello")\nwhile True:\n    pass', atomic=True, timeout_sec=2)
+    assert not out["ok"] and out["error"]["code"] == "timeout"
+    assert len(out["transaction"]["restored_ids"]) == 1
+    assert not (mcp.workspace / "new.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows mandatory integrity control")
+async def test_mcp_low_integrity_mode_keeps_host_gate(mcp: McpEnv, monkeypatch) -> None:
+    monkeypatch.setenv("CODEMODE_LOW_INTEGRITY", "1")
+    target = mcp.workspace / "note.txt"
+    target.write_text("start")
+    out = await _read(mcp, 'ws.emit("text",ws.read_text("note.txt"))')
+    assert out["ok"] and out["emitted"]["text"] == "start"
+    denied = await _read(mcp, 'ws.write_text("note.txt","unexpected")')
+    assert not denied["ok"] and target.read_text() == "start"
+    edited = await _write(mcp, 'ws.write_text("note.txt","leased")', atomic=True)
+    assert edited["ok"] and target.read_text() == "leased"
+
+
+@pytest.mark.parametrize("tool", ["write_file", "edit_file"])
+async def test_regular_write_and_edit_only_publish_successful_undo(mcp: McpEnv, monkeypatch, tool) -> None:
+    from src.mcp_server import tools_fs
+
+    target = mcp.workspace / "ordinary.txt"
+    target.write_bytes(b"first\r\n")
+    args = {"path": str(target)}
+    if tool == "write_file":
+        args.update({"content": "second\n", "overwrite": True})
+    else:
+        args.update({"old_text": "first", "new_text": "second"})
+    undo, sandbox = mcp.deps.undo, mcp.deps.sandbox
+
+    def fail(*args, **kwargs):
+        assert not undo.list_entries()
+        raise OSError("controlled write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tools_fs, "_atomic_write_text", fail)
+        failed = await call_tool(mcp, tool, args)
+    assert failed["isError"] and "controlled write failure" in text_of(failed)
+    assert target.read_bytes() == b"first\r\n" and not undo.list_entries()
+    assert not list(undo._dir.glob("*.bak"))
+
+    success = await call_tool(mcp, tool, args)
+    assert not success["isError"], text_of(success)
+    undo_id = json.loads(text_of(success))["undo_id"]
+    assert [row["id"] for row in undo.list_entries()] == [undo_id]
+    assert target.read_text() == "second\n"
+    assert undo.restore(undo_id, sandbox)["action"] == "restored"
+    assert target.read_bytes() == b"first\r\n"
+    target.write_text("later")
+    with pytest.raises(ValueError, match="已撤销"):
+        undo.restore(undo_id, sandbox)
+    assert target.read_text() == "later"
+
+
+async def test_pending_and_rolled_back_entries_never_become_desktop_actions(mcp: McpEnv, monkeypatch) -> None:
+    undo, sandbox = mcp.deps.undo, mcp.deps.sandbox
+    monkeypatch.setattr(undo, "_max_entries", 1)
+    earlier = await _write(mcp, 'ws.write_text("keep.txt", "earlier")')
+    previous = undo.list_entries()
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    path = mcp.workspace / "pending.txt"
+    path.write_text("before")
+    for content in ["one", "two"]:
+        await bridge.dispatch("ws.write_text", {"path": path.name, "content": content})
+        assert undo.list_entries() == previous
+        with pytest.raises(KeyError):
+            undo.restore(bridge.undo_ids[-1], sandbox)
+    report = bridge.journal.finish(rollback=True)
+    assert report["status"] == "rolled_back" and path.read_text() == "before"
+    path.write_text("owner's later edit")
+    for undo_id in bridge.undo_ids:
+        with pytest.raises(KeyError):
+            undo.restore(undo_id, sandbox)
+    assert path.read_text() == "owner's later edit" and undo.list_entries() == previous
+    assert not list(undo._dir.glob("*.bak"))
+    assert undo.restore(earlier["undo_ids"][0], sandbox)["action"] == "deleted_created_file"
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_replace_failure_discards_code_mode_backup(mcp: McpEnv, monkeypatch, atomic) -> None:
+    from src.codemode import bridge, transaction
+
+    target = mcp.workspace / "existing.txt"
+    target.write_text("initial")
+    undo = mcp.deps.undo
+
+    def fail(*args, **kwargs):
+        assert not undo.list_entries()
+        raise OSError("simulated failed replace")
+
+    monkeypatch.setattr(transaction if atomic else bridge, "_atomic_write_text", fail)
+    out = await _write(mcp, 'ws.write_text("existing.txt", "new")', atomic=atomic)
+    assert not out["ok"] and "simulated failed replace" in out["error"]["message"]
+    assert target.read_text() == "initial"
+    assert not out["undo_ids"] and not undo.list_entries() and not list(undo._dir.glob("*.bak"))
+
+
+@pytest.mark.parametrize("mode", ["atomic", "non_atomic", "write_file", "edit_file"])
+async def test_preserve_edit_arriving_during_temp_write(mcp: McpEnv, monkeypatch, mode) -> None:
+    from src.codemode import bridge, transaction
+    from src.mcp_server import tools_fs
+
+    target = mcp.workspace / "partial.txt"
+    target.write_text("initial")
+    original = tools_fs._atomic_write_text
+    observed = []
+
+    def pause_before_install(path, content, *, newline, before_replace):
+        def recheck():
+            temp, = target.parent.glob(".write-*.tmp")
+            observed.append(temp.read_text())
+            target.write_text("owner's new content")
+            before_replace()
+        original(path, content, newline=newline, before_replace=recheck)
+
+    module = {"atomic": transaction, "non_atomic": bridge}.get(mode, tools_fs)
+    monkeypatch.setattr(module, "_atomic_write_text", pause_before_install)
+    if mode in ("write_file", "edit_file"):
+        args = {"path": str(target)}
+        if mode == "write_file":
+            args.update({"content": "proposed", "overwrite": True})
+        else:
+            args.update({"old_text": "initial", "new_text": "proposed"})
+        result = await call_tool(mcp, mode, args)
+        assert result["isError"]
+    else:
+        result = await _write(mcp, 'ws.write_text("partial.txt","proposed")', atomic=mode == "atomic")
+        assert not result["ok"] and not result["undo_ids"]
+    assert observed == ["proposed"] and target.read_text() == "owner's new content"
+    assert not list(target.parent.glob(".write-*.tmp"))
+    assert not mcp.deps.undo.list_entries() and not list(mcp.deps.undo._dir.glob("*.bak"))
+
+
+async def test_committed_undo_respects_newer_content_and_concurrent_clicks(mcp: McpEnv) -> None:
+    undo, sandbox = mcp.deps.undo, mcp.deps.sandbox
+    target = mcp.workspace / "twice.txt"
+    output = await _write(mcp, 'ws.write_text("twice.txt","v1")\nws.write_text("twice.txt","v2")', atomic=True)
+    first, second = output["undo_ids"]
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(first, sandbox)
+    assert target.read_text() == "v2"
+
+    results = await asyncio.gather(*(
+        asyncio.to_thread(undo.restore, second, sandbox) for _ in range(2)
+    ), return_exceptions=True)
+    assert sum(isinstance(result, dict) for result in results) == 1
+    assert sum(isinstance(result, ValueError) for result in results) == 1
+    assert target.read_text() == "v1"
+    target.write_text("later")
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(first, sandbox)
+    assert target.read_text() == "later"
+    target.write_text("v1")
+    assert undo.restore(first, sandbox)["action"] == "deleted_created_file"
+    target.write_text("re-created")
+    with pytest.raises(ValueError, match="已撤销"):
+        undo.restore(first, sandbox)
+    assert target.read_text() == "re-created"
+
+
+async def test_run_check_pytest_is_disabled_even_with_explicit_lease(mcp: McpEnv) -> None:
+    client = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=("pytest",))
+    path = mcp.workspace / "test_disabled.py"
+    path.write_text("def test_sum():\n    assert 1 + 1 == 2\n")
+    out = await _write(mcp, 'ws.run_check("pytest", ["test_disabled.py"])', lease=client)
+    assert not out["ok"] and "pytest is disabled" in out["error"]["message"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object required")
+@pytest.mark.parametrize("fail_at", ["attach", "revoke"])
+async def test_check_stub_receives_nothing_before_verified_job_and_lease(mcp: McpEnv, monkeypatch, fail_at) -> None:
+    from pathlib import Path
+
+    from src.codemode import checks
+
+    lease = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=("ruff",))
+    (mcp.workspace / "input.py").write_text("x = 1\n")
+    original_spawn = asyncio.create_subprocess_exec
+    original_assign = checks.WindowsJobObject.assign_pid
+    writes = []
+    temporary = []
+
+    async def observe_spawn(*cmd, **kwargs):
+        assert cmd[-1] == str(checks.GATE) and "-I" in cmd and "-S" in cmd
+        assert all("input.py" not in part and str(mcp.workspace) not in part for part in cmd)
+        folder = Path(kwargs["cwd"])
+        assert not list(folder.iterdir()) and folder != mcp.workspace
+        temporary.append(folder)
+        process = await original_spawn(*cmd, **kwargs)
+        monkeypatch.setattr(process.stdin, "write", writes.append)
+        return process
+
+    def assign(self, pid):
+        if fail_at == "attach":
+            raise OSError("simulated job assignment failure")
+        original_assign(self, pid)
+        mcp.deps.approvals.revoke_lease(lease.lease_id)
+
+    monkeypatch.setattr(checks.asyncio, "create_subprocess_exec", observe_spawn)
+    monkeypatch.setattr(checks.WindowsJobObject, "assign_pid", assign)
+    with pytest.raises((OSError, PermissionError)):
+        await checks.run_check(
+            mcp.deps, mcp.workspace, "ruff", ["input.py"], lease_id=lease.lease_id, client="pytest-client",
+        )
+    assert not writes and len(temporary) == 1 and not temporary[0].exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object required")
+async def test_static_checker_detects_failure_without_touching_workspace(mcp: McpEnv) -> None:
+    lease = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=("ruff",))
+    path = mcp.workspace / "failure.py"
+    path.write_text("import math\n")
+    script = """
+ws.write_text("other.py", "x = 1")
+check = ws.run_check("ruff", ["failure.py"])
+if check["exit_code"] != 0:
+    raise ValueError("lint rejected")
+"""
+    out = await _write(mcp, script, lease=lease, atomic=True)
+    assert not out["ok"] and out["checks"] == [{"name": "ruff", "exit_code": 1, "timed_out": False}]
+    assert out["transaction"]["status"] == "rolled_back"
+    assert path.read_text() == "import math\n" and not (mcp.workspace / "other.py").exists()

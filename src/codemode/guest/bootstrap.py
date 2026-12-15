@@ -338,6 +338,65 @@ def _format_user_traceback(exc: BaseException, script: str) -> tuple[int | None,
     return last_lineno, last_code_line, tb_text
 
 
+def _require_low_integrity() -> None:
+    """Lower only this isolated Windows guest, then verify its mandatory label.
+
+    No host PID, caller-supplied SID or elevated rights are accepted. This is a
+    no-write-up layer, not an AppContainer or a substitute for bridge checks.
+    """
+    if sys.platform != "win32" or not sys.flags.isolated or __name__ != "__main__":
+        raise RuntimeError("low integrity requires an isolated Windows guest")
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class _MandatoryLabel(ctypes.Structure):
+        _fields_ = [("sid", wt.LPVOID), ("attributes", wt.DWORD)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wt.HANDLE
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    kernel.CloseHandle.restype = wt.BOOL
+    kernel.LocalFree.argtypes = [wt.LPVOID]
+    kernel.LocalFree.restype = wt.LPVOID
+    adv.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+    adv.OpenProcessToken.restype = wt.BOOL
+    adv.ConvertStringSidToSidW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.LPVOID)]
+    adv.ConvertStringSidToSidW.restype = wt.BOOL
+    adv.GetLengthSid.argtypes = [wt.LPVOID]
+    adv.GetLengthSid.restype = wt.DWORD
+    adv.SetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+    adv.SetTokenInformation.restype = wt.BOOL
+    adv.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    adv.GetTokenInformation.restype = wt.BOOL
+    adv.EqualSid.argtypes = [wt.LPVOID, wt.LPVOID]
+    adv.EqualSid.restype = wt.BOOL
+    token, sid = wt.HANDLE(), wt.LPVOID()
+    token_integrity_level = 25
+    query_and_adjust_default = 0x0008 | 0x0080
+    if not adv.OpenProcessToken(kernel.GetCurrentProcess(), query_and_adjust_default, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not adv.ConvertStringSidToSidW("S-1-16-4096", ctypes.byref(sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        label = _MandatoryLabel(sid, 0x20)  # SE_GROUP_INTEGRITY
+        size = ctypes.sizeof(label) + adv.GetLengthSid(sid)
+        if not adv.SetTokenInformation(token, token_integrity_level, ctypes.byref(label), size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        buf = ctypes.create_string_buffer(256)
+        actual = wt.DWORD()
+        if not adv.GetTokenInformation(token, token_integrity_level, buf, len(buf), ctypes.byref(actual)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        active = _MandatoryLabel.from_buffer(buf)
+        if not active.sid or not adv.EqualSid(active.sid, sid):
+            raise RuntimeError("mandatory integrity verification failed")
+    finally:
+        if sid:
+            kernel.LocalFree(sid)
+        kernel.CloseHandle(token)
+
+
 def main() -> int:
     ipc_in = sys.stdin
     ipc_out = sys.stdout
@@ -349,6 +408,14 @@ def main() -> int:
     rpc = _PipeRpcClient(ipc_in, ipc_out)
     try:
         request = rpc.recv()
+        if request == {"jsonrpc": "2.0", "id": 0, "method": "require_low_integrity"}:
+            try:
+                _require_low_integrity()
+            except Exception:
+                rpc.send({"jsonrpc": "2.0", "id": 0, "error": {"code": -32001, "message": "hardening failed"}})
+                return 1
+            rpc.send({"jsonrpc": "2.0", "id": 0, "result": "low"})
+            request = rpc.recv()
     except Exception as exc:
         rpc.send({
             "jsonrpc": "2.0",

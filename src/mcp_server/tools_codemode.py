@@ -12,6 +12,7 @@ and ``ToolGuard`` pipeline:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import secrets
 from pathlib import Path
@@ -55,6 +56,7 @@ async def _run_codemode_script(
     timeout_sec: int,
     max_output_chars: int,
     readonly_only: bool,
+    atomic: bool = False,
 ) -> dict[str, Any]:
     summary_text = str(intent_summary or "").strip()
     if not summary_text:
@@ -85,12 +87,13 @@ async def _run_codemode_script(
             "intent_summary": summary_text,
             "script": script,
             "lease_id": requested_lease_id,
+            "atomic": atomic,
             "dry_run": is_dry_run,
             "timeout_sec": clamped_timeout,
             "max_output_chars": clamped_output,
         }
 
-    matched_lease_holder: dict[str, str | None] = {"lease_id": requested_lease_id}
+    matched_lease_holder: dict[str, str | None] = {"lease_id": None}
 
     def _dynamic_risk() -> tuple[Risk, str]:
         if typed_mode == "read_only" or is_dry_run:
@@ -140,13 +143,49 @@ async def _run_codemode_script(
             resolved_root,
             access_mode=typed_mode,
             dry_run=is_dry_run,
+            atomic=atomic, lease_id=matched_lease_holder["lease_id"],
+            client_id=client_id, subject=subject,
         )
         runner = IsolatedRunner(RunnerConfig(timeout_sec=float(clamped_timeout)))
-        result = await runner.run(
-            script,
-            workspace_root=resolved_root,
-            rpc_handler=bridge.dispatch,
-        )
+        transaction: dict[str, Any] | None = None
+        try:
+            result = await runner.run(
+                script,
+                workspace_root=resolved_root,
+                rpc_handler=bridge.dispatch,
+            )
+            if result.ok and bridge.aborted:
+                result.ok = False
+                result.error_code = "transaction_aborted"
+                result.error_type = "RuntimeError"
+                result.error_message = "a rejected operation aborted the transaction"
+            if result.ok:
+                try:
+                    bridge.scratch.commit()
+                except ValueError as exc:
+                    result.ok = False
+                    result.error_code = "scratch_commit_failed"
+                    result.error_type = "ValueError"
+                    result.error_message = str(exc)
+        except BaseException as exc:
+            if bridge.journal is not None:
+                transaction = await asyncio.shield(asyncio.to_thread(bridge.journal.finish, rollback=True))
+                deps.audit.record(
+                    "code_mode_run", tool=tool_name, ok=False, error=type(exc).__name__,
+                    client_id=client_id, subject=subject, action_category=action_category,
+                    action_summary=summary_text,
+                    detail={"run_id": run_id, "transaction": transaction, "workspace_root": str(resolved_root),
+                            "access_mode": typed_mode, "dry_run": is_dry_run, "script_sha256": script_sha256,
+                            "modified_files": list(bridge.modified_files), "undo_ids": list(bridge.undo_ids),
+                            "checks": bridge.checks},
+                )
+            raise
+        if bridge.journal is not None:
+            if result.ok:
+                # No pending writes after the runner's successful return.
+                transaction = bridge.journal.finish(rollback=False)
+            else:
+                transaction = await asyncio.shield(asyncio.to_thread(bridge.journal.finish, rollback=True))
 
         runs_dir = _runs_dir_for_deps(deps)
         guarded_stdout = guard_output(
@@ -188,6 +227,8 @@ async def _run_codemode_script(
                 "script_sha256": script_sha256,
                 "lease_id": effective_lease_id,
                 "ops_count": bridge.ops_count,
+                "transaction": transaction,
+                "checks": bridge.checks,
                 "modified_files": list(bridge.modified_files),
                 "undo_ids": list(bridge.undo_ids),
                 "denied_ops": list(bridge.denied_ops),
@@ -216,6 +257,10 @@ async def _run_codemode_script(
             "undo_ids": list(bridge.undo_ids),
             "denied_ops": list(bridge.denied_ops),
         }
+        if transaction is not None:
+            payload["transaction"] = transaction
+        if bridge.checks:
+            payload["checks"] = bridge.checks
         if stderr_log_ref is not None:
             payload["stderr_log_ref"] = stderr_log_ref
         if guarded_stdout.error_samples:
@@ -282,11 +327,14 @@ async def run_workspace_script(
     dry_run: bool = False,
     timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
     max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+    atomic: bool = False,
 ) -> dict[str, Any]:
     """Execute a bounded Python orchestration script via the isolated Code Mode runner."""
     mode = str(access_mode or "").strip()
     if mode not in _VALID_ACCESS_MODES:
         raise ToolError("access_mode 必须为 'read_only' 或 'read_write'")
+    if atomic and mode != "read_write":
+        raise ToolError("atomic requires access_mode=read_write")
     typed_mode: AccessMode = "read_write" if mode == "read_write" else "read_only"
     return await _run_codemode_script(
         deps,
@@ -300,6 +348,7 @@ async def run_workspace_script(
         timeout_sec=timeout_sec,
         max_output_chars=max_output_chars,
         readonly_only=False,
+        atomic=atomic,
     )
 
 
@@ -325,15 +374,8 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
 
         跨文件检索、统计、依赖分析等只读场景优先使用本工具；需要修改文件请改用 `run_workspace_script`。
 
-        内置只读 `ws` API：
-        - ws.list_dir(path=".", max_depth=3, max_entries=200) -> dict
-        - ws.glob(pattern, root=".", max_results=500) -> list[str]
-        - ws.read_text(path, start_line=None, end_line=None) -> str
-        - ws.grep(pattern, path=".", is_regex=False, max_results=200, file_glob=None) -> list[dict]
-        - ws.git_status() -> dict
-        - ws.git_diff(path=None, staged=False) -> str
-        - ws.emit(key, value)（结构化结果输出，独立 16KB 上限，与 print 调试日志分离）
-
+        常用：ws.list_dir、ws.glob、ws.read_text、ws.grep、ws.emit(key, value)（共 16 KiB）。
+        使用 ws.help() 或 ws.help("git_diff") 按需查询只读接口、暂存读取及参数。
         沙箱约束：服务端硬锁定只读模式，任何写入调用（ws.write_text / ws.apply_patch）都会被立即拒绝；仅允许标准库 re/json/math/collections/itertools/functools/datetime/difflib/ast/statistics/fnmatch 及 `from pathlib import PurePath, PureWindowsPath`；禁止 os/sys/subprocess/socket/open。"""
         return await run_readonly_workspace_script(
             deps,
@@ -363,25 +405,17 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         dry_run: bool = False,
         timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
+        atomic: bool = False,
     ) -> dict[str, Any]:
         """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排批量工作区可逆修改（或兼容只读分析）。
 
         跨文件纯只读分析优先使用 `run_readonly_workspace_script`（免确认放行）；批量可逆修改使用本工具。
 
-        内置 `ws` API：
-        - 只读（read_only / read_write 均可用）：
-          ws.list_dir(path=".", max_depth=3, max_entries=200) -> dict
-          ws.glob(pattern, root=".", max_results=500) -> list[str]
-          ws.read_text(path, start_line=None, end_line=None) -> str
-          ws.grep(pattern, path=".", is_regex=False, max_results=200, file_glob=None) -> list[dict]
-          ws.git_status() -> dict
-          ws.git_diff(path=None, staged=False) -> str
-        - 可逆写入（仅 access_mode="read_write"，写前自动快照；dry_run=True 仅返回 diff 预览）：
-          ws.write_text(path, content, overwrite=True, dry_run=False) -> dict
-          ws.apply_patch(path, old_text, new_text, dry_run=False) -> dict
-        - 结构化结果输出（独立 16KB 上限，与 print 调试日志分离）：
-          ws.emit(key, value)
-
+        常用：ws.list_dir、ws.glob、ws.read_text、ws.grep、ws.emit(key, value)（共 16 KiB）。
+        写入：ws.write_text(path, content)、ws.apply_patch(path, old_text, new_text)；支持 hunks。
+        atomic=True 时脚本异常或写入拒绝会逆序还原本次文件改动；并发冲突见 transaction.errors。
+        dry_run=True 仅预览。ws.help() 或 ws.help("apply_patch") 按需查看方法、暂存、校验。
+        ws.run_check 只在 Windows 临时源码副本运行 ruff/mypy 静态检查，不加载项目配置；pytest 暂不支持。需同一租约显式包含 workspace_script 和 dev_commands。
         沙箱约束：仅允许标准库 re/json/math/collections/itertools/functools/datetime/difflib/ast/statistics/fnmatch 及 `from pathlib import PurePath, PureWindowsPath`；禁止 os/sys/subprocess/socket/open；写入 .ps1/.bat/.exe/.git/hooks/.vscode/tasks.json 或越界路径会被立即拒绝。`read_write` 需先申请包含 `workspace_script` 能力的租约或经审批 PIN 确认。"""
         return await run_workspace_script(
             deps,
@@ -391,6 +425,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             script=script,
             lease_id=lease_id,
             dry_run=dry_run,
+            atomic=atomic,
             timeout_sec=timeout_sec,
             max_output_chars=max_output_chars,
         )

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import fnmatch
+import hashlib
 import os
 import re
 import stat as stat_mod
@@ -36,9 +37,15 @@ from ..mcp_server.tools_fs import (
     _default_newline,
     _detect_newline,
     _is_reparse_or_symlink,
+    _validate_staged_write,
+    _written_sha256,
     list_directory,
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
+from .checks import run_check
+from .patches import replace_hunks
+from .scratch import DEFAULT_TTL, ScratchSession
+from .transaction import WRITE_LOCK, WriteJournal
 
 if TYPE_CHECKING:
     from ..mcp_server.common import ToolDeps
@@ -89,6 +96,10 @@ class WorkspaceBridge:
         *,
         access_mode: AccessMode = "read_only",
         dry_run: bool = False,
+        atomic: bool = False,
+        lease_id: str | None = None,
+        client_id: str | None = None,
+        subject: str | None = None,
         max_read_ops: int = DEFAULT_MAX_READ_OPS,
         max_write_files: int = DEFAULT_MAX_WRITE_FILES,
         max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
@@ -98,6 +109,15 @@ class WorkspaceBridge:
         self.workspace_root = Path(workspace_root).resolve()
         self.access_mode: AccessMode = access_mode
         self.dry_run = bool(dry_run)
+        self.lease_id = lease_id
+        self.client_id = client_id
+        self.scratch = ScratchSession(deps.approvals, os.path.normcase(str(self.workspace_root)), client_id, subject)
+        self.journal = (
+            WriteJournal(deps.sandbox, deps.undo, self.workspace_root)
+            if atomic and access_mode == "read_write" and not dry_run else None
+        )
+        self.aborted = False
+        self.checks: list[dict[str, Any]] = []
         self.max_read_ops = max(1, int(max_read_ops))
         self.max_write_files = max(1, int(max_write_files))
         self.max_write_bytes = max(1024, int(max_write_bytes))
@@ -212,6 +232,42 @@ class WorkspaceBridge:
 
     # -- RPC Dispatcher ----------------------------------------------------
     async def dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        try:
+            return await self._dispatch(method, params)
+        except Exception:
+            if self.journal is not None and (
+                method in {"ws.apply_patch", "ws.write_text", "ws.save_state", "ws.run_check"} or self.denied_ops
+            ):
+                self.aborted = True
+            raise
+
+    async def _dispatch(self, method: str, params: dict[str, Any]) -> Any:
+        if method == "ws.help":
+            self._consume_read_quota(method)
+            return self._help(params.get("topic", ""))
+        if method == "ws.load_state":
+            self._consume_read_quota(method)
+            return self.scratch.load(params.get("key"))
+        if method in ("ws.run_check", "ws.save_state"):
+            self._assert_write_mode(method, "")
+            if self.dry_run:
+                raise self._deny(method, None, "not available in dry_run")
+            self._consume_read_quota(method)
+            if method == "ws.save_state":
+                return self.scratch.save(params.get("key"), params.get("obj"), params.get("ttl_sec", DEFAULT_TTL))
+            if len(self.checks) >= 4:
+                raise self._deny(method, None, "at most four checks per run")
+            try:
+                result = await run_check(
+                    self.deps, self.workspace_root, params.get("name"), params.get("targets"),
+                    lease_id=self.lease_id, client=self.client_id,
+                )
+            except PermissionError as exc:
+                raise self._deny(method, None, str(exc)) from exc
+            self.checks.append({
+                "name": params["name"], "exit_code": result["exit_code"], "timed_out": result["timed_out"],
+            })
+            return result
         if method == "ws.list_dir":
             return await asyncio.to_thread(self._op_list_dir, params)
         if method == "ws.glob":
@@ -225,10 +281,76 @@ class WorkspaceBridge:
         if method == "ws.git_diff":
             return await self._op_git_diff(params)
         if method == "ws.write_text":
-            return await asyncio.to_thread(self._op_write_text, params)
+            return await asyncio.to_thread(self._write, method, params)
         if method == "ws.apply_patch":
-            return await asyncio.to_thread(self._op_apply_patch, params)
+            return await asyncio.to_thread(self._write, method, params)
         raise ValueError(f"Unsupported workspace RPC method: {method}")
+
+    def _write(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        with WRITE_LOCK:
+            if self.journal and (self.aborted or self.journal.closed):
+                raise PermissionError("transaction already aborted or closed")
+            if method == "ws.write_text":
+                return self._op_write_text(params)
+            return self._op_apply_patch(params)
+
+    def _persist(self, target: Path, before: bytes | None, text: str, newline: str) -> str | None:
+        if self.journal is not None:
+            return self.journal.write(target, before, text, newline)
+        with self.deps.undo.staged_write(
+            target, tool="run_workspace_script", sha256_after=_written_sha256(text, newline),
+        ) as entry:
+            if entry is not None and (
+                entry.existed != (before is not None)
+                or (before is not None and entry.sha256_before != hashlib.sha256(before).hexdigest())
+            ):
+                raise RuntimeError("concurrent edit; refusing to overwrite")
+            _atomic_write_text(
+                target, text, newline=newline,
+                before_replace=lambda: _validate_staged_write(self.deps, target, entry),
+            )
+        return entry.id if entry is not None else None
+
+    def _help(self, topic: Any) -> dict[str, str]:
+        methods = {
+            "help": "ws.help(topic='') -> API signatures or one method",
+            "list_dir": "ws.list_dir(path='.', max_depth=3, max_entries=200)",
+            "glob": "ws.glob(pattern, root='.', max_results=500)",
+            "read_text": "ws.read_text(path, start_line=None, end_line=None, max_bytes=None)",
+            "grep": "ws.grep(pattern, path='.', is_regex=False, max_results=200, file_glob=None)",
+            "git_status": "ws.git_status()",
+            "git_diff": "ws.git_diff(path=None, staged=False)",
+            "load_state": "ws.load_state(key) -> scoped JSON or None; expires or clears on restart",
+            "emit": "ws.emit(key, value) -> output (16 KiB total)",
+        }
+        if self.access_mode == "read_write":
+            methods.update({
+                "write_text": "ws.write_text(path, content, overwrite=True, dry_run=False)",
+                "apply_patch": (
+                    "ws.apply_patch(path, old_text, new_text, dry_run=False) or "
+                    "ws.apply_patch(path, hunks=[{'old_text':..., 'new_text':...}], ignore_whitespace=False); "
+                    "unique disjoint matches in original; optional folding of spaces/tabs only"
+                ),
+            })
+            if not self.dry_run:
+                methods.update({
+                    "run_check": (
+                        "ws.run_check(name, targets=[relative UTF-8 Python files]); static ruff/mypy snapshots "
+                        "on Windows only, no project config/plugins, pytest disabled; one explicit "
+                        "workspace_script + dev_commands lease. Nonzero exit does not itself raise; "
+                        "raise on a failed check to abort atomic writes."
+                    ),
+                    "save_state": (
+                        "ws.save_state(key, obj, ttl_sec=600) -> staged JSON, 1 MiB per key, 16 MiB total; "
+                        "published on success, TTL 1..3600 s; scoped to service/workspace/client/subject"
+                    ),
+                })
+        if topic == "":
+            return methods
+        if not isinstance(topic, str) or topic.removeprefix("ws.") not in methods:
+            raise ValueError("unknown or unavailable API method; call ws.help()")
+        name = topic.removeprefix("ws.")
+        return {name: methods[name]}
 
     # -- L0 Read-Only Operations -------------------------------------------
     def _op_list_dir(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -498,6 +620,8 @@ class WorkspaceBridge:
         old_text = ""
         newline = _default_newline(target)
         if existed:
+            if self.journal and target.stat().st_size > self.max_read_bytes:
+                raise ValueError("atomic preimage exceeds read budget")
             raw_old = target.read_bytes()
             if b"\x00" not in raw_old[:1_000_000]:
                 newline = _detect_newline(raw_old, target)
@@ -522,9 +646,7 @@ class WorkspaceBridge:
                 "diff": diff_text,
             }
 
-        undo_entry = self.deps.undo.snapshot_before_write(target, tool="run_workspace_script")
-        _atomic_write_text(target, norm_new, newline=newline)
-        undo_id = undo_entry.id if undo_entry is not None else None
+        undo_id = self._persist(target, raw_old if existed else None, norm_new, newline)
         self._record_modification(rel_path, undo_id)
         return {
             "path": rel_path,
@@ -536,12 +658,6 @@ class WorkspaceBridge:
 
     def _op_apply_patch(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_path = str(params.get("path") or "")
-        old_text = params.get("old_text")
-        new_text = params.get("new_text")
-        if not isinstance(old_text, str) or not old_text:
-            raise ValueError("apply_patch 的 old_text 必须是非空字符串")
-        if not isinstance(new_text, str):
-            raise ValueError("apply_patch 的 new_text 必须是字符串")
         call_dry_run = bool(params.get("dry_run", False))
         effective_dry_run = self.dry_run or call_dry_run
 
@@ -562,15 +678,7 @@ class WorkspaceBridge:
         newline = _detect_newline(raw_old, target)
         current_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
 
-        norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
-        norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
-        occurrences = current_text.count(norm_old)
-        if occurrences == 0:
-            raise ValueError(f"在 {rel_path} 中未找到 old_text")
-        if occurrences > 1:
-            raise ValueError(f"old_text 在 {rel_path} 中出现 {occurrences} 次，请提供更长上下文以唯一匹配")
-
-        updated_text = current_text.replace(norm_old, norm_new, 1)
+        updated_text = replace_hunks(current_text, params)
         self._check_write_permission_and_quota(
             "ws.apply_patch",
             raw_path,
@@ -596,9 +704,7 @@ class WorkspaceBridge:
                 "diff": diff_text,
             }
 
-        undo_entry = self.deps.undo.snapshot_before_write(target, tool="run_workspace_script")
-        _atomic_write_text(target, updated_text, newline=newline)
-        undo_id = undo_entry.id if undo_entry is not None else None
+        undo_id = self._persist(target, raw_old, updated_text, newline)
         self._record_modification(rel_path, undo_id)
         return {
             "path": rel_path,
