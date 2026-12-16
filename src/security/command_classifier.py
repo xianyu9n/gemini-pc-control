@@ -16,6 +16,7 @@ import re
 import shlex
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from .command_guard import check_command
 from .sandbox import Sandbox, SecurityError, translate_msys_path
@@ -390,8 +391,355 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
     return cmd in _BASH_READONLY_CMDS
 
 
-def _is_critical_segment(tokens: list[str]) -> str | None:
+_LOOPBACK_HTTP_CMDS = frozenset({"curl", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SAFE_HTTP_METHODS = frozenset({"get", "head", "options"})
+_CURL_FORBIDDEN_FLAGS = frozenset({
+    "-o", "--output", "-O", "--remote-name", "--remote-name-all",
+    "-K", "--config", "-T", "--upload-file", "-F", "--form", "--form-string",
+    "-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json",
+    "-L", "--location", "--location-trusted", "-x", "--proxy", "--next",
+    "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-D", "--dump-header",
+})
+_CURL_VALUE_FLAGS = frozenset({
+    "-X", "--request", "-m", "--max-time", "--connect-timeout", "-H", "--header",
+    "-A", "--user-agent", "-w", "--write-out", "--retry", "--retry-delay",
+})
+_PWSH_HTTP_FORBIDDEN_FLAGS = frozenset({
+    "-outfile", "-o", "-infile", "-body", "-form", "-proxy", "-proxycredential",
+    "-credential", "-sessionvariable", "-websession", "-certificate", "-certificatethumbprint",
+})
+_PWSH_HTTP_VALUE_FLAGS = frozenset({
+    "-method", "-m", "-timeoutsec", "-headers", "-useragent", "-contenttype", "-maximumredirection",
+})
+_TMP_DELETE_CMDS = frozenset({"rm", "del", "erase", "remove-item", "ri", "rmdir", "rd"})
+_TMP_DELETE_UNSAFE_CHARS = ("*", "?", "[", "]", "$", "`", "%", "~")
+_TMP_DELETE_SWITCHES = frozenset({
+    "-f", "-v", "-i", "-r", "-R", "-rf", "-fr", "-rv", "-vr", "-fv", "-vf", "-rfv", "-frv",
+    "--force", "--recursive", "--verbose", "--interactive",
+    "-force", "-recurse", "-verbose", "-whatif", "-confirm",
+    "/f", "/q", "/s",
+})
+_TMP_DELETE_VALUE_FLAGS = frozenset({"-erroraction", "-ea", "-warningaction", "-wa"})
+_TMP_DELETE_PATH_FLAGS = frozenset({"-path", "-literalpath"})
+
+
+def _split_critical_segments(command: str, *, is_pwsh: bool) -> list[str] | None:
+    """Split a command into segments for critical checks while respecting quotes and here-strings.
+
+    Returns ``None`` on unbalanced quotes or unclosed here-strings so callers can
+    fail closed to the raw regex splitter.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    here_quote: str | None = None
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if here_quote is not None:
+            # PowerShell here-string ends with quote + @ at the start of a line.
+            if ch in ("\r", "\n"):
+                buf.append(ch)
+                i += 1
+                while i < n and command[i] in ("\r", "\n"):
+                    buf.append(command[i])
+                    i += 1
+                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
+                    buf.append(here_quote)
+                    buf.append("@")
+                    i += 2
+                    here_quote = None
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            # Detect PowerShell here-string start: @' or @" followed by newline
+            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
+                j = i + 2
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                if j < n and command[j] in ("\r", "\n"):
+                    here_quote = command[i + 1]
+                    buf.append(command[i : j + 1])
+                    i = j + 1
+                    continue
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == "\\" and not is_pwsh and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if in_single:
+            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            buf.append(ch)
+            i += 1
+            continue
+
+        # in_double
+        if not is_pwsh and ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
+            buf.append('""')
+            i += 2
+            continue
+        if ch == '"':
+            in_double = False
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double or here_quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _is_loopback_http_url(raw: str) -> bool:
+    candidate = raw.strip().strip('"').strip("'")
+    if not candidate or "@" in candidate or "\\" in candidate:
+        return False
+    if any(ch in candidate for ch in ("$", "`", "%")):
+        return False
+    parsed = urlsplit(candidate)
+    if parsed.scheme.lower() != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
+    """Allow read-only loopback HTTP probes (127.0.0.1 / localhost) as high_risk instead of critical."""
+    if cmd not in _LOOPBACK_HTTP_CMDS or not rest:
+        return False
+    urls: list[str] = []
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        tok = rest[idx]
+        if any(ch in tok for ch in ("$", "`", "%")):
+            return False
+        low = tok.lower()
+        if cmd == "curl":
+            is_forbidden_short = tok in {"-o", "-O", "-K", "-T", "-F", "-d", "-L", "-x", "-u", "-b", "-c", "-D"}
+            is_forbidden_long = low in _CURL_FORBIDDEN_FLAGS and low.startswith("--")
+            if is_forbidden_short or is_forbidden_long or any(
+                low.startswith(flag + "=") for flag in _CURL_FORBIDDEN_FLAGS if flag.startswith("--")
+            ):
+                return False
+            if tok.startswith("-o") and len(tok) > 2:
+                return False
+            if tok == "-X" or low == "--request" or low.startswith("--request="):
+                if "=" in low:
+                    method = low.split("=", 1)[1]
+                else:
+                    if idx + 1 >= n:
+                        return False
+                    method = rest[idx + 1].strip().strip('"').strip("'").lower()
+                    idx += 1
+                if method not in _SAFE_HTTP_METHODS:
+                    return False
+                idx += 1
+                continue
+            if tok == "-H" or low == "--header" or low.startswith("--header="):
+                hdr = low.split("=", 1)[1] if "=" in low else (rest[idx + 1].lower() if idx + 1 < n else "")
+                if "=" not in low:
+                    idx += 1
+                if "admin-token" in hdr or "authorization" in hdr:
+                    return False
+                idx += 1
+                continue
+            if tok in _CURL_VALUE_FLAGS or (low.startswith("--") and low in _CURL_VALUE_FLAGS):
+                if idx + 1 >= n:
+                    return False
+                idx += 2
+                continue
+            if low.startswith("-"):
+                idx += 1
+                continue
+            urls.append(tok)
+            idx += 1
+            continue
+
+        # PowerShell Invoke-WebRequest / Invoke-RestMethod
+        if low in _PWSH_HTTP_FORBIDDEN_FLAGS or any(
+            low.startswith(flag + ":") for flag in _PWSH_HTTP_FORBIDDEN_FLAGS
+        ):
+            return False
+        if low in ("-uri", "-url"):
+            if idx + 1 >= n:
+                return False
+            urls.append(rest[idx + 1])
+            idx += 2
+            continue
+        if low.startswith("-uri:") or low.startswith("-url:"):
+            urls.append(tok.split(":", 1)[1])
+            idx += 1
+            continue
+        if low in ("-method", "-m"):
+            if idx + 1 >= n:
+                return False
+            method = rest[idx + 1].strip().strip('"').strip("'").lower()
+            if method not in _SAFE_HTTP_METHODS:
+                return False
+            idx += 2
+            continue
+        if low in _PWSH_HTTP_VALUE_FLAGS:
+            if idx + 1 >= n:
+                return False
+            if low == "-headers":
+                return False
+            idx += 2
+            continue
+        if low.startswith("-"):
+            idx += 1
+            continue
+        urls.append(tok)
+        idx += 1
+
+    if not urls:
+        return False
+    return all(_is_loopback_http_url(u) for u in urls)
+
+
+def _is_inside_tmp_dir(resolved: Path, sandbox: Sandbox) -> bool:
+    parts_low = [p.lower() for p in resolved.parts]
+    for i, part in enumerate(parts_low):
+        # Strictly inside <workspace>/.../.ai/tmp/<target>
+        if part == ".ai" and i + 1 < len(parts_low) and parts_low[i + 1] == "tmp" and i + 2 < len(parts_low):
+            tmp_dir = Path(*resolved.parts[: i + 2])
+            try:
+                sandbox.check_write(str(tmp_dir))
+                return True
+            except SecurityError:
+                return False
+        # Strictly inside <workspace>/.../.tmp/<target>
+        if part == ".tmp" and i + 1 < len(parts_low):
+            tmp_dir = Path(*resolved.parts[: i + 1])
+            try:
+                sandbox.check_write(str(tmp_dir))
+                return True
+            except SecurityError:
+                return False
+    return False
+
+
+def _is_safe_tmp_delete(cmd: str, rest: list[str], sandbox: Sandbox, *, cwd: Path | None) -> bool:
+    """Allow deleting workspace-scoped .tmp files or entries inside .ai/tmp/ & .tmp/ as high_risk."""
+    if cmd not in _TMP_DELETE_CMDS or not rest:
+        return False
+    has_recurse = False
+    targets: list[str] = []
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        tok = rest[idx]
+        low = tok.lower()
+        if low in _TMP_DELETE_VALUE_FLAGS:
+            if idx + 1 >= n:
+                return False
+            idx += 2
+            continue
+        if low in _TMP_DELETE_PATH_FLAGS:
+            if idx + 1 >= n:
+                return False
+            targets.append(rest[idx + 1])
+            idx += 2
+            continue
+        if low in _TMP_DELETE_SWITCHES or (low.startswith("-") and "-recurse".startswith(low) and len(low) >= 2):
+            if low in {"-r", "-rf", "-fr", "-rv", "-vr", "-rfv", "-frv", "--recursive", "-recurse", "/s"} or (
+                low.startswith("-") and "-recurse".startswith(low) and len(low) >= 2
+            ):
+                has_recurse = True
+            idx += 1
+            continue
+        if low.startswith("-") or (low.startswith("/") and len(low) == 2 and low[1].isalpha()):
+            return False
+        targets.append(tok)
+        idx += 1
+
+    if not targets:
+        return False
+
+    for raw in targets:
+        cleaned = raw.strip().strip('"').strip("'")
+        if not cleaned or any(ch in cleaned for ch in _TMP_DELETE_UNSAFE_CHARS):
+            return False
+        translated = translate_msys_path(cleaned)
+        raw_path = Path(translated)
+        if not raw_path.is_absolute():
+            if cwd is None:
+                return False
+            raw_path = cwd / raw_path
+        if raw_path.is_symlink():
+            return False
+        try:
+            resolved = sandbox.check_write(str(raw_path))
+        except SecurityError:
+            return False
+
+        if _is_inside_tmp_dir(resolved, sandbox):
+            continue
+
+        # Outside .ai/tmp/ or .tmp/: only non-recursive deletion of a single .tmp / .tmp_* file
+        if has_recurse:
+            return False
+        if resolved.exists() and resolved.is_dir():
+            return False
+        name = resolved.name.lower()
+        if not ((name.endswith(".tmp") and name != ".tmp") or (name.startswith(".tmp_") and len(name) > 5)):
+            return False
+
+    return True
+
+
+def _is_critical_segment(
+    tokens: list[str],
+    *,
+    is_pwsh: bool = False,
+    sandbox: Sandbox | None = None,
+    cwd: Path | None = None,
+) -> str | None:
     if not tokens:
+        return None
+    # Skip pure variable / hashtable key assignments (e.g. "Cmd = $p.CommandLine")
+    if len(tokens) >= 2 and tokens[1] == "=":
         return None
     # Unwrap simple wrappers like & or .
     idx = 0
@@ -401,6 +749,10 @@ def _is_critical_segment(tokens: list[str]) -> str | None:
         return None
     cmd = _strip_exe(tokens[idx])
     rest = tokens[idx + 1 :]
+    if cmd in _LOOPBACK_HTTP_CMDS and _is_safe_loopback_http(cmd, rest, is_pwsh=is_pwsh):
+        return None
+    if sandbox is not None and cmd in _TMP_DELETE_CMDS and _is_safe_tmp_delete(cmd, rest, sandbox, cwd=cwd):
+        return None
     if cmd in _CRITICAL_BASH_CMDS or cmd in _CRITICAL_PWSH_CMDS:
         return f"极高危命令 ({cmd})，需要 PIN 确认"
     if cmd in {"python", "python3", "py"} and any(a in {"-c", "-m"} and a == "-c" for a in rest):
@@ -443,7 +795,7 @@ def classify_command(
             if all_readonly:
                 return "read_only", "无副作用只读命令自动放行"
 
-    # 2. Critical (PIN-protected) check across ALL separators (;, \n, \r, &, |, parens)
+    # 2. Critical (PIN-protected) check across ALL unquoted separators (;, \n, \r, &, |, (), {})
     lowered = text.lower()
     if any(
         marker in lowered
@@ -451,15 +803,17 @@ def classify_command(
     ):
         return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
 
-    for raw_seg in _ALL_SEPARATOR_RE.split(text):
-        seg = raw_seg.strip()
-        if not seg:
-            continue
+    crit_segments = _split_critical_segments(text, is_pwsh=is_pwsh)
+    if crit_segments is None:
+        # Unbalanced quotes or unclosed here-string: fail closed to raw regex splitting
+        crit_segments = [s.strip() for s in _ALL_SEPARATOR_RE.split(text) if s.strip()]
+
+    for seg in crit_segments:
         try:
             tokens = shlex.split(seg, posix=(not is_pwsh))
         except ValueError:
             tokens = seg.split()
-        reason = _is_critical_segment(tokens)
+        reason = _is_critical_segment(tokens, is_pwsh=is_pwsh, sandbox=sandbox, cwd=cwd)
         if reason is not None:
             return "critical", reason
 

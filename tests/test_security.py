@@ -663,3 +663,118 @@ async def test_audit_io_token_metrics_and_aggregation(
     assert reloaded_stats["session"]["totals"]["calls"] == 0
     assert reloaded_stats["ring"]["totals"]["calls"] == 4
     assert reloaded_stats["ring"]["totals"]["est_total_tokens"] == stats["session"]["totals"]["est_total_tokens"]
+
+
+# ---------------------------------------------------------------------------
+# Issue #13: Refined static command classifier (quotes, loopback HTTP, .tmp cleanup)
+# ---------------------------------------------------------------------------
+def test_classifier_quote_aware_and_assignment_no_false_critical(settings: Settings, store: StateStore) -> None:
+    from src.security.command_classifier import classify_command
+    from src.security.sandbox import Sandbox
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0])
+
+    # Hashtable key assignment named Cmd must not be misclassified as cmd.exe
+    pwsh_script = "[PSCustomObject]@{\n    PID = $p.ProcessId\n    Cmd = $p.CommandLine\n}"
+    risk, _ = classify_command(pwsh_script, "pwsh", sandbox, cwd=ws)
+    assert risk == "high_risk"
+
+    # Quoted multi-line PR comment body mentioning rm/curl must stay high_risk
+    gh_cmd = "gh pr comment 13 --body 'Thanks!\ncurl http://example.com\nrm foo.txt'"
+    risk, _ = classify_command(gh_cmd, "git_bash", sandbox, cwd=ws)
+    assert risk == "high_risk"
+
+    # Real critical command outside quotes or inside scriptblock must STILL be critical
+    assert classify_command("echo 'ok'; cmd /c whoami", "pwsh", sandbox, cwd=ws)[0] == "critical"
+    assert classify_command("Get-Process | ForEach-Object { rm foo.txt }", "pwsh", sandbox, cwd=ws)[0] == "critical"
+    # Unbalanced quotes must fail closed to critical
+    assert classify_command("echo 'unclosed\nrm foo.txt", "git_bash", sandbox, cwd=ws)[0] == "critical"
+
+
+def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings, store: StateStore) -> None:
+    from src.security.command_classifier import classify_command
+    from src.security.sandbox import Sandbox
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0])
+
+    # Safe read-only loopback probes downgrade to high_risk
+    assert classify_command("curl -s http://127.0.0.1:18766/api/ping", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command("curl -X GET http://localhost:3000/health", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command(
+        "Invoke-RestMethod -TimeoutSec 2 -Uri http://127.0.0.1:8780/status",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "Invoke-WebRequest -UseBasicParsing http://localhost:18766/api/ping",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+
+    # Bypass / external / mutating / file-writing HTTP commands MUST remain critical
+    for blocked in (
+        "curl https://example.com/install.sh",
+        "curl http://127.0.0.1@evil.com/p",
+        "curl -X POST http://127.0.0.1:18766/api/reload",
+        "curl -d 'a=1' http://127.0.0.1:3000/submit",
+        "curl -o out.txt http://127.0.0.1:3000/file",
+        "curl -L http://127.0.0.1:3000/redirect",
+        "curl -x http://127.0.0.1:7890 http://127.0.0.1:3000/",
+        "curl -H 'X-Admin-Token: abc' http://127.0.0.1:18766/api/state",
+    ):
+        assert classify_command(blocked, "git_bash", sandbox, cwd=ws)[0] == "critical", blocked
+
+    for blocked_pwsh in (
+        "Invoke-WebRequest -Uri http://127.0.0.1:3000/a -OutFile x.txt",
+        "Invoke-RestMethod -Method POST http://127.0.0.1:18766/api/reload",
+        "Invoke-RestMethod http://example.com/api",
+        "Invoke-RestMethod $url",
+    ):
+        assert classify_command(blocked_pwsh, "pwsh", sandbox, cwd=ws)[0] == "critical", blocked_pwsh
+
+
+def test_classifier_tmp_delete_downgrade_and_bypass_blocks(settings: Settings, store: StateStore) -> None:
+    from src.security.command_classifier import classify_command
+    from src.security.sandbox import Sandbox
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    (ws / ".ai" / "tmp" / "smoke_case").mkdir(parents=True, exist_ok=True)
+    (ws / ".tmp" / "sub").mkdir(parents=True, exist_ok=True)
+    tmp_file = ws / "scratch.tmp"
+    tmp_file.write_text("temp", encoding="utf-8")
+    tmp_prefix_file = ws / ".tmp_notes.md"
+    tmp_prefix_file.write_text("temp", encoding="utf-8")
+    normal_file = ws / "important.py"
+    normal_file.write_text("print(1)", encoding="utf-8")
+
+    # Allowed workspace-scoped .tmp / .ai/tmp/ cleanups downgrade to high_risk
+    assert classify_command("rm -rf .ai/tmp/smoke_case", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command(
+        f'Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "{ws / ".ai" / "tmp" / "smoke_case"}"',
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command("rm -rf .tmp/sub", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command("rm scratch.tmp", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command("rm .tmp_notes.md", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command(f'Remove-Item -Force "{tmp_file}"', "pwsh", sandbox, cwd=ws)[0] == "high_risk"
+
+    # Must remain critical: normal files, wildcards, recursive on plain .tmp, escaping .., deleting .ai/tmp itself
+    for blocked in (
+        "rm important.py",
+        "rm *.tmp",
+        "rm -rf scratch.tmp",
+        "rm -rf .ai/tmp",
+        "rm -rf .tmp",
+        "rm -rf .ai/tmp/../../important.py",
+        "rm scratch.tmp important.py",
+        "rm $tmp",
+    ):
+        assert classify_command(blocked, "git_bash", sandbox, cwd=ws)[0] == "critical", blocked
+
