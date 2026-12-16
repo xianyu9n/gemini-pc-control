@@ -40,6 +40,12 @@ logger = logging.getLogger("src.desktop")
 
 LOG_FILENAME = "desktop.log"
 WINDOW_TITLE = "Gemini PC Control"
+HEADLESS_STOP_FILENAME = "headless.stop"
+
+
+def headless_stop_file(settings: Settings) -> Path:
+    """Path of the local sentinel file used by ``stop.bat`` to shut down headless runs."""
+    return settings.data_dir.parent / ".runtime" / HEADLESS_STOP_FILENAME
 
 # ---------------------------------------------------------------------------
 # Thread-safe window focus (Win32)
@@ -180,6 +186,7 @@ class DesktopRuntime:
         hot_reload: bool = True,
         watch_sources: bool = False,
         log_level: str = "info",
+        stop_file: Path | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
@@ -188,6 +195,7 @@ class DesktopRuntime:
         self.use_supervisor = bool(hot_reload and not is_frozen())
         self.watch_sources = bool(watch_sources and self.use_supervisor)
         self.log_level = log_level
+        self.stop_file = stop_file
         self.window: Any = None
         self.thread: threading.Thread | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -247,10 +255,36 @@ class DesktopRuntime:
         if self.auto_stop_seconds > 0:
             logger.info("联调模式：%.0f 秒后自动停止", self.auto_stop_seconds)
             self.loop.call_later(self.auto_stop_seconds, self.stop_event.set)
+        stop_watcher: asyncio.Task[None] | None = None
+        if self.stop_file is not None:
+            try:
+                self.stop_file.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("清理旧停止哨兵文件失败: %s", self.stop_file, exc_info=True)
+            stop_watcher = asyncio.create_task(self._watch_stop_file(self.stop_file))
         try:
             await self.stop_event.wait()
         finally:
+            if stop_watcher is not None:
+                stop_watcher.cancel()
+                try:
+                    await stop_watcher
+                except asyncio.CancelledError:
+                    pass
+            if self.stop_file is not None:
+                try:
+                    self.stop_file.unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("删除停止哨兵文件失败: %s", self.stop_file, exc_info=True)
             await self.shutdown()
+
+    async def _watch_stop_file(self, stop_file: Path, interval: float = 0.4) -> None:
+        while self.stop_event is not None and not self.stop_event.is_set():
+            if stop_file.exists():
+                logger.info("检测到停止信号文件 %s，开始优雅退出", stop_file)
+                self.stop_event.set()
+                return
+            await asyncio.sleep(interval)
 
     async def shutdown(self) -> None:
         if self.service is not None:
@@ -356,6 +390,7 @@ def _headless(
         hot_reload=hot_reload,
         watch_sources=watch_sources,
         log_level=log_level,
+        stop_file=headless_stop_file(settings),
     )
 
     def _stop(*_: object) -> None:

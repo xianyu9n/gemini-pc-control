@@ -444,3 +444,58 @@ async def test_audit_token_stats_endpoint(desktop: DesktopEnv) -> None:
     assert "read_file" in by_tool
     assert len(data["recent"]) >= 2
 
+
+async def test_headless_stop_file_triggers_graceful_shutdown(tmp_path: Path) -> None:
+    import socket
+
+    from src.main_desktop import DesktopRuntime, headless_stop_file
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    settings = Settings(
+        data_dir=data_dir,
+        log_dir=tmp_path / "logs",
+        public_port=_free_port(),
+        admin_port=_free_port(),
+        tunnel_provider="none",
+        default_workspaces=[str(tmp_path)],
+    )
+    store = StateStore.create(data_dir / "state.json", [str(tmp_path)])
+    stop_file = headless_stop_file(settings)
+    assert stop_file == tmp_path / ".runtime" / "headless.stop"
+
+    # Pre-existing stale stop file must be cleaned on startup rather than stopping immediately.
+    stop_file.parent.mkdir(parents=True, exist_ok=True)
+    stop_file.write_text("stale", encoding="utf-8")
+
+    runtime = DesktopRuntime(
+        settings,
+        store,
+        start_tunnel=False,
+        hot_reload=False,
+        stop_file=stop_file,
+    )
+    run_task = asyncio.create_task(runtime.run())
+    try:
+        # Wait briefly so startup clears the stale stop file and starts watching.
+        for _ in range(30):
+            if runtime.stop_event is not None and not stop_file.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert not run_task.done()
+        assert not stop_file.exists()
+
+        stop_file.write_text("stop", encoding="utf-8")
+        await asyncio.wait_for(run_task, timeout=5.0)
+        assert not stop_file.exists()
+    finally:
+        if not run_task.done():
+            runtime.request_stop()
+            await asyncio.wait_for(run_task, timeout=5.0)
+
+

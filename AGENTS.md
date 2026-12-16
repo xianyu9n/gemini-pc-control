@@ -10,7 +10,8 @@
   - Health Check: `/api/ping`
 - **启动与热重载**:
   - `start.bat`: 启动桌面壳并开启 `--watch` 蓝绿热重载；保存 `src/` 下的代码会自动触发切流，通常无需手动重启。
-  - `stop.bat`: 停止服务（仅在修改启动逻辑或依赖时使用）。
+  - `start_headless.bat`: 以无头后端模式（`--headless --watch`，不拉起 WebView2 窗口）后台启动，保留蓝绿热重载与 `/ui` 浏览器面板。
+  - `stop.bat`: 干净停止服务与公网隧道（同时兼容桌面窗口与无头模式；仅在修改启动逻辑或依赖时使用）。
 - **运行日志**:
   - 主日志: `logs/desktop.log`
   - 标准输出日志: `logs/desktop_stdio.log`
