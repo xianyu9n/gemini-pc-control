@@ -6,7 +6,10 @@ get_system_status, take_screenshot.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import io
+import json
 import platform
 import socket
 import time
@@ -15,11 +18,12 @@ from typing import Any
 import psutil
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from .common import ToolDeps
 
 _cpu_primed = False
+MAX_SCREENSHOT_INLINE_BASE64_BYTES = 2 * 1024 * 1024
 
 
 def _process_table() -> tuple[list[dict[str, Any]], int]:
@@ -96,7 +100,7 @@ def get_system_status(deps: ToolDeps) -> dict[str, Any]:
     }
 
 
-def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Image:
+def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, quality: int = 75) -> list[Any]:
     try:
         import mss
         from PIL import Image as PILImage
@@ -116,7 +120,27 @@ def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, qua
         image = image.resize((max_width, max(1, int(image.height * ratio))), PILImage.Resampling.LANCZOS)
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality, optimize=True)
-    return Image(data=buffer.getvalue(), format="jpeg")
+    jpeg_bytes = buffer.getvalue()
+    meta: dict[str, Any] = {
+        "mime_type": "image/jpeg",
+        "format": "jpeg",
+        "monitor": monitor,
+        "width": image.width,
+        "height": image.height,
+        "bytes": len(jpeg_bytes),
+        "sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
+    }
+    if len(jpeg_bytes) <= MAX_SCREENSHOT_INLINE_BASE64_BYTES:
+        meta["base64"] = base64.b64encode(jpeg_bytes).decode("ascii")
+        meta["truncated"] = False
+    else:
+        meta["base64"] = None
+        meta["truncated"] = True
+        meta["note"] = "截图超过 2MB 文本内联上限，请调小 max_width 或 quality 后重试"
+    return [
+        Image(data=jpeg_bytes, format="jpeg"),
+        TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -150,8 +174,8 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_take_screenshot(monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Image | dict:
-        """截屏并压缩为 JPEG 返回（隐私敏感，可在面板单独关闭）。"""
+    async def tool_take_screenshot(monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Any:
+        """截屏并压缩为 JPEG 返回（同时返回原生 Image 与 Base64 JSON 文本兜底；隐私敏感，可在面板单独关闭）。"""
         arguments = {"monitor": monitor, "max_width": max_width, "quality": quality}
         return await deps.guard.run(
             "take_screenshot", arguments, "critical",

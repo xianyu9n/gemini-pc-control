@@ -345,12 +345,46 @@ async def test_read_binary_chunks_reassemble_with_sha256(mcp: McpEnv) -> None:
 async def test_read_image_returns_native_image(mcp: McpEnv) -> None:
     target = mcp.workspace / "pixel.png"
     PILImage.new("RGB", (8, 8), (200, 30, 30)).save(target)
+    raw_bytes = target.read_bytes()
     result = await call_tool(mcp, "read_binary_file", {"path": str(target)})
     assert result["isError"] is False
     blocks = result["content"]
     assert blocks[0]["type"] == "image"
     assert blocks[0]["mimeType"] == "image/png"
-    assert base64.b64decode(blocks[0]["data"]) == target.read_bytes()
+    assert base64.b64decode(blocks[0]["data"]) == raw_bytes
+    assert blocks[1]["type"] == "text"
+    meta = json.loads(blocks[1]["text"])
+    assert meta["mime_type"] == "image/png"
+    assert meta["total_bytes"] == len(raw_bytes)
+    assert meta["is_last"] is True
+    assert meta["next_chunk_index"] is None
+    assert meta["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+    assert base64.b64decode(meta["base64"]) == raw_bytes
+
+
+async def test_read_large_image_supports_chunked_text_fallback(mcp: McpEnv) -> None:
+    target = mcp.workspace / "large.png"
+    noise = secrets.token_bytes(64 * 64 * 3)
+    PILImage.frombytes("RGB", (64, 64), noise).save(target, format="PNG")
+    raw_bytes = target.read_bytes()
+    assert len(raw_bytes) > 2048
+    first_res = await call_tool(
+        mcp, "read_binary_file", {"path": str(target), "chunk_index": 0, "chunk_size": 2048}
+    )
+    assert first_res["isError"] is False
+    blocks = first_res["content"]
+    assert blocks[0]["type"] == "image"
+    meta = json.loads(blocks[1]["text"])
+    assert meta["total_chunks"] > 1
+    assert meta["is_last"] is False
+    assert meta["next_chunk_index"] == 1
+    collected = bytearray(base64.b64decode(meta["base64"]))
+    for index in range(1, meta["total_chunks"]):
+        chunk = json.loads(text_of(await call_tool(
+            mcp, "read_binary_file", {"path": str(target), "chunk_index": index, "chunk_size": 2048}
+        )))
+        collected.extend(base64.b64decode(chunk["base64"]))
+    assert bytes(collected) == raw_bytes
 
 
 async def test_write_binary_chunks_with_sha_verification(mcp: McpEnv) -> None:
@@ -545,6 +579,16 @@ async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
     image = PILImage.open(io.BytesIO(raw))
     assert image.format == "JPEG"
     assert image.width <= 800
+    text_block = result["content"][1]
+    assert text_block["type"] == "text"
+    meta = json.loads(text_block["text"])
+    assert meta["mime_type"] == "image/jpeg"
+    assert meta["width"] == image.width
+    assert meta["height"] == image.height
+    assert meta["bytes"] == len(raw)
+    assert meta["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert meta["truncated"] is False
+    assert base64.b64decode(meta["base64"]) == raw
 
 
 # ---------------------------------------------------------------------------

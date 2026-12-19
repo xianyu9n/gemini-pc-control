@@ -53,6 +53,23 @@ def measure_payload(payload: Any) -> tuple[int, int, int]:
     if isinstance(raw_data, (bytes, bytearray)) and not isinstance(payload, Mapping):
         size = len(raw_data)
         return size, 0, max(1, math.ceil(size / 4)) if size else 0
+    # Handle mixed MCP content block lists such as [Image(...), TextContent(...)].
+    if isinstance(payload, (list, tuple)) and payload and any(
+        (isinstance(getattr(item, "data", None), (bytes, bytearray)) and not isinstance(item, Mapping))
+        or (isinstance(getattr(item, "text", None), str) and not isinstance(item, Mapping))
+        for item in payload
+    ):
+        total_b = total_c = total_t = 0
+        for item in payload:
+            raw_text = getattr(item, "text", None)
+            if isinstance(raw_text, str) and not isinstance(item, Mapping):
+                b, c, t = measure_payload(raw_text)
+            else:
+                b, c, t = measure_payload(item)
+            total_b += b
+            total_c += c
+            total_t += t
+        return total_b, total_c, total_t
     try:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
     except Exception:  # pragma: no cover - defensive fallback for exotic objects

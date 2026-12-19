@@ -15,6 +15,7 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import json
 import math
 import os
 import secrets
@@ -26,7 +27,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..security.command_guard import validate_public_url
 from ..security.sandbox import is_critical_write_target, is_within
@@ -72,24 +73,42 @@ def read_binary_file(
     path: str,
     chunk_index: int = 0,
     chunk_size: int = 524288,
-) -> Image | dict[str, Any]:
+) -> list[Any] | dict[str, Any]:
     target = deps.sandbox.check_read(path)
     if not target.exists() or not target.is_file():
         raise ToolError("文件不存在: " + str(target))
     chunk_size = max(1024, min(int(chunk_size), 5 * 1024 * 1024))
     total_bytes = target.stat().st_size
-    suffix = target.suffix.lower()
-    if suffix in IMAGE_FORMATS:
-        if total_bytes > MAX_IMAGE_BYTES:
-            raise ToolError("图片超过 20MB，请改用分片 Base64 读取")
-        return Image(data=target.read_bytes(), format=IMAGE_FORMATS[suffix])
-
     total_chunks = max(1, math.ceil(total_bytes / chunk_size))
     chunk_index = int(chunk_index)
     if chunk_index < 0 or chunk_index >= total_chunks:
         raise ToolError(
             "chunk_index 越界: " + str(chunk_index) + "（总片数 " + str(total_chunks) + "）"
         )
+    suffix = target.suffix.lower()
+    if suffix in IMAGE_FORMATS and chunk_index == 0:
+        if total_bytes > MAX_IMAGE_BYTES:
+            raise ToolError("图片超过 20MB，请改用分片 Base64 读取")
+        raw_bytes = target.read_bytes()
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        first_chunk = raw_bytes[:chunk_size]
+        meta = {
+            "path": str(target),
+            "mime_type": f"image/{IMAGE_FORMATS[suffix]}",
+            "chunk_index": 0,
+            "chunk_size": chunk_size,
+            "total_chunks": total_chunks,
+            "total_bytes": total_bytes,
+            "is_last": total_chunks <= 1,
+            "next_chunk_index": None if total_chunks <= 1 else 1,
+            "sha256": sha256,
+            "base64": base64.b64encode(first_chunk).decode("ascii"),
+        }
+        return [
+            Image(data=raw_bytes, format=IMAGE_FORMATS[suffix]),
+            TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+        ]
+
     start = chunk_index * chunk_size
     with open(target, "rb") as handle:
         handle.seek(start)
@@ -295,8 +314,8 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_read_binary_file(path: str, chunk_index: int = 0, chunk_size: int = 524288) -> Image | dict:
-        """读取图片返回原生 Image；其他二进制返回 Base64 分片与整文件 sha256。"""
+    async def tool_read_binary_file(path: str, chunk_index: int = 0, chunk_size: int = 524288) -> Any:
+        """读取图片同时返回原生 Image 与 Base64 JSON 文本兜底（支持 chunk_index 续传大图）；其他二进制返回 Base64 分片与整文件 sha256。"""
         arguments = {"path": path, "chunk_index": chunk_index, "chunk_size": chunk_size}
         return await deps.guard.run(
             "read_binary_file", arguments, "read_only",

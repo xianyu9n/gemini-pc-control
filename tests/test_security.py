@@ -590,9 +590,17 @@ async def test_audit_io_token_metrics_and_aggregation(
         def __init__(self, data: bytes) -> None:
             self.data = data
 
+    class _FakeText:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
     assert measure_payload(None) == (0, 0, 0)
     assert measure_payload(b"abcd" * 10) == (40, 0, 10)
     assert measure_payload(_FakeImage(b"x" * 100)) == (100, 0, 25)
+    mixed_b, mixed_c, mixed_t = measure_payload([_FakeImage(b"x" * 100), _FakeText('{"ok":true}')])
+    assert mixed_b == 100 + len('{"ok":true}')
+    assert mixed_c == len('{"ok":true}')
+    assert mixed_t == 25 + estimate_tokens('{"ok":true}')
 
     # 3. ToolGuard records I/O metrics on success and failure without leaking secrets
     ws = Path(settings.default_workspaces[0]).resolve()
