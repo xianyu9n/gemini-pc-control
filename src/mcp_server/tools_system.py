@@ -20,6 +20,7 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 
+from ..security.gate import Risk, _current_client
 from .common import ToolDeps
 
 _cpu_primed = False
@@ -175,10 +176,29 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         ),
     )
     async def tool_take_screenshot(monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Any:
-        """截屏并压缩为 JPEG 返回（同时返回原生 Image 与 Base64 JSON 文本兜底；隐私敏感，可在面板单独关闭）。"""
+        """截屏并压缩为 JPEG 返回（同时返回原生 Image 与 Base64 JSON 文本兜底；隐私敏感，无有效 screen_capture 租约时需 PIN，可在面板单独关闭）。"""
         arguments = {"monitor": monitor, "max_width": max_width, "quality": quality}
+
+        def _risk_fn() -> tuple[Risk, str]:
+            client_id, _ = _current_client()
+            lease = deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=False)
+            if lease is not None:
+                return ("high_risk", f"已匹配有效截屏租约 {lease.lease_id}")
+            return (
+                "critical",
+                "截屏属于隐私敏感操作，无有效截屏租约需验证审批 PIN（确认或签发租约前请先关闭带有敏感信息的页面）",
+            )
+
+        async def _capture() -> list[Any]:
+            client_id, _ = _current_client()
+            deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=True)
+            return await asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality)
+
         return await deps.guard.run(
-            "take_screenshot", arguments, "critical",
-            lambda: asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality),
+            "take_screenshot",
+            arguments,
+            "critical",
+            _capture,
+            dynamic_risk_fn=_risk_fn,
         )
 

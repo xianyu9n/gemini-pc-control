@@ -29,6 +29,7 @@ VALID_LEASE_CAPABILITIES = frozenset({
     "workspace_script",
     "dev_commands",
     "background_tasks",
+    "screen_capture",
     "all_high_risk",
 })
 
@@ -36,6 +37,7 @@ _WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_binary_file"})
 _CODEMODE_TOOLS = frozenset({"run_workspace_script"})
 _SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command"})
 _TASK_TOOLS = frozenset({"start_background_task", "stop_background_task"})
+_SCREEN_TOOLS = frozenset({"take_screenshot"})
 
 
 @dataclass
@@ -111,9 +113,12 @@ class ScopedLease:
     ) -> bool:
         if not self.is_active(now):
             return False
-        if self.client_id and client_id and self.client_id != client_id:
+        if self.client_id and self.client_id != client_id:
             return False
-        if "all_high_risk" not in self.capabilities:
+        if tool in _SCREEN_TOOLS:
+            if "screen_capture" not in self.capabilities:
+                return False
+        elif "all_high_risk" not in self.capabilities:
             if tool in _WRITE_TOOLS and "workspace_write" not in self.capabilities:
                 return False
             elif tool in _CODEMODE_TOOLS and "workspace_script" not in self.capabilities:
@@ -185,10 +190,12 @@ class ScopedLease:
             if not lease_id:
                 return None
             workspaces = tuple(str(w) for w in (data.get("workspaces") or []) if str(w).strip())
-            raw_caps = data.get("capabilities") or []
-            capabilities = frozenset(c for c in raw_caps if c in VALID_LEASE_CAPABILITIES)
-            if not capabilities:
-                capabilities = frozenset({"all_high_risk"})
+            raw_caps = data.get("capabilities")
+            if not isinstance(raw_caps, (list, tuple, set, frozenset)) or not raw_caps:
+                return None
+            if any(not isinstance(c, str) or c not in VALID_LEASE_CAPABILITIES for c in raw_caps):
+                return None
+            capabilities = frozenset(raw_caps)
             command_prefixes = frozenset(
                 str(c).strip().lower() for c in (data.get("command_prefixes") or []) if str(c).strip()
             )
@@ -450,7 +457,10 @@ class ApprovalQueue:
         now = time.time()
         self._prune_leases(now)
         clamped = max(1, min(int(minutes), 60))
-        norm_caps = frozenset(c for c in capabilities if c in VALID_LEASE_CAPABILITIES) or frozenset({"all_high_risk"})
+        raw_caps = list(capabilities)
+        if not raw_caps or any(c not in VALID_LEASE_CAPABILITIES for c in raw_caps):
+            raise ValueError("capabilities 不能为空且必须全部有效")
+        norm_caps = frozenset(raw_caps)
         norm_ws = tuple(str(Path(os.path.realpath(os.path.expanduser(str(w))))) for w in workspaces if str(w).strip())
         norm_cmds = frozenset(str(c).strip().lower() for c in command_prefixes if str(c).strip())
         lease = ScopedLease(
@@ -481,15 +491,17 @@ class ApprovalQueue:
         *,
         client_id: str | None = None,
         now: float | None = None,
+        touch: bool = True,
     ) -> ScopedLease | None:
         now = time.time() if now is None else now
         self._prune_leases(now)
         for lease in self._leases.values():
             if lease.matches(tool, arguments, client_id=client_id, now=now):
-                prev_used = lease.last_used_at
-                lease.touch(now)
-                if (now - prev_used) >= 5.0:
-                    self._persist_leases()
+                if touch:
+                    prev_used = lease.last_used_at
+                    lease.touch(now)
+                    if (now - prev_used) >= 5.0:
+                        self._persist_leases()
                 return lease
         return None
 

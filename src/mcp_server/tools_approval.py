@@ -77,7 +77,7 @@ async def confirm_pending_action(
     if proposal is None:
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
 
-    if proposal.client_id and client_id and proposal.client_id != client_id:
+    if proposal.client_id and proposal.client_id != client_id:
         raise ToolError("无权确认其他客户端发起的待确认提案")
 
     if not approved:
@@ -95,7 +95,8 @@ async def confirm_pending_action(
         )
         return {"status": "rejected", "approval_id": approval_id, "tool": proposal.tool}
 
-    needs_pin = proposal.requires_pin or allow_session_minutes > 0
+    clamped_minutes = max(1, min(int(allow_session_minutes), 60)) if allow_session_minutes > 0 else 0
+    needs_pin = proposal.requires_pin or clamped_minutes > 0
     if needs_pin:
         _verify_pin(
             deps,
@@ -125,14 +126,23 @@ async def confirm_pending_action(
         raise ToolError("待确认提案不存在或已过期: " + approval_id)
 
     granted_lease_id: str | None = None
-    if allow_session_minutes > 0:
-        lease = deps.approvals.grant_scoped_lease(
-            minutes=allow_session_minutes,
-            workspaces=latest.get("workspaces") or [],
-            capabilities=("all_high_risk",),
-            client_id=client_id,
-            summary=f"对话内 PIN 授权 {allow_session_minutes} 分钟常规工作区租约",
-        )
+    if clamped_minutes > 0:
+        if popped.tool == "take_screenshot":
+            lease = deps.approvals.grant_scoped_lease(
+                minutes=clamped_minutes,
+                workspaces=(),
+                capabilities=("screen_capture",),
+                client_id=client_id,
+                summary=f"对话内 PIN 授权 {clamped_minutes} 分钟截屏租约",
+            )
+        else:
+            lease = deps.approvals.grant_scoped_lease(
+                minutes=clamped_minutes,
+                workspaces=latest.get("workspaces") or [],
+                capabilities=("all_high_risk",),
+                client_id=client_id,
+                summary=f"对话内 PIN 授权 {clamped_minutes} 分钟常规工作区租约",
+            )
         granted_lease_id = lease.lease_id
 
     deps.audit.approval(
@@ -147,7 +157,7 @@ async def confirm_pending_action(
         detail={
             "approval_id": approval_id,
             "requires_pin": needs_pin,
-            "allow_session_minutes": allow_session_minutes if allow_session_minutes > 0 else None,
+            "allow_session_minutes": clamped_minutes if clamped_minutes > 0 else None,
             "lease_id": granted_lease_id,
         },
     )
@@ -232,17 +242,23 @@ async def request_work_lease(
         raise ToolError("Emergency stop is active")
 
     clamped_minutes = max(1, min(int(minutes), 60))
+    raw_caps = capabilities if capabilities is not None else ["workspace_write", "dev_commands"]
+    if not raw_caps:
+        raise ToolError("capabilities 不能为空，可选: " + ", ".join(sorted(VALID_LEASE_CAPABILITIES)))
+    unknown_caps = [c for c in raw_caps if c not in VALID_LEASE_CAPABILITIES]
+    if unknown_caps:
+        raise ToolError(
+            "capabilities 包含无效项: " + ", ".join(unknown_caps)
+            + "；可选: " + ", ".join(sorted(VALID_LEASE_CAPABILITIES))
+        )
+    valid_caps = list(dict.fromkeys(raw_caps))
+
     target_workspaces: list[str] = []
     if workspace:
         resolved = deps.sandbox.check_write(workspace)
         target_workspaces = [str(resolved)]
-    else:
+    elif set(valid_caps) != {"screen_capture"}:
         target_workspaces = list(snapshot.get("workspaces") or [])
-
-    raw_caps = capabilities or ["workspace_write", "dev_commands"]
-    valid_caps = [c for c in raw_caps if c in VALID_LEASE_CAPABILITIES]
-    if not valid_caps:
-        raise ToolError("capabilities 无效，可选: " + ", ".join(sorted(VALID_LEASE_CAPABILITIES)))
 
     prefixes = [p.strip().lower() for p in (command_prefixes or []) if p and p.strip()]
     lease_summary = summary or f"申请 {clamped_minutes} 分钟工作区开发租约"
@@ -299,7 +315,7 @@ async def request_work_lease(
         "reason": proposal.reason,
         "expires_in_sec": int(max(1, proposal.expires_at - time.time())),
         "arguments_preview": proposal.preview_arguments,
-        "instruction": "请优先向用户展示 action_summary 与权限范围，请用户回复 1 次审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 签发租约；极高危操作仍始终需 PIN。",
+        "instruction": "请先提醒用户关闭带有敏感信息的页面，再展示 action_summary 与权限范围；请用户回复 1 次审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 签发租约；极高危操作仍始终需 PIN。",
     }
 
 
@@ -346,7 +362,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         command_prefixes: list[str] | None = None,
         summary: str = "",
     ) -> dict[str, Any]:
-        """多步骤任务开始前一次性申请限定工作区与能力的免确认租约（需 1 次 PIN 批准，极高危操作仍始终需 PIN）。capabilities 可选值：workspace_write、workspace_script、dev_commands、background_tasks、all_high_risk。"""
+        """多步骤任务开始前一次性申请限定工作区与能力的免确认租约（需 1 次 PIN 批准，极高危操作仍始终需 PIN）。capabilities 可选值：workspace_write、workspace_script、dev_commands、background_tasks、screen_capture、all_high_risk；screen_capture 独立于 all_high_risk。"""
         return await request_work_lease(
             deps,
             workspace=workspace,

@@ -198,6 +198,8 @@ class ToolGuard:
             raise ToolError(message) from exc
 
         detail = _build_tool_call_detail(arguments, value, workspaces)
+        if approval_reason == "auto_guarded" and risk_reason.startswith("已匹配有效截屏租约 "):
+            detail["lease_id"] = risk_reason.split()[-1]
         self.audit.tool_call(
             tool=tool,
             ok=True,
@@ -255,6 +257,12 @@ class ToolGuard:
             "此操作属于极高危级别，请优先向用户展示 action_summary 及核心参数（目标路径/完整命令/风险原因），"
             "请用户回复审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 执行。"
         )
+        if tool == "take_screenshot" and requires_pin:
+            instruction = (
+                "此操作属于隐私敏感截屏，请先提醒用户关闭带有敏感信息的页面，并展示 action_summary 与风险原因；"
+                "请用户回复审批 PIN 后调用 confirm_pending_action(approval_id=..., pin=...) 执行"
+                "（如需限时免重复 PIN，可同时传 allow_session_minutes=1..60 签发仅含 screen_capture 的截屏租约）。"
+            )
         if not requires_pin:
             instruction = (
                 "请先向用户展示操作摘要和复核原因，得到用户明确同意后再调用 "
