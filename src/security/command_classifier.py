@@ -766,6 +766,131 @@ def _is_critical_segment(
     return None
 
 
+_CRITICAL_MARKERS = (
+    "-encodedcommand",
+    " -enc ",
+    "| bash",
+    "| sh",
+    "| iex",
+    "invoke-expression",
+    "$(",
+    "`",
+)
+
+
+def _strip_single_quoted_literals(command: str, *, shell: str) -> str | None:
+    """Replace strictly literal single-quoted spans with ``''`` for marker scanning.
+
+    Applies to ``pwsh`` (``'...'`` with ``''`` escaping and ``@'...'@``
+    here-strings) and ``git_bash`` (POSIX ``'...'``, excluding ``$'...'`` ANSI-C
+    strings). Double-quoted strings and ``@"..."@`` here-strings remain intact
+    because shells expand ``$(...)`` / backticks inside them. Returns ``None``
+    on unbalanced quotes/here-strings or unsupported shells so callers fail
+    closed to raw substring scanning.
+    """
+    if shell not in {"pwsh", "git_bash"}:
+        return None
+    is_pwsh = shell == "pwsh"
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    here_quote: str | None = None
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if here_quote is not None:
+            if ch in ("\r", "\n"):
+                if here_quote == '"':
+                    out.append(ch)
+                i += 1
+                while i < n and command[i] in ("\r", "\n"):
+                    if here_quote == '"':
+                        out.append(command[i])
+                    i += 1
+                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
+                    out.append('"@' if here_quote == '"' else "''")
+                    i += 2
+                    here_quote = None
+                continue
+            if here_quote == '"':
+                out.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
+                j = i + 2
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                if j < n and command[j] in ("\r", "\n"):
+                    here_quote = command[i + 1]
+                    if here_quote == '"':
+                        out.append(command[i : j + 1])
+                    i = j + 1
+                    continue
+            # Bash ANSI-C string $'...' supports \' escapes: fail closed
+            if not is_pwsh and ch == "$" and i + 1 < n and command[i + 1] == "'":
+                return None
+            if is_pwsh and ch == "`" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if not is_pwsh and ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                out.append(ch)
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if in_single:
+            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                out.append("''")
+            i += 1
+            continue
+
+        # in_double: preserve contents so $(...) / backticks / markers remain visible
+        if is_pwsh and ch == "`" and i + 1 < n:
+            out.append(ch)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if not is_pwsh and ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(command[i + 1])
+            i += 2
+            continue
+        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
+            out.append('""')
+            i += 2
+            continue
+        if ch == '"':
+            in_double = False
+        out.append(ch)
+        i += 1
+
+    if in_single or in_double or here_quote is not None:
+        return None
+    return "".join(out)
+
+
 def classify_command(
     command: str,
     shell: str,
@@ -796,11 +921,9 @@ def classify_command(
                 return "read_only", "无副作用只读命令自动放行"
 
     # 2. Critical (PIN-protected) check across ALL unquoted separators (;, \n, \r, &, |, (), {})
-    lowered = text.lower()
-    if any(
-        marker in lowered
-        for marker in ("-encodedcommand", " -enc ", "| bash", "| sh", "| iex", "invoke-expression", "$(", "`")
-    ):
+    marker_scan_text = _strip_single_quoted_literals(text, shell=shell)
+    lowered = (marker_scan_text if marker_scan_text is not None else text).lower()
+    if any(marker in lowered for marker in _CRITICAL_MARKERS):
         return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
 
     crit_segments = _split_critical_segments(text, is_pwsh=is_pwsh)
