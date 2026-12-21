@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator
 import httpx
 import pytest
 
-from src.config import Settings, StateStore
+from src.config import TOOL_NAMES, Settings, StateStore
 from src.desktop.ui_routes import build_admin_routes
 from src.main_desktop import focus_existing_instance
 from src.main_server import DualPortServer
@@ -183,7 +183,7 @@ async def test_state_api_config_fields(desktop: DesktopEnv) -> None:
     payload = (await desktop.admin.get("/api/state")).json()
     assert payload["config"]["mcp_url"] == desktop.settings.mcp_url
     assert payload["config"]["tunnel_provider"] == "none"
-    assert len(payload["tools"]) == 18
+    assert payload["tools"] == list(TOOL_NAMES)
 
 
 # ---------------------------------------------------------------------------

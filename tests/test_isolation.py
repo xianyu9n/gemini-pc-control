@@ -7,7 +7,7 @@ import socket
 import httpx
 import pytest
 
-from src.config import Settings, StateStore
+from src.config import TOOL_NAMES, Settings, StateStore
 
 
 async def test_public_health_ok(public_client: httpx.AsyncClient) -> None:
@@ -73,11 +73,11 @@ async def test_admin_api_requires_token(settings: Settings, store: StateStore) -
         assert (await anon.get("/api/ping")).status_code == 200
 
 
-async def test_admin_state_lists_18_tools(admin_client: httpx.AsyncClient) -> None:
+async def test_admin_state_lists_all_tools(admin_client: httpx.AsyncClient) -> None:
     response = await admin_client.get("/api/state")
     assert response.status_code == 200
     payload = response.json()
-    assert len(payload["tools"]) == 18
+    assert payload["tools"] == list(TOOL_NAMES)
     assert payload["state"]["sandbox_mode"] == "whitelist"
     assert payload["tools"][0] == "list_directory"
 
