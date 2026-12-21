@@ -441,6 +441,14 @@ def summarize_action(
         display = _display_path(arguments.get("workspace_root"), workspaces)
         return ActionSummary("code_mode_read", f"[Code Mode] 只读分析 {display}")
 
+    if tool == "run_linux_sandbox":
+        cmd = _sanitize_snippet(str(arguments.get("command") or "").strip(), max_len=MAX_SUMMARY_SNIPPET)
+        ws = arguments.get("workspace_root")
+        if ws:
+            display = _display_path(ws, workspaces)
+            return ActionSummary("linux_sandbox_read", f"[Linux 沙箱] 只读挂载 {display} 执行: {cmd}")
+        return ActionSummary("linux_sandbox_read", f"[Linux 沙箱] 离线执行: {cmd}")
+
     if tool == "run_workspace_script":
         access_mode = str(arguments.get("access_mode") or "read_only")
         dry_run = bool(arguments.get("dry_run", False))

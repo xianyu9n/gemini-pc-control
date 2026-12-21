@@ -101,6 +101,7 @@ def register_tools(server: MCPServer, deps: ToolDeps) -> None:
     from .tools_approval import register as register_approval_tools
     from .tools_codemode import register as register_codemode_tools
     from .tools_fs import register as register_fs_tools
+    from .tools_sandbox import register as register_sandbox_tools
     from .tools_shell import register as register_shell_tools
     from .tools_system import register as register_system_tools
     from .tools_transfer import register as register_transfer_tools
@@ -111,6 +112,7 @@ def register_tools(server: MCPServer, deps: ToolDeps) -> None:
         register_system_tools,
         register_transfer_tools,
         register_codemode_tools,
+        register_sandbox_tools,
         register_approval_tools,
     ):
         register(server, deps)

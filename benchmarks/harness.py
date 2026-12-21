@@ -146,6 +146,15 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
     MetricSpec("gateway.components.guard_inclusive.p95_ms", "Guard inclusive P95", "ms", "lower", noise_tol=15),
     MetricSpec("auth.validation.p99_ms", "Synthetic token validation P99", "ms", "lower", noise_tol=0.2),
     MetricSpec("auth.persistence.p95_ms", "Synthetic client persistence P95", "ms", "lower", noise_tol=10),
+    MetricSpec("sandbox.isolation.ro_write_blocked_pct", "Linux sandbox read-only write block", "%", "higher", redline=100.0),
+    MetricSpec("sandbox.isolation.outside_workspace_rejected_pct", "Linux sandbox outside-workspace block", "%", "higher", redline=100.0),
+    MetricSpec("sandbox.isolation.network_disabled_pct", "Linux sandbox offline enforcement", "%", "higher", redline=100.0),
+    MetricSpec("sandbox.none.p50_ms", "Linux sandbox (none) P50", "ms", "lower", noise_tol=300),
+    MetricSpec("sandbox.none.p95_ms", "Linux sandbox (none) P95", "ms", "lower", noise_tol=300),
+    MetricSpec("sandbox.alpine.p50_ms", "Linux sandbox (alpine) P50", "ms", "lower", noise_tol=500),
+    MetricSpec("sandbox.alpine.p95_ms", "Linux sandbox (alpine) P95", "ms", "lower", noise_tol=500),
+    MetricSpec("sandbox.workflow.turn_reduction_pct", "Linux sandbox round trips saved", "%", "higher"),
+    MetricSpec("sandbox.workflow.tokens_saved_pct", "Linux sandbox estimated tokens saved", "%", "higher", noise_tol=1),
 )
 
 _SPEC_BY_KEY: dict[str, MetricSpec] = {spec.key: spec for spec in METRIC_SPECS}

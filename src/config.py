@@ -54,6 +54,7 @@ TOOL_NAMES: tuple[str, ...] = (
     "take_screenshot",
     "run_workspace_script",
     "run_readonly_workspace_script",
+    "run_linux_sandbox",
 )
 
 SHELL_NAMES: tuple[str, ...] = ("git_bash", "pwsh")

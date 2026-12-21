@@ -21,6 +21,7 @@ from .bench_agent_protocol import run_agent_protocol_suite
 from .bench_auth import run_auth_suite
 from .bench_codemode import run_codemode_suite
 from .bench_gateway import run_gateway_suite
+from .bench_sandbox import run_sandbox_suite
 from .bench_security import run_security_suite
 from .bench_soak import run_soak_suite
 from .bench_tools import run_tools_suite
@@ -38,7 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 PERF = {
     "tools": run_tools_suite, "codemode": run_codemode_suite, "gateway": run_gateway_suite,
-    "auth": run_auth_suite, "soak": run_soak_suite,
+    "auth": run_auth_suite, "soak": run_soak_suite, "sandbox": run_sandbox_suite,
 }
 
 
@@ -52,7 +53,7 @@ def run_all(suite: str = "all", workload: Workload | None = None) -> dict[str, A
     if suite in {"all", "agent"}:
         report["agent"] = run_agent_protocol_suite()
     for name, run in PERF.items():
-        if name == suite or (suite == "all" and name != "soak"):
+        if name == suite or (suite == "all" and name not in {"soak", "sandbox"}):
             report[name] = run(cfg)
     return report
 

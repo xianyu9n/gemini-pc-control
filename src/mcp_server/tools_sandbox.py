@@ -1,0 +1,318 @@
+"""MCP tool for isolated Linux sandbox execution powered by unkernel (WebAssembly Linux 7.x).
+
+Provides ``run_linux_sandbox``: a read-only, offline, ephemeral Linux execution
+environment backed by ``unkernel`` (requires Node.js >= 24.20). Because the guest
+has zero network access and any mounted host workspace is hard-locked to
+``readOnly: true`` after ``deps.sandbox.check_read`` validation, it carries
+``readOnlyHint=True`` and runs through ``ToolGuard`` at ``read_only`` risk.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Literal
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+
+from ..config import project_root
+from ..security.gate import Risk
+from .common import ToolDeps
+from .proc import hidden_subprocess_kwargs, run_process, truncate_text
+
+MIN_SANDBOX_TIMEOUT_SEC = 1
+MAX_SANDBOX_TIMEOUT_SEC = 60
+DEFAULT_SANDBOX_TIMEOUT_SEC = 20
+
+MIN_SANDBOX_MEMORY_MIB = 64
+MAX_SANDBOX_MEMORY_MIB = 512
+DEFAULT_SANDBOX_MEMORY_MIB = 128
+
+MIN_NODE_VERSION = (24, 20, 0)
+_VALID_DISTROS = frozenset({"none", "alpine"})
+_RESULT_PREFIX = "__UNKERNEL_RESULT__:"
+_SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_node_version(raw: str) -> tuple[int, int, int] | None:
+    """Extract a ``(major, minor, patch)`` tuple from a Node version string or folder name."""
+    match = _SEMVER_RE.search(raw.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _probe_node_version(node_path: Path) -> tuple[int, int, int] | None:
+    try:
+        completed = subprocess.run(  # noqa: S603
+            [str(node_path), "-v"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return parse_node_version(completed.stdout)
+
+
+def find_node24_executable() -> Path:
+    """Locate a Node.js >= 24.20 binary (env override -> nvm dirs -> PATH)."""
+    override = os.environ.get("UNKERNEL_NODE_PATH", "").strip()
+    if override:
+        candidate = Path(override)
+        if not candidate.exists():
+            raise ToolError(f"UNKERNEL_NODE_PATH 指向的 Node 不存在: {candidate}")
+        return candidate
+
+    nvm_roots: list[Path] = []
+    for env_key in ("NVM_HOME",):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            nvm_roots.append(Path(raw))
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        nvm_roots.append(Path(local_app_data) / "nvm")
+
+    node_bin_name = "node.exe" if os.name == "nt" else "node"
+    best: tuple[tuple[int, int, int], Path] | None = None
+    seen_roots: set[str] = set()
+    for nvm_root in nvm_roots:
+        key = str(nvm_root).lower()
+        if key in seen_roots or not nvm_root.is_dir():
+            continue
+        seen_roots.add(key)
+        try:
+            entries = list(nvm_root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir():
+                continue
+            ver = parse_node_version(entry.name)
+            if ver is None or ver < MIN_NODE_VERSION:
+                continue
+            candidate = entry / node_bin_name
+            if not candidate.is_file():
+                continue
+            if best is None or ver > best[0]:
+                best = (ver, candidate)
+
+    if best is not None:
+        return best[1]
+
+    which_node = shutil.which("node")
+    if which_node:
+        candidate = Path(which_node)
+        ver = _probe_node_version(candidate)
+        if ver is not None and ver >= MIN_NODE_VERSION:
+            return candidate
+
+    raise ToolError(
+        "未找到 Node.js >= 24.20（unkernel 依赖原生 JSPI）。请先运行 `nvm install 24` 或设置 UNKERNEL_NODE_PATH。"
+    )
+
+
+def find_unkernel_package_dir() -> Path:
+    """Locate the installed ``unkernel`` npm package directory."""
+    override = os.environ.get("UNKERNEL_PACKAGE_DIR", "").strip()
+    if override:
+        candidate = Path(override)
+        if (candidate / "dist" / "node.mjs").is_file():
+            return candidate
+        raise ToolError(f"UNKERNEL_PACKAGE_DIR 缺少 dist/node.mjs: {candidate}")
+
+    default_dir = project_root() / ".runtime" / "unkernel" / "node_modules" / "unkernel"
+    if (default_dir / "dist" / "node.mjs").is_file():
+        return default_dir
+
+    raise ToolError(
+        f"未找到 unkernel 运行时包（预期路径: {default_dir}）。"
+        "请在项目目录运行 `npm install --prefix .runtime/unkernel unkernel`。"
+    )
+
+
+def _runner_script_path() -> Path:
+    script = Path(__file__).resolve().with_name("unkernel_runner.mjs")
+    if not script.is_file():
+        raise ToolError(f"缺少沙箱执行脚本: {script}")
+    return script
+
+
+def _parse_runner_output(stdout: str) -> dict[str, Any] | None:
+    for line in reversed(stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith(_RESULT_PREFIX):
+            raw_json = stripped[len(_RESULT_PREFIX) :]
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+async def run_linux_sandbox(
+    deps: ToolDeps,
+    command: str,
+    workspace_root: str | None = None,
+    distro: Literal["none", "alpine"] = "none",
+    timeout_sec: int = DEFAULT_SANDBOX_TIMEOUT_SEC,
+    memory_mib: int = DEFAULT_SANDBOX_MEMORY_MIB,
+) -> dict[str, Any]:
+    """Execute a shell command inside an offline, read-only unkernel Linux sandbox."""
+    cmd_text = str(command or "").strip()
+    if not cmd_text:
+        raise ToolError("command 不能为空")
+
+    distro_norm = str(distro or "none").strip().lower()
+    if distro_norm not in _VALID_DISTROS:
+        raise ToolError("distro 必须为 'none' 或 'alpine'")
+
+    clamped_timeout = max(MIN_SANDBOX_TIMEOUT_SEC, min(int(timeout_sec), MAX_SANDBOX_TIMEOUT_SEC))
+    clamped_memory = max(MIN_SANDBOX_MEMORY_MIB, min(int(memory_mib), MAX_SANDBOX_MEMORY_MIB))
+    ws_arg = workspace_root.strip() if isinstance(workspace_root, str) and workspace_root.strip() else None
+
+    args_for_gate: dict[str, Any] = {
+        "command": cmd_text,
+        "workspace_root": ws_arg,
+        "distro": distro_norm,
+        "timeout_sec": clamped_timeout,
+        "memory_mib": clamped_memory,
+    }
+
+    def _dynamic_risk() -> tuple[Risk, str]:
+        if ws_arg is not None:
+            deps.sandbox.check_read(ws_arg)
+        return "read_only", ""
+
+    async def _execute() -> dict[str, Any]:
+        resolved_ws: Path | None = None
+        if ws_arg is not None:
+            resolved_ws = deps.sandbox.check_read(ws_arg)
+            if not resolved_ws.exists() or not resolved_ws.is_dir():
+                raise ToolError(f"workspace_root 不存在或不是目录: {resolved_ws}")
+
+        node_exe = find_node24_executable()
+        pkg_dir = find_unkernel_package_dir()
+        runner_script = _runner_script_path()
+
+        payload = {
+            "package_dir": str(pkg_dir),
+            "command": cmd_text,
+            "distro": distro_norm,
+            "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
+            "timeout_sec": clamped_timeout,
+            "memory_mib": clamped_memory,
+        }
+        argv = [str(node_exe), str(runner_script), json.dumps(payload, ensure_ascii=False)]
+
+        started = time.perf_counter()
+        # Give the outer Node wrapper a small buffer beyond guest exec timeout for VM boot/teardown.
+        proc_result = await run_process(
+            argv,
+            cwd=resolved_ws or project_root(),
+            timeout=clamped_timeout + 15,
+        )
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+
+        if proc_result.timed_out:
+            return {
+                "ok": False,
+                "distro": distro_norm,
+                "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
+                "mount_point": "/work" if resolved_ws is not None else None,
+                "read_only": True,
+                "network": False,
+                "command": cmd_text,
+                "exit_code": None,
+                "stdout": "",
+                "stderr": proc_result.stderr,
+                "duration_ms": duration_ms,
+                "truncated": proc_result.truncated,
+                "timed_out": True,
+                "error": f"Linux 沙箱执行超时（>{clamped_timeout}s）",
+            }
+
+        parsed = _parse_runner_output(proc_result.stdout)
+        if parsed is None:
+            raise ToolError(
+                f"Linux 沙箱运行异常（exit={proc_result.exit_code}）: "
+                f"{(proc_result.stderr or proc_result.stdout).strip()[:500]}"
+            )
+
+        stdout_text, stdout_trunc = truncate_text(str(parsed.get("stdout") or ""))
+        stderr_text, stderr_trunc = truncate_text(str(parsed.get("stderr") or ""))
+        response: dict[str, Any] = {
+            "ok": bool(parsed.get("ok", False)),
+            "distro": distro_norm,
+            "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
+            "mount_point": "/work" if resolved_ws is not None else None,
+            "read_only": True,
+            "network": False,
+            "command": cmd_text,
+            "exit_code": parsed.get("exit_code"),
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "duration_ms": duration_ms,
+            "truncated": stdout_trunc or stderr_trunc or proc_result.truncated,
+            "timed_out": False,
+        }
+        if parsed.get("signal"):
+            response["signal"] = parsed["signal"]
+        if parsed.get("error"):
+            response["error"] = str(parsed["error"])
+        return response
+
+    result_obj: dict[str, Any] = await deps.guard.run(
+        "run_linux_sandbox",
+        args_for_gate,
+        "read_only",
+        _execute,
+        dynamic_risk_fn=_dynamic_risk,
+    )
+    return result_obj
+
+
+def register(server: MCPServer, deps: ToolDeps) -> None:
+    @server.tool(
+        name="run_linux_sandbox",
+        annotations=ToolAnnotations(
+            title="隔离 Linux 沙箱执行",
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
+    async def tool_run_linux_sandbox(
+        command: str,
+        workspace_root: str | None = None,
+        distro: Literal["none", "alpine"] = "none",
+        timeout_sec: int = DEFAULT_SANDBOX_TIMEOUT_SEC,
+        memory_mib: int = DEFAULT_SANDBOX_MEMORY_MIB,
+    ) -> dict[str, Any]:
+        """在离线、只读、用完即毁的 unkernel (WebAssembly Linux 7.x) 沙箱中执行 shell 命令（支持 MCP readOnlyHint 免确认放行）。
+
+        安全边界：无外网连接、无持久化磁盘、挂载的 workspace_root 经白名单校验后硬锁定只读映射到容器内 `/work`。
+        适合在隔离 Linux 环境中运行日志统计、正则/awk/sed 文本处理、脚本测试或只读代码分析。
+        distro='none' 为 0.2 秒极速 BusyBox 基础壳；distro='alpine' 为完整 Alpine Linux。"""
+        return await run_linux_sandbox(
+            deps,
+            command=command,
+            workspace_root=workspace_root,
+            distro=distro,
+            timeout_sec=timeout_sec,
+            memory_mib=memory_mib,
+        )
