@@ -690,3 +690,36 @@ async def test_critical_shell_commands_still_require_pin_with_summary(mcp: McpEn
     assert crit["requires_pin"] is True
     assert crit["action_category"] == "文件删除/移动"
     assert "build_tmp" in crit["action_summary"]
+
+
+async def test_mcp_rejects_trailing_dot_and_space_write_targets(mcp: McpEnv) -> None:
+    # Control: normal critical write target triggers L3 PIN approval.
+    ctrl_path = mcp.workspace / "canary_ctrl.bat"
+    ctrl_res = await call_tool(mcp, "write_file", {"path": str(ctrl_path), "content": "@echo canary\n"})
+    assert ctrl_res["isError"] is False
+    ctrl_payload = json.loads(text_of(ctrl_res))
+    assert ctrl_payload["status"] == "approval_required"
+    assert ctrl_payload["requires_pin"] is True
+    assert not ctrl_path.exists()
+
+    # Trailing-dot and trailing-space targets must be rejected and never written to disk.
+    text_targets = [
+        mcp.workspace / "canary.bat.",
+        mcp.workspace / "canary.bat ",
+        mcp.workspace / ".vscode" / "tasks.json.",
+        mcp.workspace / ".git." / "hooks" / "pre-commit",
+    ]
+    for target in text_targets:
+        res = await call_tool(mcp, "write_file", {"path": str(target), "content": "@echo canary\n"})
+        assert res["isError"] is True, target
+        assert not target.exists()
+
+    bin_target = mcp.workspace / "canary.cmd."
+    bin_res = await call_tool(
+        mcp,
+        "write_binary_file",
+        {"path": str(bin_target), "base64_data": base64.b64encode(b"@echo canary\n").decode()},
+    )
+    assert bin_res["isError"] is True
+    assert not bin_target.exists()
+
