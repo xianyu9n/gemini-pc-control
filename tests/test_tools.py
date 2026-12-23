@@ -278,6 +278,34 @@ async def test_search_files_and_skip_binary(mcp: McpEnv) -> None:
     assert "needle" in payload["matches"][0]["snippet"]
 
 
+async def test_search_files_case_insensitive_literal_and_truncation(mcp: McpEnv) -> None:
+    root = mcp.workspace / "search_case"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "01_miss.txt").write_text("no match here\njust filler\n", encoding="utf-8")
+    (root / "02_hit.txt").write_text("first\n  MyToken[1] value  \nMYTOKEN[1] second\n", encoding="utf-8")
+    (root / "03_miss.txt").write_text("still nothing\n", encoding="utf-8")
+
+    # Case-insensitive literal with regex metacharacters; non-matching files still counted
+    res = await call_tool(mcp, "search_files", {"query": "mytoken[1]", "path": str(root)})
+    payload = json.loads(text_of(res))
+    assert payload["count"] == 2
+    assert payload["scanned_files"] == 3
+    assert payload["truncated"] is False
+    assert [m["line"] for m in payload["matches"]] == [2, 3]
+    assert payload["matches"][0]["snippet"] == "MyToken[1] value"
+
+    # max_results truncation preserves exact count and truncate_reason
+    trunc_res = await call_tool(
+        mcp, "search_files", {"query": "mytoken[1]", "path": str(root), "max_results": 1},
+    )
+    trunc_payload = json.loads(text_of(trunc_res))
+    assert trunc_payload["count"] == 1
+    assert trunc_payload["truncated"] is True
+    assert trunc_payload["truncate_reason"] == "max_results"
+    assert trunc_payload["scanned_files"] == 2
+    assert trunc_payload["matches"][0]["line"] == 2
+
+
 async def test_list_directory_skips_heavy_dirs(mcp: McpEnv) -> None:
     root = mcp.workspace
     (root / ".git").mkdir(exist_ok=True)

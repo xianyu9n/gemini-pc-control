@@ -309,6 +309,9 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     return result
 
 
+_REGEX_PREFILTER_BYPASS_RE = re.compile(r"\\A|\\Z|\(\?[aiLmsux]*-[imsx]*m")
+
+
 def _validate_regex_safety(query: str) -> None:
     if len(query) > MAX_SEARCH_QUERY_CHARS:
         raise ToolError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
@@ -334,10 +337,20 @@ def search_files(
     if not root.exists() or not root.is_dir():
         raise ToolError("搜索目录不存在: " + str(root))
     max_results = max(1, min(int(max_results), 200))
-    try:
-        pattern = re.compile(query if is_regex else re.escape(query), re.IGNORECASE if not is_regex else 0)
-    except re.error as exc:
-        raise ToolError("正则表达式无效: " + str(exc)) from exc
+    needle_lower = ""
+    line_pattern: re.Pattern[str] | None = None
+    prefilter_pattern: re.Pattern[str] | None = None
+    has_dollar_anchor = False
+    if is_regex:
+        try:
+            line_pattern = re.compile(query)
+            if not _REGEX_PREFILTER_BYPASS_RE.search(query):
+                prefilter_pattern = re.compile(query, re.MULTILINE)
+        except re.error as exc:
+            raise ToolError("正则表达式无效: " + str(exc)) from exc
+        has_dollar_anchor = "$" in query
+    else:
+        needle_lower = query.lower()
 
     matches: list[dict[str, Any]] = []
     scanned = 0
@@ -389,8 +402,22 @@ def search_files(
                     except UnicodeDecodeError:
                         continue
                 scanned += 1
+                if line_pattern is None:
+                    if needle_lower not in text.lower():
+                        continue
+                elif (
+                    prefilter_pattern is not None
+                    and not (has_dollar_anchor and "\r" in text)
+                    and prefilter_pattern.search(text) is None
+                ):
+                    continue
                 for number, line in enumerate(text.splitlines(), 1):
-                    if pattern.search(line):
+                    matched = (
+                        needle_lower in line.lower()
+                        if line_pattern is None
+                        else line_pattern.search(line) is not None
+                    )
+                    if matched:
                         snippet = line.strip()
                         if len(snippet) > DEFAULT_TAIL_CHARS:
                             snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
