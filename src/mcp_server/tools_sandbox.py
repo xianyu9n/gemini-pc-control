@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -29,11 +30,15 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from ..config import project_root
-from ..security.gate import Risk
+from ..security.gate import Risk, _current_client
 from ..security.sandbox import Sandbox, is_reparse_or_symlink
 from .common import ToolDeps
 from .proc import hidden_subprocess_kwargs, run_process, truncate_text
 from .tools_fs import SKIP_DIRS
+
+logger = logging.getLogger("src.mcp.sandbox")
+
+_INFRA_EXIT_CODES = frozenset({253, 254, 255})
 
 MIN_SANDBOX_TIMEOUT_SEC = 1
 MAX_SANDBOX_TIMEOUT_SEC = 60
@@ -381,9 +386,37 @@ async def run_linux_sandbox(
             if staged_ws is not None:
                 await asyncio.to_thread(_cleanup_staged_workspace, staged_ws)
 
+        def _record_infra_error(reason: str, detail: dict[str, Any]) -> None:
+            client_id, subject = _current_client()
+            logger.warning(
+                "unkernel 沙箱基础设施异常: reason=%s distro=%s duration_ms=%.1f cmd=%r detail=%s",
+                reason,
+                distro_norm,
+                duration_ms,
+                cmd_text[:120],
+                detail,
+            )
+            deps.audit.record(
+                "linux_sandbox_infra_error",
+                tool="run_linux_sandbox",
+                ok=False,
+                error=reason,
+                client_id=client_id,
+                subject=subject,
+                action_category="linux_sandbox_read",
+                detail={
+                    "distro": distro_norm,
+                    "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
+                    "duration_ms": duration_ms,
+                    **detail,
+                },
+            )
+
         if proc_result.timed_out:
+            _record_infra_error("timeout", {"timeout_sec": clamped_timeout})
             return {
                 "ok": False,
+                "infra_error": True,
                 "distro": distro_norm,
                 "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
                 "mount_point": "/work" if resolved_ws is not None else None,
@@ -402,15 +435,28 @@ async def run_linux_sandbox(
 
         parsed = _parse_runner_output(proc_result.stdout)
         if parsed is None:
-            raise ToolError(
-                f"Linux 沙箱运行异常（exit={proc_result.exit_code}）: "
-                f"{(proc_result.stderr or proc_result.stdout).strip()[:500]}"
+            snippet = (proc_result.stderr or proc_result.stdout).strip()[:500]
+            _record_infra_error(
+                "runner_protocol_error",
+                {"runner_exit_code": proc_result.exit_code, "snippet": snippet[:200]},
             )
+            raise ToolError(f"Linux 沙箱运行异常（exit={proc_result.exit_code}）: {snippet}")
 
         stdout_text, stdout_trunc = truncate_text(str(parsed.get("stdout") or ""))
         stderr_text, stderr_trunc = truncate_text(str(parsed.get("stderr") or ""))
+        exit_code = parsed.get("exit_code")
+        runner_error = str(parsed["error"]) if parsed.get("error") else None
+        is_infra_error = bool(runner_error) or (
+            isinstance(exit_code, int) and exit_code in _INFRA_EXIT_CODES
+        )
+        if is_infra_error:
+            _record_infra_error(
+                "guest_infra_error",
+                {"exit_code": exit_code, "error": (runner_error or "")[:200]},
+            )
         response: dict[str, Any] = {
             "ok": bool(parsed.get("ok", False)),
+            "infra_error": is_infra_error,
             "distro": distro_norm,
             "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
             "mount_point": "/work" if resolved_ws is not None else None,
@@ -418,7 +464,7 @@ async def run_linux_sandbox(
             "read_only": True,
             "network": False,
             "command": cmd_text,
-            "exit_code": parsed.get("exit_code"),
+            "exit_code": exit_code,
             "stdout": stdout_text,
             "stderr": stderr_text,
             "duration_ms": duration_ms,
@@ -427,8 +473,8 @@ async def run_linux_sandbox(
         }
         if parsed.get("signal"):
             response["signal"] = parsed["signal"]
-        if parsed.get("error"):
-            response["error"] = str(parsed["error"])
+        if runner_error:
+            response["error"] = runner_error
         return response
 
     result_obj: dict[str, Any] = await deps.guard.run(

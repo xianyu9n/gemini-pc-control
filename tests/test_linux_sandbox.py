@@ -221,9 +221,12 @@ async def test_run_linux_sandbox_handles_timeout(
         timeout_sec=5,
     )
     assert result["ok"] is False
+    assert result["infra_error"] is True
     assert result["workspace_truncated"] is False
     assert result["timed_out"] is True
     assert "超时" in result["error"]
+    infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+    assert infra_events and infra_events[-1]["error"] == "timeout"
 
 
 def test_is_reparse_or_symlink_detects_symlinks_and_windows_reparse_points(tmp_path: Path) -> None:
@@ -604,3 +607,38 @@ export async function createKernel() {
     if symlink_created:
         assert "escape_link" not in entries
 
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_distinguishes_normal_exit_vs_wasm_trap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ws = _make_deps(tmp_path)
+    fake_node = tmp_path / "node.exe"
+    fake_node.write_text("", encoding="utf-8")
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tools_sandbox, "find_node24_executable", lambda: fake_node)
+    monkeypatch.setattr(tools_sandbox, "find_unkernel_package_dir", lambda: fake_pkg)
+
+    async def _normal_fail(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        out = {"ok": False, "exit_code": 1, "signal": None, "stdout": "", "stderr": "no match\n"}
+        return ProcessResult(0, f"__UNKERNEL_RESULT__:{json.dumps(out)}\n", "", 50.0)
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _normal_fail)
+    r_normal = await tools_sandbox.run_linux_sandbox(service.deps, command="grep nope /etc/hosts")
+    assert r_normal["ok"] is False
+    assert r_normal["infra_error"] is False
+    assert not [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+
+    async def _wasm_trap(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        out = {"ok": False, "exit_code": 254, "signal": None, "stdout": "", "stderr": "", "error": "wasm trap"}
+        return ProcessResult(0, f"__UNKERNEL_RESULT__:{json.dumps(out)}\n", "", 80.0)
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _wasm_trap)
+    r_trap = await tools_sandbox.run_linux_sandbox(service.deps, command="bad")
+    assert r_trap["ok"] is False
+    assert r_trap["infra_error"] is True
+    infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+    assert infra_events and infra_events[-1]["error"] == "guest_infra_error"
