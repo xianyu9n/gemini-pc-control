@@ -346,3 +346,19 @@ async def test_drain_pipe_forwards_worker_logs_without_access_duplicates(caplog:
     assert any(lvl == logging.WARNING and "src.oauth.middleware: rejected /mcp (401)" in msg for lvl, msg in by_msg)
     assert any(lvl == logging.ERROR and "Traceback (most recent call last):" in msg for lvl, msg in by_msg)
     assert any(lvl == logging.ERROR and 'File "x.py"' in msg for lvl, msg in by_msg)
+
+
+async def test_reverse_proxy_keepalive_expiry_outlives_poll_intervals() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    proxy = AsyncReverseProxy(lambda: None)
+    try:
+        pool = getattr(proxy._client._transport, "_pool", None)
+        assert pool is not None
+        keepalive_expiry = getattr(pool, "_keepalive_expiry", None)
+        assert isinstance(keepalive_expiry, (int, float))
+        assert keepalive_expiry == 30.0
+        assert keepalive_expiry > 15.0
+    finally:
+        await proxy.aclose()
+
