@@ -391,23 +391,20 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
 _LOOPBACK_HTTP_CMDS = frozenset({"curl", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_HTTP_METHODS = frozenset({"get", "head", "options"})
-_CURL_FORBIDDEN_FLAGS = frozenset({
-    "-o", "--output", "-O", "--remote-name", "--remote-name-all",
-    "-K", "--config", "-T", "--upload-file", "-F", "--form", "--form-string",
-    "-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json",
-    "-L", "--location", "--location-trusted", "-x", "--proxy", "--next",
-    "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-D", "--dump-header",
+_CURL_SAFE_SHORT_BOOL_FLAGS = frozenset({"s", "S", "i", "I", "v", "f", "k", "4", "6"})
+_CURL_SAFE_LONG_BOOL_FLAGS = frozenset({
+    "--silent", "--show-error", "--include", "--head", "--fail", "--insecure", "--ipv4", "--ipv6",
 })
-_CURL_VALUE_FLAGS = frozenset({
-    "-X", "--request", "-m", "--max-time", "--connect-timeout", "-H", "--header",
-    "-A", "--user-agent", "-w", "--write-out", "--retry", "--retry-delay",
+_CURL_SAFE_SHORT_VALUE_FLAGS = frozenset({"-m", "-A", "-w"})
+_CURL_SAFE_LONG_VALUE_FLAGS = frozenset({
+    "--max-time", "--connect-timeout", "--user-agent", "--write-out", "--retry", "--retry-delay",
 })
-_PWSH_HTTP_FORBIDDEN_FLAGS = frozenset({
-    "-outfile", "-o", "-infile", "-body", "-form", "-proxy", "-proxycredential",
-    "-credential", "-sessionvariable", "-websession", "-certificate", "-certificatethumbprint",
+_CURL_FORBIDDEN_HEADER_TOKENS = ("admin-token", "authorization", "cookie", "proxy-authorization")
+_PWSH_HTTP_SAFE_SWITCHES = frozenset({
+    "-usebasicparsing", "-skipcertificatecheck", "-skipheadervalidation",
 })
-_PWSH_HTTP_VALUE_FLAGS = frozenset({
-    "-method", "-m", "-timeoutsec", "-headers", "-useragent", "-contenttype", "-maximumredirection",
+_PWSH_HTTP_SAFE_VALUE_FLAGS = frozenset({
+    "-timeoutsec", "-useragent", "-contenttype",
 })
 _TMP_DELETE_CMDS = frozenset({"rm", "del", "erase", "remove-item", "ri", "rmdir", "rd"})
 _TMP_DELETE_UNSAFE_CHARS = ("*", "?", "[", "]", "$", "`", "%", "~")
@@ -546,87 +543,166 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
     if cmd not in _LOOPBACK_HTTP_CMDS or not rest:
         return False
     urls: list[str] = []
+    positional_only = False
     idx = 0
     n = len(rest)
     while idx < n:
         tok = rest[idx]
         if any(ch in tok for ch in ("$", "`", "%")):
             return False
+        if positional_only:
+            urls.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            positional_only = True
+            idx += 1
+            continue
+
         low = tok.lower()
         if cmd == "curl":
-            is_forbidden_short = tok in {"-o", "-O", "-K", "-T", "-F", "-d", "-L", "-x", "-u", "-b", "-c", "-D"}
-            is_forbidden_long = low in _CURL_FORBIDDEN_FLAGS and low.startswith("--")
-            if is_forbidden_short or is_forbidden_long or any(
-                low.startswith(flag + "=") for flag in _CURL_FORBIDDEN_FLAGS if flag.startswith("--")
-            ):
-                return False
-            if tok.startswith("-o") and len(tok) > 2:
-                return False
             if tok == "-X" or low == "--request" or low.startswith("--request="):
                 if "=" in low:
-                    method = low.split("=", 1)[1]
+                    raw_method = tok.split("=", 1)[1]
                 else:
                     if idx + 1 >= n:
                         return False
-                    method = rest[idx + 1].strip().strip('"').strip("'").lower()
+                    raw_method = rest[idx + 1]
+                    if any(ch in raw_method for ch in ("$", "`", "%")):
+                        return False
                     idx += 1
+                method = raw_method.strip().strip('"').strip("'").lower()
                 if method not in _SAFE_HTTP_METHODS:
                     return False
                 idx += 1
                 continue
             if tok == "-H" or low == "--header" or low.startswith("--header="):
-                hdr = low.split("=", 1)[1] if "=" in low else (rest[idx + 1].lower() if idx + 1 < n else "")
-                if "=" not in low:
+                if "=" in low:
+                    raw_hdr = tok.split("=", 1)[1]
+                else:
+                    if idx + 1 >= n:
+                        return False
+                    raw_hdr = rest[idx + 1]
+                    if any(ch in raw_hdr for ch in ("$", "`", "%")):
+                        return False
                     idx += 1
-                if "admin-token" in hdr or "authorization" in hdr:
+                hdr = raw_hdr.strip().strip('"').strip("'").lower()
+                if not hdr or hdr.startswith("@") or any(bad in hdr for bad in _CURL_FORBIDDEN_HEADER_TOKENS):
                     return False
                 idx += 1
                 continue
-            if tok in _CURL_VALUE_FLAGS or (low.startswith("--") and low in _CURL_VALUE_FLAGS):
+            if tok in _CURL_SAFE_SHORT_VALUE_FLAGS or low in _CURL_SAFE_LONG_VALUE_FLAGS:
                 if idx + 1 >= n:
+                    return False
+                val = rest[idx + 1]
+                unsafe_chars = ("$", "`") if tok == "-w" or low == "--write-out" else ("$", "`", "%")
+                if any(ch in val for ch in unsafe_chars):
+                    return False
+                cleaned_val = val.strip().strip('"').strip("'")
+                if not cleaned_val:
+                    return False
+                if (tok == "-w" or low == "--write-out") and cleaned_val.startswith("@"):
                     return False
                 idx += 2
                 continue
-            if low.startswith("-"):
+            if low.startswith("--") and "=" in low:
+                flag_low, raw_val = low.split("=", 1)
+                if flag_low not in _CURL_SAFE_LONG_VALUE_FLAGS:
+                    return False
+                cleaned_val = raw_val.strip().strip('"').strip("'")
+                if not cleaned_val:
+                    return False
+                if flag_low == "--write-out" and cleaned_val.startswith("@"):
+                    return False
                 idx += 1
                 continue
+            if low in _CURL_SAFE_LONG_BOOL_FLAGS:
+                idx += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+                if all(ch in _CURL_SAFE_SHORT_BOOL_FLAGS for ch in tok[1:]):
+                    idx += 1
+                    continue
+                return False
+            if tok.startswith("-"):
+                return False
             urls.append(tok)
             idx += 1
             continue
 
-        # PowerShell Invoke-WebRequest / Invoke-RestMethod
-        if low in _PWSH_HTTP_FORBIDDEN_FLAGS or any(
-            low.startswith(flag + ":") for flag in _PWSH_HTTP_FORBIDDEN_FLAGS
-        ):
+        # PowerShell Invoke-WebRequest / Invoke-RestMethod (strict full-name allowlist)
+        if low in _PWSH_HTTP_SAFE_SWITCHES:
+            idx += 1
+            continue
+        if tok.startswith("-") and ":" in tok:
+            flag_low = low.split(":", 1)[0]
+            raw_val = tok.split(":", 1)[1]
+            cleaned_val = raw_val.strip().strip('"').strip("'")
+            if flag_low in ("-uri", "-url"):
+                if not cleaned_val:
+                    return False
+                urls.append(raw_val)
+                idx += 1
+                continue
+            if flag_low in ("-method", "-m"):
+                if cleaned_val.lower() not in _SAFE_HTTP_METHODS:
+                    return False
+                idx += 1
+                continue
+            if flag_low == "-maximumredirection":
+                if cleaned_val != "0":
+                    return False
+                idx += 1
+                continue
+            if flag_low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
+                if not cleaned_val or cleaned_val.startswith("-"):
+                    return False
+                idx += 1
+                continue
             return False
         if low in ("-uri", "-url"):
             if idx + 1 >= n:
                 return False
-            urls.append(rest[idx + 1])
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            urls.append(raw_val)
             idx += 2
-            continue
-        if low.startswith("-uri:") or low.startswith("-url:"):
-            urls.append(tok.split(":", 1)[1])
-            idx += 1
             continue
         if low in ("-method", "-m"):
             if idx + 1 >= n:
                 return False
-            method = rest[idx + 1].strip().strip('"').strip("'").lower()
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            method = raw_val.strip().strip('"').strip("'").lower()
             if method not in _SAFE_HTTP_METHODS:
                 return False
             idx += 2
             continue
-        if low in _PWSH_HTTP_VALUE_FLAGS:
+        if low == "-maximumredirection":
             if idx + 1 >= n:
                 return False
-            if low == "-headers":
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            if raw_val.strip().strip('"').strip("'") != "0":
+                return False
+            idx += 2
+            continue
+        if low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
+            if idx + 1 >= n:
+                return False
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            cleaned_val = raw_val.strip().strip('"').strip("'")
+            if not cleaned_val or cleaned_val.startswith("-"):
                 return False
             idx += 2
             continue
         if low.startswith("-"):
-            idx += 1
-            continue
+            return False
         urls.append(tok)
         idx += 1
 

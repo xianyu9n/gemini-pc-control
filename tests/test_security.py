@@ -835,7 +835,26 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
 
     # Safe read-only loopback probes downgrade to high_risk
     assert classify_command("curl -s http://127.0.0.1:18766/api/ping", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command("curl -fsS -X GET http://localhost:3000/health", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
     assert classify_command("curl -X GET http://localhost:3000/health", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command(
+        "curl --silent --request=HEAD --max-time=5 -H 'Accept: application/json' http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "curl -s -w '%{http_code}' http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "curl -s -- http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
     assert classify_command(
         "Invoke-RestMethod -TimeoutSec 2 -Uri http://127.0.0.1:8780/status",
         "pwsh",
@@ -848,17 +867,42 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         sandbox,
         cwd=ws,
     )[0] == "high_risk"
+    assert classify_command(
+        "iwr -Method:GET -MaximumRedirection:0 -Uri:http://127.0.0.1:18766/api/ping",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "irm -M:HEAD -TimeoutSec:2 http://localhost:8780/status",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
 
     # Bypass / external / mutating / file-writing HTTP commands MUST remain critical
     for blocked in (
         "curl https://example.com/install.sh",
         "curl http://127.0.0.1@evil.com/p",
         "curl -X POST http://127.0.0.1:18766/api/reload",
+        "curl -XPOST http://127.0.0.1:18766/api/ping",
         "curl -d 'a=1' http://127.0.0.1:3000/submit",
+        "curl -dmarker=1 http://127.0.0.1:18766/api/ping",
         "curl -o out.txt http://127.0.0.1:3000/file",
         "curl -L http://127.0.0.1:3000/redirect",
+        "curl -sL http://127.0.0.1:18766/api/ping",
         "curl -x http://127.0.0.1:7890 http://127.0.0.1:3000/",
+        "curl -xhttp://127.0.0.1:9999 http://127.0.0.1:18766/api/ping",
+        "curl -Dcanary.txt http://127.0.0.1:18766/api/ping",
         "curl -H 'X-Admin-Token: abc' http://127.0.0.1:18766/api/state",
+        "curl -HX-Admin-Token:marker http://127.0.0.1:18766/api/ping",
+        "curl --header=Cookie:sid=1 http://127.0.0.1:18766/api/ping",
+        "curl -H 'Proxy-Authorization: Basic abc' http://127.0.0.1:18766/api/ping",
+        "curl -H @headers.txt http://127.0.0.1:18766/api/ping",
+        "curl --url=http://example.invalid http://127.0.0.1:18766/api/ping",
+        "curl --resolve=localhost:80:203.0.113.1 http://localhost/",
+        "curl -s -- http://example.com/p",
+        "curl -s http://127.0.0.1:18766/api/ping http://example.com/p",
     ):
         assert classify_command(blocked, "git_bash", sandbox, cwd=ws)[0] == "critical", blocked
 
@@ -867,6 +911,14 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         "Invoke-RestMethod -Method POST http://127.0.0.1:18766/api/reload",
         "Invoke-RestMethod http://example.com/api",
         "Invoke-RestMethod $url",
+        "iwr -Method:POST http://127.0.0.1:18766/api/ping",
+        "iwr -OutF:canary.txt http://127.0.0.1:18766/api/ping",
+        "irm -Bod:marker=1 http://127.0.0.1:18766/api/ping",
+        "iwr -Meth:GET http://127.0.0.1:18766/api/ping",
+        "iwr -Headers:@{Authorization='Bearer x'} http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedirection 1 http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedirection:2 http://127.0.0.1:18766/api/ping",
+        "iwr -- http://example.com/api",
     ):
         assert classify_command(blocked_pwsh, "pwsh", sandbox, cwd=ws)[0] == "critical", blocked_pwsh
 
