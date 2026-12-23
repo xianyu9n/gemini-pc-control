@@ -541,3 +541,82 @@ if check["exit_code"] != 0:
     assert not out["ok"] and out["checks"] == [{"name": "ruff", "exit_code": 1, "timed_out": False}]
     assert out["transaction"]["status"] == "rolled_back"
     assert path.read_text() == "import math\n" and not (mcp.workspace / "other.py").exists()
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_write_text_skips_unified_diff_on_real_write_and_keeps_dry_run_diff(
+    mcp: McpEnv, monkeypatch, atomic: bool,
+) -> None:
+    import difflib
+
+    from src.codemode import bridge as bridge_mod
+
+    target = mcp.workspace / "lazy_diff.txt"
+    target.write_text("line1\nline2\n", encoding="utf-8")
+
+    diff_calls = 0
+    real_unified_diff = difflib.unified_diff
+
+    def counting_diff(*args, **kwargs):
+        nonlocal diff_calls
+        diff_calls += 1
+        return real_unified_diff(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_mod.difflib, "unified_diff", counting_diff)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=atomic)
+    dry_result = await bridge.dispatch(
+        "ws.write_text", {"path": target.name, "content": "line1\nline2_changed\n", "dry_run": True},
+    )
+    assert diff_calls == 1
+    assert dry_result["dry_run"] is True
+    assert "-line2\n" in dry_result["diff"] and "+line2_changed\n" in dry_result["diff"]
+    assert target.read_text(encoding="utf-8") == "line1\nline2\n"
+
+    diff_calls = 0
+    real_result = await bridge.dispatch(
+        "ws.write_text", {"path": target.name, "content": "line1\nline2_changed\n"},
+    )
+    if bridge.journal is not None:
+        bridge.journal.finish(rollback=False)
+    assert diff_calls == 0
+    assert real_result["dry_run"] is False
+    assert target.read_text(encoding="utf-8") == "line1\nline2_changed\n"
+
+
+@pytest.mark.parametrize("mode", ["atomic", "edit_file"])
+async def test_same_size_same_tick_concurrent_edit_is_rejected(
+    mcp: McpEnv, monkeypatch, mode: str,
+) -> None:
+    import os
+
+    from src.codemode import transaction
+    from src.mcp_server import tools_fs
+
+    target = mcp.workspace / "same_tick.txt"
+    target.write_text("initial", encoding="utf-8")
+    original = tools_fs._atomic_write_text
+
+    def overwrite_same_size_same_mtime(path, content, *, newline, before_replace):
+        def recheck():
+            st = os.lstat(target)
+            target.write_text("INITIAL", encoding="utf-8")
+            os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+            before_replace()
+        original(path, content, newline=newline, before_replace=recheck)
+
+    module = transaction if mode == "atomic" else tools_fs
+    monkeypatch.setattr(module, "_atomic_write_text", overwrite_same_size_same_mtime)
+
+    if mode == "edit_file":
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        with pytest.raises(ToolError, match="发生变化"):
+            tools_fs.edit_file(mcp.deps, str(target), "initial", "updated")
+    else:
+        bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+        with pytest.raises(RuntimeError, match="concurrent edit"):
+            await bridge.dispatch("ws.write_text", {"path": target.name, "content": "updated"})
+        bridge.journal.finish(rollback=True)
+    assert target.read_text(encoding="utf-8") == "INITIAL"
+

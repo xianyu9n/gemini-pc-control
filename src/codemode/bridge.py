@@ -36,7 +36,9 @@ from ..mcp_server.tools_fs import (
     _decode_text,
     _default_newline,
     _detect_newline,
+    _encode_normalized_text,
     _is_reparse_or_symlink,
+    _read_bytes_with_stat,
     _validate_staged_write,
     _written_sha256,
     list_directory,
@@ -294,19 +296,35 @@ class WorkspaceBridge:
                 return self._op_write_text(params)
             return self._op_apply_patch(params)
 
-    def _persist(self, target: Path, before: bytes | None, text: str, newline: str) -> str | None:
+    def _persist(
+        self,
+        target: Path,
+        before: bytes | None,
+        text: str,
+        newline: str,
+        *,
+        preimage_stat: os.stat_result | None = None,
+    ) -> str | None:
         if self.journal is not None:
-            return self.journal.write(target, before, text, newline)
+            return self.journal.write(target, before, text, newline, preimage_stat=preimage_stat)
+        payload = _encode_normalized_text(text, newline)
+        after_hash = _written_sha256(payload, newline)
+        before_sha = hashlib.sha256(before).hexdigest() if before is not None else None
         with self.deps.undo.staged_write(
-            target, tool="run_workspace_script", sha256_after=_written_sha256(text, newline),
+            target,
+            tool="run_workspace_script",
+            sha256_after=after_hash,
+            preimage_bytes=before,
+            preimage_sha256=before_sha,
+            preimage_stat=preimage_stat,
         ) as entry:
             if entry is not None and (
                 entry.existed != (before is not None)
-                or (before is not None and entry.sha256_before != hashlib.sha256(before).hexdigest())
+                or (before_sha is not None and entry.sha256_before != before_sha)
             ):
                 raise RuntimeError("concurrent edit; refusing to overwrite")
             _atomic_write_text(
-                target, text, newline=newline,
+                target, payload, newline=newline,
                 before_replace=lambda: _validate_staged_write(self.deps, target, entry),
             )
         return entry.id if entry is not None else None
@@ -617,27 +635,30 @@ class WorkspaceBridge:
         if existed and not overwrite:
             raise FileExistsError(f"目标已存在且 overwrite=False: {raw_path}")
 
-        old_text = ""
         newline = _default_newline(target)
+        raw_old: bytes | None = None
+        preimage_stat: os.stat_result | None = None
         if existed:
             if self.journal and target.stat().st_size > self.max_read_bytes:
                 raise ValueError("atomic preimage exceeds read budget")
-            raw_old = target.read_bytes()
+            raw_old, preimage_stat = _read_bytes_with_stat(target)
             if b"\x00" not in raw_old[:1_000_000]:
                 newline = _detect_newline(raw_old, target)
-                old_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
 
-        norm_new = content.replace("\r\n", "\n").replace("\r", "\n")
-        diff_text = "".join(
-            difflib.unified_diff(
-                old_text.splitlines(keepends=True),
-                norm_new.splitlines(keepends=True),
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-            )
-        )
+        norm_new = content.replace("\r\n", "\n").replace("\r", "\n") if "\r" in content else content
 
         if effective_dry_run:
+            old_text = ""
+            if raw_old is not None and b"\x00" not in raw_old[:1_000_000]:
+                old_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
+            diff_text = "".join(
+                difflib.unified_diff(
+                    old_text.splitlines(keepends=True),
+                    norm_new.splitlines(keepends=True),
+                    fromfile=f"a/{rel_path}",
+                    tofile=f"b/{rel_path}",
+                )
+            )
             self.dry_run_diffs.append({"path": rel_path, "created": not existed, "diff": diff_text})
             return {
                 "path": rel_path,
@@ -646,7 +667,7 @@ class WorkspaceBridge:
                 "diff": diff_text,
             }
 
-        undo_id = self._persist(target, raw_old if existed else None, norm_new, newline)
+        undo_id = self._persist(target, raw_old, norm_new, newline, preimage_stat=preimage_stat)
         self._record_modification(rel_path, undo_id)
         return {
             "path": rel_path,
@@ -672,7 +693,7 @@ class WorkspaceBridge:
         if target.stat().st_size > self.max_read_bytes:
             raise ValueError(f"文件过大，超过 apply_patch 上限 ({self.max_read_bytes} 字节)")
 
-        raw_old = target.read_bytes()
+        raw_old, preimage_stat = _read_bytes_with_stat(target)
         if b"\x00" in raw_old[:1_000_000]:
             raise ValueError("检测到二进制文件，不能使用 apply_patch")
         newline = _detect_newline(raw_old, target)
@@ -704,7 +725,7 @@ class WorkspaceBridge:
                 "diff": diff_text,
             }
 
-        undo_id = self._persist(target, raw_old, updated_text, newline)
+        undo_id = self._persist(target, raw_old, updated_text, newline, preimage_stat=preimage_stat)
         self._record_modification(rel_path, undo_id)
         return {
             "path": rel_path,

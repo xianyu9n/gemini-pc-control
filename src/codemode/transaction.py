@@ -4,14 +4,23 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
+import stat as stat_mod
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from ..mcp_server.tools_fs import _atomic_write_text, _written_sha256
+from ..mcp_server.tools_fs import _atomic_write_text, _encode_normalized_text, _written_sha256
 from ..security.sandbox import Sandbox, is_critical_write_target, is_within
-from ..security.undo import DEFAULT_MAX_ENTRIES, DEFAULT_MAX_TOTAL_BYTES, UndoEntry, UndoStore
+from ..security.undo import (
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    StatSignature,
+    UndoEntry,
+    UndoStore,
+    _is_mtime_safe,
+    _stat_signature,
+)
 
 # Serialize bridge mutations (not guest execution); late worker writes must not
 # race rollback after asyncio cancellation. External edits are checked by hash.
@@ -27,11 +36,26 @@ class _Change:
     new_dirs: list[Path]
 
 
-def _same_image(target: Path, expected: str | None) -> bool:
+def _same_image(
+    target: Path,
+    expected: str | None,
+    *,
+    expected_stat: StatSignature | None = None,
+) -> bool:
     if expected is None:
         return not os.path.lexists(target)
-    if not target.is_file() or target.is_symlink():
+    try:
+        st = target.lstat()
+    except OSError:
         return False
+    if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
+        return False
+    if (
+        expected_stat is not None
+        and _stat_signature(st) == expected_stat
+        and _is_mtime_safe(st.st_mtime_ns)
+    ):
+        return True
     with target.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest() == expected
 
@@ -48,14 +72,32 @@ class WriteJournal:
         self._latest: dict[Path, str] = {}
         self.closed = False
 
-    def _validate(self, target: Path, expected: str | None) -> None:
+    def _validate_path(self, target: Path) -> Path:
         checked = self.sandbox.check_write(str(target))
         if checked != target or not is_within(checked, self.root) or is_critical_write_target(checked):
             raise PermissionError("workspace scope changed")
-        if not _same_image(checked, expected):
+        return checked
+
+    def _validate(
+        self,
+        target: Path,
+        expected: str | None,
+        *,
+        expected_stat: StatSignature | None = None,
+    ) -> None:
+        checked = self._validate_path(target)
+        if not _same_image(checked, expected, expected_stat=expected_stat):
             raise RuntimeError("concurrent edit; refusing to overwrite")
 
-    def write(self, target: Path, before: bytes | None, text: str, newline: str) -> str:
+    def write(
+        self,
+        target: Path,
+        before: bytes | None,
+        text: str,
+        newline: str,
+        *,
+        preimage_stat: os.stat_result | None = None,
+    ) -> str:
         if self.closed:
             raise RuntimeError("transaction already closed")
         size = len(before) if before is not None else 0
@@ -64,20 +106,30 @@ class WriteJournal:
         expected = hashlib.sha256(before).hexdigest() if before is not None else None
         if target in self._latest and expected != self._latest[target]:
             raise RuntimeError("concurrent edit since last write")
-        self._validate(target, expected)
+        self._validate_path(target)
         parents = []
         parent = target.parent
         while parent != self.root and not parent.exists():
             parents.append(parent)
             parent = parent.parent
-        after_hash = _written_sha256(text, newline)
+        payload = _encode_normalized_text(text, newline)
+        after_hash = _written_sha256(payload, newline)
         with self.undo.staged_write(
-            target, tool="run_workspace_script", sha256_after=after_hash, defer_publish=True,
+            target,
+            tool="run_workspace_script",
+            sha256_after=after_hash,
+            defer_publish=True,
+            preimage_bytes=before,
+            preimage_sha256=expected,
+            preimage_stat=preimage_stat,
         ) as entry:
             if entry is None or entry.existed != (before is not None) or entry.sha256_before != expected:
                 raise RuntimeError("cannot capture a consistent pre-write snapshot")
             _atomic_write_text(
-                target, text, newline=newline, before_replace=lambda: self._validate(target, expected),
+                target,
+                payload,
+                newline=newline,
+                before_replace=lambda: self._validate(target, expected, expected_stat=entry.preimage_stat),
             )
             self._changes.append(_Change(target, before, after_hash, entry, parents))
         self._latest[target] = after_hash

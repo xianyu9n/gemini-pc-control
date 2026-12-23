@@ -88,7 +88,8 @@ def build_admin_routes(
         return _json({"ok": True, "lease_id": lease_id})
 
     async def list_undo(request: Request) -> JSONResponse:
-        return _json({"entries": deps.undo.list_entries(30)})
+        entries = await asyncio.to_thread(deps.undo.list_entries, 30)
+        return _json({"entries": entries})
 
     async def restore_undo(request: Request) -> JSONResponse:
         entry_id = request.path_params["entry_id"]

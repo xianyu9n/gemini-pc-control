@@ -13,6 +13,7 @@ import logging
 import os
 import secrets
 import shutil
+import stat as stat_mod
 import threading
 import time
 from collections import deque
@@ -30,6 +31,28 @@ logger = logging.getLogger("src.security.undo")
 DEFAULT_MAX_ENTRIES = 50
 DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_FILE_BYTES = 10 * 1024 * 1024
+_COPY_CHUNK_SIZE = 256 * 1024
+
+StatSignature = tuple[int, int, int, int]
+
+
+def _stat_signature(st: os.stat_result) -> StatSignature:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _mtime_granularity_ns(mtime_ns: int) -> int:
+    """Conservative filesystem timestamp granularity in nanoseconds."""
+    if mtime_ns % 1_000_000_000 == 0:
+        return 2_000_000_000
+    if mtime_ns % 1_000_000 == 0:
+        return 20_000_000
+    return 20_000_000 if os.name == "nt" else 5_000_000
+
+
+def _is_mtime_safe(mtime_ns: int, now_ns: int | None = None) -> bool:
+    """True only when mtime_ns is strictly older than the FS timestamp granularity window."""
+    current = time.time_ns() if now_ns is None else now_ns
+    return (current - mtime_ns) >= _mtime_granularity_ns(mtime_ns)
 
 
 def _file_sha256(path: Path) -> str:
@@ -41,6 +64,23 @@ def _file_sha256(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _copy_and_sha256(src: Path | str, dst: Path | str) -> tuple[str, int, os.stat_result]:
+    """Stream-copy src to dst while computing SHA-256 in a single pass, preserving metadata."""
+    digest = hashlib.sha256()
+    total = 0
+    with open(src, "rb") as reader, open(dst, "wb") as writer:
+        while True:
+            chunk = reader.read(_COPY_CHUNK_SIZE)
+            if not chunk:
+                break
+            writer.write(chunk)
+            digest.update(chunk)
+            total += len(chunk)
+        src_stat = os.fstat(reader.fileno())
+    shutil.copystat(src, dst)
+    return digest.hexdigest(), total, src_stat
 
 
 @dataclass
@@ -57,14 +97,26 @@ class UndoEntry:
     sha256_after: str | None = None
     staged: bool = False
     retry_after: str | None = None
+    preimage_stat: StatSignature | None = None
 
     def matches_preimage(self, target: Path) -> bool:
         if not self.existed:
             return not os.path.lexists(target)
-        return (
-            target.is_file() and not target.is_symlink() and target.stat().st_size == self.size_bytes
-            and _file_sha256(target) == self.sha256_before
-        )
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return False
+        if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
+            return False
+        if st.st_size != self.size_bytes:
+            return False
+        if (
+            self.preimage_stat is not None
+            and _stat_signature(st) == self.preimage_stat
+            and _is_mtime_safe(st.st_mtime_ns)
+        ):
+            return True
+        return _file_sha256(target) == self.sha256_before
 
     def public_view(self) -> dict[str, Any]:
         return {
@@ -97,7 +149,16 @@ class UndoStore:
         self._total_bytes = 0
         self._lock = threading.RLock()
 
-    def snapshot_before_write(self, target: Path, *, tool: str, staged: bool = False) -> UndoEntry | None:
+    def snapshot_before_write(
+        self,
+        target: Path,
+        *,
+        tool: str,
+        staged: bool = False,
+        preimage_bytes: bytes | None = None,
+        preimage_sha256: str | None = None,
+        preimage_stat: os.stat_result | None = None,
+    ) -> UndoEntry | None:
         """Legacy immediate snapshots remain supported. Real tools use staged_write()."""
         entry_id = "undo_" + secrets.token_hex(8)
         now = time.time()
@@ -105,10 +166,13 @@ class UndoStore:
         backup_path: str | None = None
         size_bytes = 0
         sha_before: str | None = None
+        preimage_sig: StatSignature | None = None
 
         if existed:
             try:
-                size_bytes = target.stat().st_size
+                st = os.lstat(target)
+                is_reg = stat_mod.S_ISREG(st.st_mode)
+                size_bytes = st.st_size if is_reg else target.stat().st_size
             except OSError:
                 return None
             if size_bytes > self._max_file_bytes:
@@ -116,8 +180,29 @@ class UndoStore:
             dest = self._dir / (entry_id + ".bak")
             try:
                 self._dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, dest)
-                sha_before = _file_sha256(dest)
+                if (
+                    preimage_bytes is not None
+                    and preimage_stat is not None
+                    and is_reg
+                    and len(preimage_bytes) == st.st_size
+                    and _stat_signature(st) == _stat_signature(preimage_stat)
+                ):
+                    with open(dest, "wb") as writer:
+                        writer.write(preimage_bytes)
+                    shutil.copystat(target, dest)
+                    sha_before = (
+                        preimage_sha256
+                        if preimage_sha256 is not None
+                        else hashlib.sha256(preimage_bytes).hexdigest()
+                    )
+                    preimage_sig = _stat_signature(st)
+                else:
+                    sha_before, size_bytes, copied_stat = _copy_and_sha256(target, dest)
+                    if size_bytes > self._max_file_bytes:
+                        self._unlink_backup(str(dest))
+                        return None
+                    if is_reg and _stat_signature(st) == _stat_signature(copied_stat):
+                        preimage_sig = _stat_signature(copied_stat)
                 backup_path = str(dest)
             except OSError as exc:
                 self._unlink_backup(str(dest))
@@ -134,6 +219,7 @@ class UndoStore:
             sha256_before=sha_before,
             created_at=now,
             staged=True,
+            preimage_stat=preimage_sig,
         )
         if not staged:
             self.publish([entry])
@@ -155,11 +241,26 @@ class UndoStore:
 
     @contextmanager
     def staged_write(
-        self, target: Path, *, tool: str, sha256_after: str, defer_publish: bool = False,
+        self,
+        target: Path,
+        *,
+        tool: str,
+        sha256_after: str,
+        defer_publish: bool = False,
+        preimage_bytes: bytes | None = None,
+        preimage_sha256: str | None = None,
+        preimage_stat: os.stat_result | None = None,
     ) -> Iterator[UndoEntry | None]:
         """Never expose an in-progress write to the undo UI or evict an existing record on failure."""
         with self._lock:
-            entry = self.snapshot_before_write(target, tool=tool, staged=True)
+            entry = self.snapshot_before_write(
+                target,
+                tool=tool,
+                staged=True,
+                preimage_bytes=preimage_bytes,
+                preimage_sha256=preimage_sha256,
+                preimage_stat=preimage_stat,
+            )
             if entry is not None:
                 entry.sha256_after = sha256_after
             try:
@@ -233,8 +334,8 @@ class UndoStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.parent / (".undo-restore-" + secrets.token_hex(6) + ".tmp")
             try:
-                shutil.copy2(entry.backup_path, tmp)
-                if entry.sha256_before is not None and _file_sha256(tmp) != entry.sha256_before:
+                copied_sha, _, _ = _copy_and_sha256(entry.backup_path, tmp)
+                if entry.sha256_before is not None and copied_sha != entry.sha256_before:
                     raise ValueError("备份校验失败: " + entry_id)
                 verify_target()
                 os.replace(tmp, target)
