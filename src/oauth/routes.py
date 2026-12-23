@@ -10,6 +10,7 @@ The SDK owns /authorize, /token, /register, /revoke and the RFC 8414 metadata.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import html
 import logging
@@ -367,7 +368,7 @@ def build_public_routes(settings: Settings, provider: LocalOwnerProvider) -> lis
                 status=410,
             )
         provider.limiter.record_success(key)
-        code = provider.issue_code(consumed)
+        code = await asyncio.to_thread(provider.issue_code, consumed)
         logger.info("主人批准了 %s 的授权请求（scope=%s）", consumed.client_id, consumed.scopes)
         redirect_url = build_callback_url(
             consumed.redirect_uri,
