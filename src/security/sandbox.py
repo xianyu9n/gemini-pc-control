@@ -68,6 +68,14 @@ def is_within(child: Path | str, parent: Path | str) -> bool:
     return child_text == parent_text or child_text.startswith(parent_text + os.sep)
 
 
+def _strip_trailing_dots_and_space(segment: str) -> str:
+    """Strip trailing dots and whitespace that Windows Win32 APIs silently ignore."""
+    end = len(segment)
+    while end > 0 and (segment[end - 1] == "." or segment[end - 1].isspace()):
+        end -= 1
+    return segment[:end]
+
+
 def _reject_unsafe_raw_path(raw: str) -> str:
     if "\x00" in raw:
         raise SecurityError("路径包含非法字符 (NUL)")
@@ -84,6 +92,13 @@ def _reject_unsafe_raw_path(raw: str) -> str:
     if colon_idx != -1:
         if colon_idx != 1 or not text[0].isalpha() or ":" in text[2:]:
             raise SecurityError("路径包含非法的冒号/NTFS 数据流语法")
+    # Reject path segments ending with dots or whitespace (Win32 silently strips them).
+    raw_normalized = raw.lstrip().replace("/", "\\")
+    for segment in raw_normalized.split("\\"):
+        if not segment or segment in (".", ".."):
+            continue
+        if segment.endswith(".") or segment[-1].isspace():
+            raise SecurityError("路径段禁止以点号或空白字符结尾")
     return text
 
 
@@ -196,13 +211,14 @@ def _windows_write_dirs() -> list[Path]:
 
 def is_critical_write_target(path: Path) -> str | None:
     """Return a reason string when writing *path* must always require L3 PIN approval."""
-    suffix = path.suffix.lower()
+    norm_name = _strip_trailing_dots_and_space(path.name)
+    suffix = Path(norm_name).suffix.lower() if norm_name else ""
     if suffix in CRITICAL_WRITE_SUFFIXES:
         return f"写入可执行/系统脚本文件 ({suffix})，需要 PIN 确认"
-    name_lower = path.name.lower()
+    name_lower = norm_name.lower()
     if name_lower in CRITICAL_WRITE_FILENAMES:
-        return f"写入高敏启动/任务配置文件 ({path.name})，需要 PIN 确认"
-    parts_lower = [part.lower() for part in path.parts]
+        return f"写入高敏启动/任务配置文件 ({norm_name})，需要 PIN 确认"
+    parts_lower = [_strip_trailing_dots_and_space(part).lower() for part in path.parts]
     for idx in range(len(parts_lower) - 1):
         if parts_lower[idx] == ".git" and parts_lower[idx + 1] == "hooks":
             return "写入 Git Hook 脚本 (.git/hooks)，需要 PIN 确认"

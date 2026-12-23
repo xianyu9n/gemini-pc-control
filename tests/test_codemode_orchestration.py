@@ -619,3 +619,72 @@ async def test_readonly_workspace_script_switch_is_independent(mcp: McpEnv) -> N
     )
     assert allowed["isError"] is False
     assert json.loads(text_of(allowed))["emitted"] == {"x": 2}
+
+
+async def test_readonly_script_blocks_frame_escape_and_allows_safe_stdlib(mcp: McpEnv) -> None:  # noqa: F811
+    (mcp.workspace / "data.txt").write_text("2026-05-01 alpha=10\n2026-05-02 beta=20\n", encoding="utf-8")
+
+    # Frame introspection escape must be rejected statically before spawning a guest.
+    escape_res = await call_tool(
+        mcp,
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "intent_summary": "验证拦截栈帧逃逸脚本",
+            "script": "g = (x for x in range(1))\nws.emit('leak', list(g.gi_frame.f_back.f_globals))",
+        },
+    )
+    assert escape_res["isError"] is False
+    escape_payload = json.loads(text_of(escape_res))
+    assert escape_payload["ok"] is False
+    assert escape_payload["error"]["code"] == "ast_validation_failed"
+    assert any(
+        issue["code"] == "forbidden_frame_attr"
+        for issue in escape_payload["error"]["validation_issues"]
+    )
+
+    # Legitimate allowlisted stdlib + ws script must continue to succeed under the allowlist audit hook.
+    safe_script = """
+import collections
+import datetime
+import difflib
+import fnmatch
+import json
+import re
+import statistics
+from pathlib import PureWindowsPath
+
+raw = ws.read_text("data.txt")
+nums = [int(x) for x in re.findall(r"=(\\d+)", raw)]
+dt = datetime.datetime.strptime("2026-05-01", "%Y-%m-%d")
+diff = list(difflib.unified_diff(["a\\n"], ["b\\n"]))
+ws.emit("mean", statistics.mean(nums))
+ws.emit("year", dt.year)
+ws.emit("path_name", PureWindowsPath("dir/data.txt").name)
+ws.emit("matched", fnmatch.fnmatch("data.txt", "*.txt"))
+ws.emit("counts", dict(collections.Counter("abb")))
+ws.emit("has_diff", bool(diff))
+ws.emit("json_ok", json.loads('{"ok": true}')["ok"])
+"""
+    safe_res = await call_tool(
+        mcp,
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "intent_summary": "验证白名单标准库在收紧审计钩子下正常工作",
+            "script": safe_script,
+        },
+    )
+    assert safe_res["isError"] is False, text_of(safe_res)
+    safe_payload = json.loads(text_of(safe_res))
+    assert safe_payload["ok"] is True, safe_payload
+    assert safe_payload["emitted"] == {
+        "mean": 15,
+        "year": 2026,
+        "path_name": "data.txt",
+        "matched": True,
+        "counts": {"a": 1, "b": 2},
+        "has_diff": True,
+        "json_ok": True,
+    }
+

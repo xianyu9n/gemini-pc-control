@@ -63,6 +63,24 @@ FORBIDDEN_DUNDER_NAMES: frozenset[str] = frozenset({
     "__package__",
 })
 
+#: Frame, generator, coroutine, and traceback introspection attributes blocked statically.
+FORBIDDEN_FRAME_ATTRS: frozenset[str] = frozenset({
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "tb_frame",
+    "tb_next",
+    "f_back",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_code",
+    "f_trace",
+})
+
 
 @dataclass(frozen=True)
 class ValidationIssue:
@@ -173,6 +191,12 @@ class _AstPolicyVisitor(ast.NodeVisitor):
                 node,
                 "forbidden_dunder_attr",
                 f"禁止访问双下划线属性: .{node.attr}",
+            )
+        elif node.attr in FORBIDDEN_FRAME_ATTRS:
+            self._add(
+                node,
+                "forbidden_frame_attr",
+                f"禁止访问栈帧或代码对象内省属性: .{node.attr}",
             )
         self.generic_visit(node)
 

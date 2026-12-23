@@ -30,11 +30,15 @@ import statistics
 import sys
 import traceback
 import types
-from typing import Any
+from typing import Any, Callable
 
 # Pre-load lazy datetime helper before arming the audit hook.
+_STRPTIME_MODULE: types.ModuleType | None = None
 try:
-    import _strptime  # noqa: F401
+    import _strptime as _strptime_mod
+
+    _STRPTIME_MODULE = _strptime_mod
+    del _strptime_mod
 except ImportError:  # pragma: no cover
     pass
 
@@ -98,65 +102,29 @@ _FORBIDDEN_BUILTIN_NAMES = frozenset({
     "copyright",
 })
 
-_BLOCKED_AUDIT_PREFIXES = (
-    "socket.",
-    "subprocess.",
-    "ctypes.",
-    "winreg.",
-    "os.",
-    "shutil.",
-    "urllib.",
-    "http.",
-    "ftplib.",
-    "smtplib.",
-    "telnetlib.",
-    "webbrowser.",
-    "multiprocessing.",
-)
-
-_BLOCKED_AUDIT_EXACT = frozenset({
-    "socket",
-    "ctypes",
-    "open",
-    "compile",
-    "code.__new__",
-    "sys.settrace",
-    "sys.setprofile",
-    "sys._getframe",
-    "sys._current_frames",
+_ALLOWED_AUDIT_EVENTS = frozenset({
+    "builtins.id",
 })
 
-_BLOCKED_IMPORT_TOP_LEVEL = frozenset({
-    "os",
-    "sys",
-    "subprocess",
-    "socket",
-    "urllib",
-    "http",
-    "ctypes",
-    "importlib",
-    "shutil",
-    "tempfile",
-    "winreg",
-    "multiprocessing",
-    "nt",
-    "posix",
-    "msvcrt",
-    "_winapi",
-    "_socket",
-    "_ctypes",
-    "_subprocess",
-    "io",
+_ALLOWED_AUDIT_IMPORTS = frozenset(_PREIMPORTED_MODULES) | frozenset({
+    "_strptime",
+})
+
+_POST_EXEC_TRACEBACK_ATTRS = frozenset({
+    "tb_frame",
+    "f_code",
+})
+
+_SENSITIVE_BOOTSTRAP_GLOBALS = frozenset({
     "builtins",
-    "inspect",
-    "gc",
-    "signal",
-    "threading",
-    "asyncio",
-    "ssl",
-    "ftplib",
-    "smtplib",
-    "webbrowser",
+    "sys",
+    "pathlib",
+    "io",
+    "importlib",
+    "_load_workspace_sdk_class",
+    "_require_low_integrity",
+    "_build_safe_builtins",
+    "_WORKSPACE_SDK_CLS",
 })
 
 
@@ -201,6 +169,8 @@ def _safe_import(
             if item not in _ALLOWED_PATHLIB_NAMES:
                 raise PermissionError(f"pathlib 禁止导入: {item}")
         return _SAFE_PATHLIB
+    if name == "_strptime" and _STRPTIME_MODULE is not None:
+        return _STRPTIME_MODULE
     mod = _PREIMPORTED_MODULES.get(name)
     if mod is None:
         raise PermissionError(f"Blocked module import: {name}")
@@ -217,8 +187,23 @@ def _build_safe_builtins() -> dict[str, Any]:
     return safe
 
 
-def make_audit_hook(allowed_code: types.CodeType) -> Any:
-    """Create a runtime audit hook that permits only the single compiled script."""
+def _scrub_bootstrap_globals(namespace: dict[str, Any]) -> None:
+    """Remove sensitive module-level references before executing untrusted code."""
+    for name in _SENSITIVE_BOOTSTRAP_GLOBALS:
+        namespace.pop(name, None)
+
+
+def _execute_user_code(compiled: types.CodeType, user_globals: dict[str, Any]) -> None:
+    """Run compiled user code in a frame isolated from host IPC locals."""
+    exec(compiled, user_globals, user_globals)  # noqa: S102
+
+
+def make_audit_hook(
+    allowed_code: types.CodeType,
+    *,
+    allow_traceback_inspection: Callable[[], bool] | None = None,
+) -> Any:
+    """Create a fail-closed runtime audit hook permitting only the single compiled script."""
     exec_consumed = False
 
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -228,16 +213,22 @@ def make_audit_hook(allowed_code: types.CodeType) -> Any:
                 exec_consumed = True
                 return
             raise PermissionError("Blocked by codemode audit hook: exec")
-        if event in _BLOCKED_AUDIT_EXACT:
-            raise PermissionError(f"Blocked by codemode audit hook: {event}")
-        for prefix in _BLOCKED_AUDIT_PREFIXES:
-            if event.startswith(prefix):
-                raise PermissionError(f"Blocked by codemode audit hook: {event}")
-        if event == "import" and args:
-            mod_name = str(args[0])
-            top = mod_name.split(".", 1)[0]
-            if top in _BLOCKED_IMPORT_TOP_LEVEL:
-                raise PermissionError(f"Blocked by codemode audit hook: import {mod_name}")
+        if event == "import":
+            if args and str(args[0]) in _ALLOWED_AUDIT_IMPORTS:
+                return
+            mod_name = str(args[0]) if args else "<unknown>"
+            raise PermissionError(f"Blocked by codemode audit hook: import {mod_name}")
+        if event in _ALLOWED_AUDIT_EVENTS:
+            return
+        if (
+            event == "object.__getattr__"
+            and allow_traceback_inspection is not None
+            and allow_traceback_inspection()
+            and len(args) >= 2
+            and args[1] in _POST_EXEC_TRACEBACK_ATTRS
+        ):
+            return
+        raise PermissionError(f"Blocked by codemode audit hook: {event}")
 
     return _audit_hook
 
@@ -406,6 +397,7 @@ def main() -> int:
         ipc_out.reconfigure(encoding="utf-8", errors="replace")
 
     rpc = _PipeRpcClient(ipc_in, ipc_out)
+    del ipc_in, ipc_out
     try:
         request = rpc.recv()
         if request == {"jsonrpc": "2.0", "id": 0, "method": "require_low_integrity"}:
@@ -496,15 +488,21 @@ def main() -> int:
         "ws": ws_sdk,
     }
 
-    # Arm the irremovable runtime audit hook right before entering exec().
-    sys.addaudithook(make_audit_hook(compiled))
+    # Arm the irremovable runtime audit hook and scrub sensitive bootstrap globals right before exec().
+    allow_tb = False
+    sys.addaudithook(make_audit_hook(compiled, allow_traceback_inspection=lambda: allow_tb))
+    _scrub_bootstrap_globals(globals())
 
     error_payload: dict[str, Any] | None = None
     try:
-        exec(compiled, user_globals, user_globals)  # noqa: S102
+        _execute_user_code(compiled, user_globals)
     except BaseException as exc:  # noqa: BLE001
         code, message = _classify_exception(exc)
-        err_lineno, err_code_line, err_tb = _format_user_traceback(exc, script)
+        allow_tb = True
+        try:
+            err_lineno, err_code_line, err_tb = _format_user_traceback(exc, script)
+        finally:
+            allow_tb = False
         error_payload = {
             "code": code,
             "type": type(exc).__name__,
