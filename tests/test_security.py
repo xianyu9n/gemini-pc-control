@@ -850,3 +850,168 @@ def test_critical_markers_ignore_single_quoted_literals_only(settings, store):
     ):
         assert classify_command(cmd, shell, sandbox, cwd=ws)[0] == "critical", (shell, cmd)
 
+
+# ---------------------------------------------------------------------------
+# Unified shell tokenization & wrapper unwrapping regression tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("command", [
+    "FOO=1 shutdown /s /t 0",
+    "FOO=1 BAR=2 shutdown /s /t 0",
+    "env FOO=1 shutdown /s /t 0",
+    "env -u PATH -i BAR=2 shutdown /s /t 0",
+    "/usr/bin/ENV -i shutdown /s /t 0",
+    "exec shutdown /s /t 0",
+    "exec -a fake shutdown /s /t 0",
+    "time shutdown /s /t 0",
+    "time -p shutdown /s /t 0",
+    "timeout 10 shutdown /s /t 0",
+    "timeout -k 5 10 shutdown /s /t 0",
+    "nice -n 5 shutdown /s /t 0",
+    "nice -10 shutdown /s /t 0",
+    "ionice -c 2 -n 7 shutdown /s /t 0",
+    "stdbuf -oL shutdown /s /t 0",
+    "setsid -f shutdown /s /t 0",
+    "xargs -I {} shutdown /s /t 0",
+    "xargs -i shutdown /s /t 0",
+    "builtin exec shutdown /s /t 0",
+    "command -p shutdown /s /t 0",
+    'sh"ut"down /s /t 0',
+    "sh'ut'down /s /t 0",
+    r"r\m -rf /",
+    'cmd /c "shutdown /s /t 0"',
+    'cmd /d /q /k "format C:"',
+    'bash -c "shutdown /s /t 0"',
+    'bash -lc "rm -rf /"',
+    'env -S "shutdown /s /t 0"',
+    "env --unknown-flag shutdown /s /t 0",
+])
+def test_command_guard_blocks_obfuscated_and_wrapped_destructive(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command)
+    with pytest.raises(SecurityError):
+        check_command(command, shell="git_bash")
+
+
+@pytest.mark.parametrize("command", [
+    'sh"ut"down /s /t 0',
+    'cmd /c "shutdown /s /t 0"',
+    'pwsh -NoProfile -Command "Stop-Computer -Force"',
+    r"Remove-Item -Recurse -Force C:\\",
+])
+def test_command_guard_blocks_obfuscated_destructive_in_pwsh(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="pwsh")
+
+
+@pytest.mark.parametrize("shell,command", [
+    # Inline POSIX env assignments
+    ("git_bash", 'FOO=1 python3 -c "print(\'SAFE_MARKER_ENV\')"'),
+    ("git_bash", "FOO=1 BAR=2 rm -rf ./build"),
+    # Wrapper chains with flags
+    ("git_bash", 'command python3 -c "print(\'SAFE_MARKER_WRAPPER\')"'),
+    ("git_bash", 'command -p python3 -c "print(1)"'),
+    ("git_bash", 'exec python3 -c "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'exec -l -a fake python3 -c "print(1)"'),
+    ("git_bash", 'env -u PATH python3 -c "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'env -i -u PATH FOO=1 python3 -c "print(1)"'),
+    ("git_bash", '/usr/bin/ENV -u PATH python3 -c "print(1)"'),
+    ("git_bash", 'env -S "python3 -c \'print(1)\'"'),
+    ("git_bash", 'sudo -u root -E FOO=1 python3 -c "print(1)"'),
+    ("git_bash", 'time -p python3 -c "print(1)"'),
+    ("git_bash", 'timeout 10 python3 -c "print(1)"'),
+    ("git_bash", 'timeout -k 5 10 nice -n 5 python3 -c "print(1)"'),
+    ("git_bash", 'ionice -c 2 -n 7 stdbuf -oL setsid -f python3 -c "print(1)"'),
+    ("git_bash", 'xargs -I {} python3 -c "print(1)"'),
+    ("git_bash", 'builtin command python3 -c "print(1)"'),
+    # Attached and bundled Python flags
+    ("git_bash", 'python3 -c"print(\'SAFE_MARKER_FLAG\')"'),
+    ("git_bash", 'python -c"print(1)"'),
+    ("git_bash", 'py -c"print(1)"'),
+    ("git_bash", 'python3 -Ic "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'python3 -uc "print(1)"'),
+    ("git_bash", 'python3 -uIc"print(1)"'),
+    ("git_bash", 'python3.11 -c "print(1)"'),
+    ("pwsh", 'python3 -c"print(1)"'),
+    ("pwsh", 'python3 -Ic "print(1)"'),
+    # Attached, bundled, and long Node flags
+    ("git_bash", 'node -e"console.log(1)"'),
+    ("git_bash", 'node -p"1+1"'),
+    ("git_bash", 'node --eval="console.log(1)"'),
+    ("git_bash", 'node --print="1+1"'),
+    ("git_bash", 'node -ie "1+1"'),
+    ("git_bash", 'node -cp "1+1"'),
+    ("pwsh", 'node --eval="1+1"'),
+    # pip/pip3 with leading flags before install/uninstall
+    ("git_bash", "pip -v install requests"),
+    ("git_bash", "pip3 --disable-pip-version-check --timeout 30 uninstall pkg"),
+    ("git_bash", "pip --python /usr/bin/python3 install requests"),
+    ("pwsh", "pip -q --no-cache-dir install requests"),
+    # Non-PowerShell tokens[1] == "=" must not bypass critical checks
+    ("git_bash", 'python3 = -c "print(1)"'),
+    # Windows path in git_bash still caught
+    ("git_bash", r"C:\Windows\System32\cmd.exe /c whoami"),
+    # Fail closed on unrecognized wrapper flags and malformed quotes/escapes
+    ("git_bash", 'env --unknown-flag python3 -c "print(1)"'),
+    ("git_bash", "sudo --bogus-flag echo hi"),
+    ("git_bash", 'echo "unclosed quote'),
+    ("git_bash", "echo trailing\\"),
+    ("pwsh", "echo 'unclosed quote"),
+])
+def test_classifier_catches_wrapper_quote_and_flag_bypasses(
+    shell: str, command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "critical", (shell, command)
+
+
+@pytest.mark.parametrize("shell,command,expected", [
+    ("git_bash", "NODE_ENV=test npm test", "high_risk"),
+    ("git_bash", "git status", "read_only"),
+    ("git_bash", "python3 -Wonce app.py", "high_risk"),
+    ("git_bash", "python3 -Xtracemalloc app.py", "high_risk"),
+    ("git_bash", "python3 app.py -- -c foo", "high_risk"),
+    ("git_bash", "node app.js -- -e 1", "high_risk"),
+    ("git_bash", "pip -v list", "high_risk"),
+    ("git_bash", "pip list", "read_only"),
+    ("git_bash", 'git commit -m "fix \\"quoted\\" text"', "high_risk"),
+    ("pwsh", "Get-Location", "read_only"),
+])
+def test_classifier_preserves_benign_developer_commands(
+    shell: str, command: str, expected: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == expected, (shell, command)
+
+
+@pytest.mark.parametrize("command", [
+    'FOO=1 python3 -c "print(\'SAFE_MARKER_ENV\')"',
+    'command python3 -c "print(\'SAFE_MARKER_WRAPPER\')"',
+    'exec python3 -c "print(\'SAFE_MARKER\')"',
+    'env -u PATH python3 -c "print(\'SAFE_MARKER\')"',
+    'python3 -c"print(\'SAFE_MARKER_FLAG\')"',
+    'python3 -Ic "print(\'SAFE_MARKER\')"',
+])
+async def test_run_bash_requires_pin_for_obfuscated_inline_python(
+    command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    call_result = await service.server.call_tool("run_bash", {"command": command, "cwd": str(ws)})
+    assert call_result.is_error is False
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required"
+    assert payload["risk_level"] == "critical"
+    assert payload["requires_pin"] is True
+
+
