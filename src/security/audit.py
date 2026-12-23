@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -24,17 +25,198 @@ ESTIMATOR_VERSION = "cjk_json_heuristic_v1"
 CODEMODE_TOOLS = frozenset({"run_workspace_script", "run_readonly_workspace_script"})
 
 _CJK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
-_JSON_PUNCT_RE = re.compile(r'[\{\}\[\]":,]')
+_CTRL_RE = re.compile(r"[\x00-\x07\x0b\x0e-\x1f]")
+_TOKEN_SAMPLE_THRESHOLD = 65536
+_TOKEN_SAMPLE_STRATA = 32
+_TOKEN_SAMPLE_SLICE_LEN = 512
+_UTF8_CHUNK_CHARS = 65536
+_MAX_MEASURE_DEPTH = 64
+_ASYNC_OFFLOAD_STR_THRESHOLD = 16384
+_ASYNC_OFFLOAD_CONTAINER_THRESHOLD = 32
+
+
+def _count_json_punct(text: str) -> int:
+    return (
+        text.count("{")
+        + text.count("}")
+        + text.count("[")
+        + text.count("]")
+        + text.count('"')
+        + text.count(":")
+        + text.count(",")
+    )
+
+
+def _count_json_escapes(text: str) -> int:
+    extra = (
+        text.count('"')
+        + text.count("\\")
+        + text.count("\n")
+        + text.count("\r")
+        + text.count("\t")
+        + text.count("\b")
+        + text.count("\f")
+    )
+    if _CTRL_RE.search(text):
+        extra += 5 * len(_CTRL_RE.findall(text))
+    return extra
+
+
+def _utf8_byte_len(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    n = len(text)
+    if n <= _UTF8_CHUNK_CHARS:
+        return len(text.encode("utf-8"))
+    total = 0
+    for idx in range(0, n, _UTF8_CHUNK_CHARS):
+        total += len(text[idx : idx + _UTF8_CHUNK_CHARS].encode("utf-8"))
+    return total
+
+
+def _weighted_text_tokens(text: str, *, include_json_escapes: bool = False) -> tuple[float, int]:
+    """Return (weighted_tokens, extra_escape_chars) using exact scan <= 65536 chars and stratified O(1) sampling above."""
+    n = len(text)
+    if n == 0:
+        return 0.0, 0
+    is_ascii = text.isascii()
+    if n <= _TOKEN_SAMPLE_THRESHOLD:
+        cjk_chars = 0 if is_ascii else len(_CJK_RE.findall(text))
+        punct_chars = _count_json_punct(text)
+        extra_esc = _count_json_escapes(text) if include_json_escapes else 0
+        other_chars = n - cjk_chars - punct_chars + extra_esc
+        return cjk_chars * 0.72 + punct_chars * 0.35 + other_chars * 0.25, extra_esc
+
+    strata = _TOKEN_SAMPLE_STRATA
+    slice_len = _TOKEN_SAMPLE_SLICE_LEN
+    step = (n - slice_len) // (strata - 1)
+    sample_cjk = 0
+    sample_punct = 0
+    sample_esc = 0
+    sampled_len = strata * slice_len
+
+    for i in range(strata):
+        start = i * step
+        chunk = text[start : start + slice_len]
+        if not is_ascii and not chunk.isascii():
+            sample_cjk += len(_CJK_RE.findall(chunk))
+        sample_punct += _count_json_punct(chunk)
+        if include_json_escapes:
+            sample_esc += _count_json_escapes(chunk)
+
+    scale = n / sampled_len
+    sample_other = sampled_len - sample_cjk - sample_punct + sample_esc
+    weighted = (sample_cjk * 0.72 + sample_punct * 0.35 + sample_other * 0.25) * scale
+    est_extra_esc = int(round(sample_esc * scale)) if include_json_escapes else 0
+    return weighted, est_extra_esc
 
 
 def estimate_tokens(text: str) -> int:
     """Deterministic, offline CJK+JSON-aware token estimate (aligned with benchmarks/harness.py)."""
     if not text:
         return 0
-    cjk_chars = len(_CJK_RE.findall(text))
-    punct_chars = len(_JSON_PUNCT_RE.findall(text))
-    other_chars = len(text) - cjk_chars - punct_chars
-    return max(1, int(math.ceil(cjk_chars * 0.72 + punct_chars * 0.35 + other_chars * 0.25)))
+    weighted, _ = _weighted_text_tokens(text)
+    return max(1, int(math.ceil(weighted)))
+
+
+def _measure_json_str(text: str) -> tuple[int, int, float]:
+    """Return (utf8_bytes, chars, weighted_tokens) for a string serialized inside JSON."""
+    raw_bytes = _utf8_byte_len(text)
+    raw_chars = len(text)
+    weighted, extra_esc = _weighted_text_tokens(text, include_json_escapes=True)
+    # Surrounding quotes add 2 bytes, 2 chars, and 2 JSON punctuation chars (2 * 0.35).
+    return raw_bytes + extra_esc + 2, raw_chars + extra_esc + 2, weighted + 0.70
+
+
+def _measure_json_leaf(obj: Any) -> tuple[int, int, float]:
+    try:
+        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception:  # pragma: no cover - defensive fallback for exotic objects
+        raw = str(obj)
+    weighted, _ = _weighted_text_tokens(raw)
+    return _utf8_byte_len(raw), len(raw), weighted
+
+
+def _measure_json_node(obj: Any, visited: set[int], depth: int) -> tuple[int, int, float]:
+    """Recursively measure a JSON-like value without serializing container trees."""
+    if obj is None:
+        return 4, 4, 1.0  # "null": 4 * 0.25
+    if isinstance(obj, bool):
+        return (4, 4, 1.0) if obj else (5, 5, 1.25)  # "true" / "false"
+    if isinstance(obj, str):
+        return _measure_json_str(obj)
+    if isinstance(obj, int):
+        raw = str(obj)
+        n = len(raw)
+        return n, n, n * 0.25
+    if isinstance(obj, float):
+        return _measure_json_leaf(obj)
+
+    if isinstance(obj, Mapping):
+        obj_id = id(obj)
+        if obj_id in visited:
+            # Safe cyclic placeholder "{...}": 5 bytes, 5 chars, 2 punct + 3 other
+            return 5, 5, 1.45
+        if depth >= _MAX_MEASURE_DEPTH:
+            raw = str(obj)
+            weighted, _ = _weighted_text_tokens(raw)
+            return _utf8_byte_len(raw), len(raw), weighted
+        n_items = len(obj)
+        if n_items == 0:
+            return 2, 2, 0.70  # "{}"
+        visited.add(obj_id)
+        try:
+            # '{' + '}' + (n_items - 1) ',' + n_items ':' => 2 * n_items + 1 JSON punct chars
+            punct_delims = 2 * n_items + 1
+            total_b = punct_delims
+            total_c = punct_delims
+            total_w = punct_delims * 0.35
+            for key, val in obj.items():
+                if isinstance(key, str):
+                    kb, kc, kw = _measure_json_str(key)
+                elif key is None:
+                    kb, kc, kw = 6, 6, 1.70  # '"null"': 2 punct + 4 other
+                elif isinstance(key, bool):
+                    kb, kc, kw = (6, 6, 1.70) if key else (7, 7, 1.95)
+                else:
+                    kb, kc, kw = _measure_json_str(str(key))
+                vb, vc, vw = _measure_json_node(val, visited, depth + 1)
+                total_b += kb + vb
+                total_c += kc + vc
+                total_w += kw + vw
+            return total_b, total_c, total_w
+        finally:
+            visited.discard(obj_id)
+
+    if isinstance(obj, (list, tuple)):
+        obj_id = id(obj)
+        if obj_id in visited:
+            # Safe cyclic placeholder "[...]": 5 bytes, 5 chars, 2 punct + 3 other
+            return 5, 5, 1.45
+        if depth >= _MAX_MEASURE_DEPTH:
+            raw = str(obj)
+            weighted, _ = _weighted_text_tokens(raw)
+            return _utf8_byte_len(raw), len(raw), weighted
+        n_items = len(obj)
+        if n_items == 0:
+            return 2, 2, 0.70  # "[]"
+        visited.add(obj_id)
+        try:
+            # '[' + ']' + (n_items - 1) ',' => n_items + 1 JSON punct chars
+            punct_delims = n_items + 1
+            total_b = punct_delims
+            total_c = punct_delims
+            total_w = punct_delims * 0.35
+            for item in obj:
+                ib, ic, iw = _measure_json_node(item, visited, depth + 1)
+                total_b += ib
+                total_c += ic
+                total_w += iw
+            return total_b, total_c, total_w
+        finally:
+            visited.discard(obj_id)
+
+    return _measure_json_leaf(obj)
 
 
 def measure_payload(payload: Any) -> tuple[int, int, int]:
@@ -44,7 +226,7 @@ def measure_payload(payload: Any) -> tuple[int, int, int]:
     if isinstance(payload, str):
         if not payload:
             return 0, 0, 0
-        return len(payload.encode("utf-8")), len(payload), estimate_tokens(payload)
+        return _utf8_byte_len(payload), len(payload), estimate_tokens(payload)
     if isinstance(payload, (bytes, bytearray)):
         size = len(payload)
         return size, 0, max(1, math.ceil(size / 4)) if size else 0
@@ -70,16 +252,57 @@ def measure_payload(payload: Any) -> tuple[int, int, int]:
             total_c += c
             total_t += t
         return total_b, total_c, total_t
-    try:
-        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
-    except Exception:  # pragma: no cover - defensive fallback for exotic objects
-        raw = str(payload)
-    return len(raw.encode("utf-8")), len(raw), estimate_tokens(raw)
+    total_b, total_c, total_w = _measure_json_node(payload, set(), 0)
+    return total_b, total_c, max(1, int(math.ceil(total_w))) if total_c else 0
+
+
+def _payload_needs_offload(payload: Any, depth: int = 0) -> bool:
+    """Fast O(1) shallow heuristic to decide if measuring payload should offload to a worker thread."""
+    if payload is None or isinstance(payload, (bool, int, float)):
+        return False
+    if isinstance(payload, str):
+        return len(payload) > _ASYNC_OFFLOAD_STR_THRESHOLD
+    if isinstance(payload, (bytes, bytearray)):
+        return False
+    raw_text = getattr(payload, "text", None)
+    if isinstance(raw_text, str) and not isinstance(payload, Mapping):
+        return len(raw_text) > _ASYNC_OFFLOAD_STR_THRESHOLD
+    if isinstance(payload, Mapping):
+        if len(payload) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+            return True
+        if depth >= 2:
+            return len(payload) > 0
+        shallow_chars = 0
+        for k, v in payload.items():
+            if isinstance(k, str):
+                shallow_chars += len(k)
+            if isinstance(v, str):
+                shallow_chars += len(v)
+                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                    return True
+            elif _payload_needs_offload(v, depth + 1):
+                return True
+        return False
+    if isinstance(payload, (list, tuple)):
+        if len(payload) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+            return True
+        if depth >= 2:
+            return len(payload) > 0
+        shallow_chars = 0
+        for item in payload:
+            if isinstance(item, str):
+                shallow_chars += len(item)
+                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                    return True
+            elif _payload_needs_offload(item, depth + 1):
+                return True
+        return False
+    return False
 
 
 def build_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
     """Compute non-sensitive I/O size and estimated token metrics for a single tool_call."""
-    req_bytes, req_chars, est_req_tokens = measure_payload(dict(arguments)) if arguments else (0, 0, 0)
+    req_bytes, req_chars, est_req_tokens = measure_payload(arguments) if arguments else (0, 0, 0)
     res_bytes, res_chars, est_res_tokens = measure_payload(response)
     return {
         "request_bytes": req_bytes,
@@ -90,6 +313,13 @@ def build_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict
         "est_response_tokens": est_res_tokens,
         "est_total_tokens": est_req_tokens + est_res_tokens,
     }
+
+
+async def async_build_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
+    """Compute I/O metrics asynchronously, offloading large or high-fan-out payloads off the event loop."""
+    if (arguments and _payload_needs_offload(arguments)) or _payload_needs_offload(response):
+        return await asyncio.to_thread(build_io_metrics, arguments, response)
+    return build_io_metrics(arguments, response)
 
 
 def _nonneg_int(value: Any) -> int:

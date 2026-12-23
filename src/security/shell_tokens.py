@@ -1,0 +1,425 @@
+"""Shared shell-aware tokenization and execution-wrapper unwrapping.
+
+Used by both ``command_guard.py`` (hard destructive blockers) and
+``command_classifier.py`` (L3 PIN critical classification) so every command
+reaches policy checks with its true executable and normalized flags.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from dataclasses import dataclass
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
+_NUMERIC_FLAG_RE = re.compile(r"^(?:[+-]\d+|--\d+)$")
+_PWSH_HERESTRING_RE = re.compile(
+    r"""@'[ \t]*\r?\n.*?\r?\n'@|@"[ \t]*\r?\n.*?\r?\n"@""",
+    re.DOTALL,
+)
+_CMD_PRE_FLAGS = frozenset({
+    "/q", "/d", "/a", "/u", "/s",
+    "/e:on", "/e:off", "/v:on", "/v:off", "/f:on", "/f:off",
+})
+_POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash"})
+_PWSH_SHELLS = frozenset({"pwsh", "powershell"})
+
+
+@dataclass(frozen=True)
+class TokenizeResult:
+    """Normalized tokens for a single shell segment."""
+
+    tokens: list[str]
+    malformed: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class UnwrapResult:
+    """Result of stripping inline env assignments and execution wrappers."""
+
+    tokens: list[str]
+    saw_wrappers: tuple[str, ...] = ()
+    nested_commands: tuple[str, ...] = ()
+    ambiguous: bool = False
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class _WrapperSpec:
+    bool_flags: frozenset[str] = frozenset()
+    value_flags: frozenset[str] = frozenset()
+    short_bool_chars: str = ""
+    short_value_chars: str = ""
+    allow_env_after: bool = False
+    positional_prefix_count: int = 0
+    allow_single_dash: bool = False
+    allow_numeric_flag: bool = False
+    nested_value_flags: frozenset[str] = frozenset()
+    optional_eq_flags: frozenset[str] = frozenset()
+
+
+_WRAPPER_SPECS: dict[str, _WrapperSpec] = {
+    "&": _WrapperSpec(),
+    ".": _WrapperSpec(),
+    "call": _WrapperSpec(),
+    "nohup": _WrapperSpec(),
+    "builtin": _WrapperSpec(),
+    "command": _WrapperSpec(
+        bool_flags=frozenset({"-p", "-v", "-V"}),
+        short_bool_chars="pvV",
+    ),
+    "exec": _WrapperSpec(
+        bool_flags=frozenset({"-c", "-l"}),
+        value_flags=frozenset({"-a"}),
+        short_bool_chars="cl",
+        short_value_chars="a",
+    ),
+    "env": _WrapperSpec(
+        bool_flags=frozenset({"-i", "-0", "-v", "--ignore-environment", "--null", "--debug"}),
+        value_flags=frozenset({
+            "-u", "-C", "-S",
+            "--unset", "--chdir", "--split-string",
+            "--block-signal", "--default-signal", "--ignore-signal", "--argv0",
+        }),
+        short_bool_chars="i0v",
+        short_value_chars="uCS",
+        allow_env_after=True,
+        allow_single_dash=True,
+        nested_value_flags=frozenset({"-S", "--split-string"}),
+    ),
+    "sudo": _WrapperSpec(
+        bool_flags=frozenset({
+            "-A", "-b", "-E", "-H", "-i", "-k", "-K", "-l", "-n", "-P", "-S", "-s", "-v",
+            "--askpass", "--background", "--preserve-env", "--set-home", "--login",
+            "--reset-timestamp", "--remove-timestamp", "--list", "--non-interactive",
+            "--preserve-groups", "--stdin", "--shell", "--validate",
+        }),
+        value_flags=frozenset({
+            "-C", "-D", "-g", "-h", "-p", "-R", "-r", "-t", "-T", "-U", "-u",
+            "--close-from", "--chdir", "--group", "--host", "--prompt", "--chroot",
+            "--role", "--type", "--command-timeout", "--other-user", "--user",
+        }),
+        short_bool_chars="AbEHikKlnPSsv",
+        short_value_chars="CDghpRrtTUu",
+        allow_env_after=True,
+        optional_eq_flags=frozenset({"--preserve-env"}),
+    ),
+    "time": _WrapperSpec(
+        bool_flags=frozenset({
+            "-p", "-v", "-a", "-q",
+            "--portability", "--verbose", "--quiet", "--append",
+        }),
+        value_flags=frozenset({"-f", "-o", "--format", "--output"}),
+        short_bool_chars="pvaq",
+        short_value_chars="fo",
+    ),
+    "timeout": _WrapperSpec(
+        bool_flags=frozenset({"-v", "--preserve-status", "--foreground", "--verbose"}),
+        value_flags=frozenset({"-k", "-s", "--kill-after", "--signal"}),
+        short_bool_chars="v",
+        short_value_chars="ks",
+        positional_prefix_count=1,
+    ),
+    "nice": _WrapperSpec(
+        value_flags=frozenset({"-n", "--adjustment"}),
+        short_value_chars="n",
+        allow_numeric_flag=True,
+    ),
+    "ionice": _WrapperSpec(
+        bool_flags=frozenset({"-t", "--ignore"}),
+        value_flags=frozenset({"-c", "-n", "--class", "--classdata"}),
+        short_bool_chars="t",
+        short_value_chars="cn",
+    ),
+    "stdbuf": _WrapperSpec(
+        value_flags=frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+        short_value_chars="ioe",
+    ),
+    "setsid": _WrapperSpec(
+        bool_flags=frozenset({"-c", "-f", "-w", "--ctty", "--fork", "--wait"}),
+        short_bool_chars="cfw",
+    ),
+    "xargs": _WrapperSpec(
+        bool_flags=frozenset({
+            "-0", "-o", "-p", "-r", "-t", "-x", "-i", "-e", "-l",
+            "--null", "--open-tty", "--interactive", "--no-run-if-empty", "--verbose", "--exit",
+        }),
+        value_flags=frozenset({
+            "-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s",
+            "--arg-file", "--delimiter", "--eof", "--replace",
+            "--max-lines", "--max-args", "--max-procs", "--max-chars", "--process-slot-var",
+        }),
+        short_bool_chars="0oprtx",
+        short_value_chars="adEILnsP",
+    ),
+}
+
+
+def strip_unescaped_quotes(token: str) -> str:
+    """Strip outer and mid-word single/double quotes while preserving backslashes."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    for ch in token:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def strip_exe_name(token: str) -> str:
+    """Normalize an executable or wrapper token to its lowercase basename without Windows extensions."""
+    cleaned = strip_unescaped_quotes(token.strip())
+    name = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
+    for ext in (".exe", ".com", ".bat", ".cmd"):
+        if name.endswith(ext):
+            name = name[: -len(ext)]
+            break
+    return name
+
+
+def is_env_assignment(token: str) -> bool:
+    """Return True for inline POSIX environment variable assignments (``VAR=VALUE``)."""
+    return bool(_ENV_ASSIGN_RE.match(token))
+
+
+def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
+    """Tokenize a single shell segment, normalizing mid-word quotes and reporting malformed syntax."""
+    text = segment.strip().lstrip("(").rstrip(")").strip()
+    if not text:
+        return TokenizeResult(tokens=[], malformed=False)
+
+    if posix:
+        try:
+            raw_tokens = shlex.split(text, posix=True)
+            return TokenizeResult(tokens=raw_tokens, malformed=False)
+        except ValueError as exc:
+            fallback = [strip_unescaped_quotes(tok) for tok in text.split()]
+            fallback = [tok for tok in fallback if tok]
+            return TokenizeResult(tokens=fallback, malformed=True, reason=str(exc))
+
+    pwsh_text = _PWSH_HERESTRING_RE.sub("''", text)
+    try:
+        raw_tokens = shlex.split(pwsh_text, posix=False)
+    except ValueError as exc:
+        fallback = [strip_unescaped_quotes(tok) for tok in text.split()]
+        fallback = [tok for tok in fallback if tok]
+        return TokenizeResult(tokens=fallback, malformed=True, reason=str(exc))
+
+    normalized = [strip_unescaped_quotes(tok) for tok in raw_tokens]
+    return TokenizeResult(tokens=[tok for tok in normalized if tok], malformed=False)
+
+
+def _extract_posix_shell_nested(tokens: list[str]) -> str | None:
+    """Extract the inner command string from ``bash -c '...'`` / ``sh -lc '...'``."""
+    idx = 1
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            return None
+        if tok == "-c":
+            return tokens[idx + 1] if idx + 1 < n else None
+        if tok in {"-o", "+o"}:
+            idx += 2
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+            flags = tok[1:]
+            if "c" in flags and flags.isalpha():
+                return tokens[idx + 1] if idx + 1 < n else None
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _extract_pwsh_nested(tokens: list[str]) -> str | None:
+    """Extract the inner command string from ``pwsh -Command '...'`` / ``powershell -c '...'``."""
+    idx = 1
+    n = len(tokens)
+    while idx < n:
+        low = tokens[idx].lower()
+        if low in {"-c", "-command"}:
+            if idx + 1 >= n:
+                return None
+            return " ".join(tokens[idx + 1 :])
+        if low in {"-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd"}:
+            idx += 2
+            continue
+        if low.startswith("-"):
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _consume_wrapper_options(
+    wrapper: str,
+    spec: _WrapperSpec,
+    tokens: list[str],
+    start_idx: int,
+    nested_commands: list[str],
+) -> tuple[int, bool, str]:
+    """Advance past known flags for ``wrapper``. Returns ``(next_idx, ambiguous, reason)``."""
+    idx = start_idx
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if spec.allow_single_dash and tok == "-":
+            idx += 1
+            continue
+        if spec.allow_numeric_flag and _NUMERIC_FLAG_RE.fullmatch(tok):
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            if "=" in tok:
+                flag, val = tok.split("=", 1)
+                if flag in spec.value_flags or flag in spec.optional_eq_flags:
+                    if flag in spec.nested_value_flags and val:
+                        nested_commands.append(val)
+                    idx += 1
+                    continue
+                return idx, True, f"unrecognized {wrapper} flag: {tok}"
+            if tok in spec.bool_flags:
+                idx += 1
+                continue
+            if tok in spec.value_flags:
+                if idx + 1 >= n:
+                    return idx, True, f"missing value for {wrapper} flag: {tok}"
+                if tok in spec.nested_value_flags and tokens[idx + 1]:
+                    nested_commands.append(tokens[idx + 1])
+                idx += 2
+                continue
+            return idx, True, f"unrecognized {wrapper} flag: {tok}"
+
+        if tok.startswith("-") and len(tok) >= 2:
+            if tok in spec.bool_flags:
+                idx += 1
+                continue
+            if tok in spec.value_flags:
+                if idx + 1 >= n:
+                    return idx, True, f"missing value for {wrapper} flag: {tok}"
+                if tok in spec.nested_value_flags and tokens[idx + 1]:
+                    nested_commands.append(tokens[idx + 1])
+                idx += 2
+                continue
+
+            # Walk bundled short flags and/or attached short value flags (e.g. -iv, -uPATH, -n5, -I{})
+            matched_short = False
+            pos = 1
+            while pos < len(tok):
+                ch = tok[pos]
+                if ch in spec.short_bool_chars:
+                    pos += 1
+                    continue
+                if ch in spec.short_value_chars:
+                    attached = tok[pos + 1 :]
+                    short_flag = f"-{ch}"
+                    if attached:
+                        if short_flag in spec.nested_value_flags:
+                            nested_commands.append(attached)
+                        idx += 1
+                    else:
+                        if idx + 1 >= n:
+                            return idx, True, f"missing value for {wrapper} flag: {tok}"
+                        if short_flag in spec.nested_value_flags and tokens[idx + 1]:
+                            nested_commands.append(tokens[idx + 1])
+                        idx += 2
+                    matched_short = True
+                    break
+                return idx, True, f"unrecognized {wrapper} flag: {tok}"
+            if matched_short:
+                continue
+            idx += 1
+            continue
+
+        break
+
+    if spec.positional_prefix_count > 0:
+        idx = min(n, idx + spec.positional_prefix_count)
+
+    return idx, False, ""
+
+
+def unwrap_command_tokens(
+    tokens: list[str],
+    *,
+    allow_env_assignments: bool = True,
+) -> UnwrapResult:
+    """Strip inline POSIX env assignments and execution wrappers to expose the real command."""
+    idx = 0
+    n = len(tokens)
+    saw_wrappers: list[str] = []
+    nested_commands: list[str] = []
+
+    while idx < n:
+        if allow_env_assignments and is_env_assignment(tokens[idx]):
+            idx += 1
+            continue
+
+        cmd = strip_exe_name(tokens[idx])
+
+        # Handle Windows `cmd [/q /d ...] /c|/k ...`
+        if cmd == "cmd":
+            scan = idx + 1
+            while scan < n and tokens[scan].lower() in _CMD_PRE_FLAGS:
+                scan += 1
+            if scan < n and tokens[scan].lower() in {"/c", "/k"}:
+                saw_wrappers.append("cmd")
+                idx = scan + 1
+                if idx < n:
+                    rest = tokens[idx:]
+                    if len(rest) == 1 and any(ch in rest[0] for ch in (" ", "\t", ";", "&", "|", "\n", "\r")):
+                        nested_commands.append(rest[0])
+                continue
+            break
+
+        spec = _WRAPPER_SPECS.get(cmd)
+        if spec is not None:
+            saw_wrappers.append(cmd)
+            next_idx, ambiguous, reason = _consume_wrapper_options(
+                cmd, spec, tokens, idx + 1, nested_commands
+            )
+            if ambiguous:
+                return UnwrapResult(
+                    tokens=tokens[next_idx:],
+                    saw_wrappers=tuple(saw_wrappers),
+                    nested_commands=tuple(nested_commands),
+                    ambiguous=True,
+                    reason=reason,
+                )
+            idx = next_idx
+            if spec.allow_env_after:
+                while idx < n and is_env_assignment(tokens[idx]):
+                    idx += 1
+            continue
+
+        # Capture nested command strings for POSIX/PowerShell subshells without hiding the shell itself
+        if cmd in _POSIX_SHELLS:
+            nested = _extract_posix_shell_nested(tokens[idx:])
+            if nested:
+                nested_commands.append(nested)
+        elif cmd in _PWSH_SHELLS:
+            nested = _extract_pwsh_nested(tokens[idx:])
+            if nested:
+                nested_commands.append(nested)
+        break
+
+    return UnwrapResult(
+        tokens=tokens[idx:],
+        saw_wrappers=tuple(saw_wrappers),
+        nested_commands=tuple(nested_commands),
+        ambiguous=False,
+        reason="",
+    )

@@ -20,9 +20,24 @@ from __future__ import annotations
 
 import os
 import re
+import stat as stat_mod
 from pathlib import Path
 
 from ..config import Settings, StateStore, project_root
+
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def is_reparse_or_symlink(path: Path | str, *, st: os.stat_result | None = None) -> bool:
+    """True for POSIX symlinks AND Windows NTFS Junctions / mount points (Python 3.11 safe)."""
+    try:
+        info = st if st is not None else os.lstat(path)
+    except OSError:
+        return True
+    if stat_mod.S_ISLNK(info.st_mode):
+        return True
+    attrs = getattr(info, "st_file_attributes", 0)
+    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 class SecurityError(Exception):

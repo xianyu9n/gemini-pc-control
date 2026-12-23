@@ -13,6 +13,7 @@ import httpx
 
 from src.config import Settings, StateStore
 from src.hot_reload import SupervisorRuntime
+from src.main_server import AdminBootstrapStore
 from src.oauth.store import OAuthStore
 from src.security.approval import ApprovalQueue
 from src.tunnel.base import TunnelController, TunnelProvider, TunnelState
@@ -143,16 +144,44 @@ async def test_blue_green_reload_zero_502_and_preserves_state(settings: Settings
     tunnel = TunnelController(_FakeTunnel(settings), store)
     await tunnel.start()
 
-    supervisor = SupervisorRuntime(settings, store, tunnel, startup_timeout=25.0, drain_timeout=8.0)
+    bootstrap_store = AdminBootstrapStore()
+    bootstrap_code = bootstrap_store.issue()
+    supervisor = SupervisorRuntime(
+        settings,
+        store,
+        tunnel,
+        bootstrap_store=bootstrap_store,
+        startup_timeout=25.0,
+        drain_timeout=8.0,
+    )
     await supervisor.start()
 
     pub_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.public_port}", timeout=20.0, trust_env=False)
     adm_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=20.0, trust_env=False)
     try:
-        # 1. Fetch /ui to obtain the pinned admin_token cookie
+        # 1. Unauthenticated /ui must not mint admin_token; authenticate via single-use bootstrap code
+        anon_ui = await adm_client.get("/ui")
+        assert anon_ui.status_code == 401
+        assert "admin_token" not in adm_client.cookies
+
+        boot_resp = await adm_client.get(f"/ui/bootstrap?code={bootstrap_code}", follow_redirects=False)
+        assert boot_resp.status_code == 303
+        assert boot_resp.headers["location"] == "/ui"
+        assert boot_resp.headers["cache-control"] == "no-store"
+        assert boot_resp.headers["referrer-policy"] == "no-referrer"
+        assert "admin_token" in adm_client.cookies
+
         ui_resp = await adm_client.get("/ui")
         assert ui_resp.status_code == 200
-        assert "admin_token" in adm_client.cookies
+        assert "set-cookie" not in ui_resp.headers
+
+        # Bootstrap code is single-use and cannot be replayed
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=10.0, trust_env=False
+        ) as replay_client:
+            replay_resp = await replay_client.get(f"/ui/bootstrap?code={bootstrap_code}", follow_redirects=False)
+            assert replay_resp.status_code == 401
+            assert "admin_token" not in replay_client.cookies
 
         ping1 = (await adm_client.get("/api/ping")).json()
         pid1 = ping1["pid"]
@@ -346,3 +375,19 @@ async def test_drain_pipe_forwards_worker_logs_without_access_duplicates(caplog:
     assert any(lvl == logging.WARNING and "src.oauth.middleware: rejected /mcp (401)" in msg for lvl, msg in by_msg)
     assert any(lvl == logging.ERROR and "Traceback (most recent call last):" in msg for lvl, msg in by_msg)
     assert any(lvl == logging.ERROR and 'File "x.py"' in msg for lvl, msg in by_msg)
+
+
+async def test_reverse_proxy_keepalive_expiry_outlives_poll_intervals() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    proxy = AsyncReverseProxy(lambda: None)
+    try:
+        pool = getattr(proxy._client._transport, "_pool", None)
+        assert pool is not None
+        keepalive_expiry = getattr(pool, "_keepalive_expiry", None)
+        assert isinstance(keepalive_expiry, (int, float))
+        assert keepalive_expiry == 30.0
+        assert keepalive_expiry > 15.0
+    finally:
+        await proxy.aclose()
+

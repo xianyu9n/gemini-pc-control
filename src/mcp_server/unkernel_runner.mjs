@@ -7,6 +7,7 @@
  * - Ephemeral in-memory execution (no persistent data disk).
  */
 
+import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -35,11 +36,16 @@ async function main() {
   const command = String(cfg.command || "");
   const distro = cfg.distro === "alpine" ? "alpine" : "none";
   const workspaceRoot = cfg.workspace_root ? String(cfg.workspace_root) : null;
+  const mountRoot = cfg.mount_root ? String(cfg.mount_root) : null;
   const memoryMiB = Math.max(64, Math.min(Number(cfg.memory_mib) || 128, 512));
   const timeoutSec = Math.max(1, Math.min(Number(cfg.timeout_sec) || 20, 60));
 
   if (!packageDir) {
     emitResult({ ok: false, error: "package_dir is required" });
+    process.exit(2);
+  }
+  if (workspaceRoot && !mountRoot) {
+    emitResult({ ok: false, error: "mount_root is required when workspace_root is set" });
     process.exit(2);
   }
 
@@ -54,11 +60,15 @@ async function main() {
   let vm = null;
   try {
     vm = await createKernel(kernelOpts);
-    if (workspaceRoot) {
-      await vm.mount("/work", nodeFs(workspaceRoot), { readOnly: true });
+    if (mountRoot) {
+      const st = fs.lstatSync(mountRoot);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new Error(`Invalid mount_root (must be a real directory): ${mountRoot}`);
+      }
+      await vm.mount("/work", nodeFs(mountRoot), { readOnly: true });
     }
     const execOpts = { timeout: timeoutSec * 1000 };
-    if (workspaceRoot) {
+    if (mountRoot) {
       execOpts.cwd = "/work";
     }
     const res = await vm.exec("sh", ["-c", command], execOpts);

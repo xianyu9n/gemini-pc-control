@@ -15,17 +15,18 @@ from __future__ import annotations
 
 import ipaddress
 import re
-import shlex
 import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .sandbox import SecurityError
+from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_tokens
 
 # ---------------------------------------------------------------------------
 # Command guard
 # ---------------------------------------------------------------------------
 _SEGMENT_SPLIT = re.compile(r"[;&|\r\n]+")
+_MAX_NESTED_DEPTH = 4
 
 _DISK_CMD_BLOCKERS = {
     "format-volume": "格式化磁盘（PowerShell 磁盘命令）",
@@ -39,7 +40,6 @@ _DISK_CMD_BLOCKERS = {
     "sdelete": "磁盘擦除工具",
 }
 
-_WRAPPER_PREFIXES = frozenset({"&", ".", "call", "env", "nohup", "sudo", "command"})
 _PWSH_REMOVE_CMDS = frozenset({"remove-item", "ri", "rm", "del", "rd", "rmdir", "erase"})
 _ROOT_DRIVE_RE = re.compile(r"^(?:[a-zA-Z]:[/\\]+\*?|[a-zA-Z]:)$")
 _MSYS_ROOT_RE = re.compile(r"^/(?:[a-zA-Z](?:/\*?)?|\*)?$")
@@ -47,39 +47,16 @@ _REG_HIVES = frozenset({"hklm", "hkcu", "hkcr", "hku", "hkcc"})
 
 
 def _strip_exe_name(token: str) -> str:
-    cleaned = token.strip().strip('"').strip("'")
-    name = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-    for ext in (".exe", ".com", ".bat", ".cmd"):
-        if name.endswith(ext):
-            name = name[: -len(ext)]
-            break
-    return name
+    return strip_exe_name(token)
 
 
-def _tokenize_segment(segment: str) -> list[str]:
-    text = segment.strip().lstrip("(").rstrip(")").strip()
-    if not text:
-        return []
-    try:
-        tokens = shlex.split(text, posix=False)
-    except ValueError:
-        tokens = text.split()
-    return [tok.strip('"').strip("'") for tok in tokens if tok.strip('"').strip("'")]
+def _tokenize_segment(segment: str, *, posix: bool = True) -> list[str]:
+    return tokenize_segment(segment, posix=posix).tokens
 
 
 def _unwrap_tokens(tokens: list[str]) -> list[str]:
-    """Strip common shell wrapper prefixes (cmd /c, & , env, call) to inspect the real command."""
-    idx = 0
-    while idx < len(tokens):
-        low = _strip_exe_name(tokens[idx])
-        if low in _WRAPPER_PREFIXES:
-            idx += 1
-            continue
-        if low == "cmd" and idx + 1 < len(tokens) and tokens[idx + 1].lower() in {"/c", "/k"}:
-            idx += 2
-            continue
-        break
-    return tokens[idx:]
+    """Strip common shell wrapper prefixes and inline env assignments to inspect the real command."""
+    return unwrap_command_tokens(tokens).tokens
 
 
 def _is_root_target(token: str) -> bool:
@@ -119,8 +96,7 @@ def _is_force_flag(token: str) -> bool:
     return False
 
 
-def _check_segment_tokens(tokens: list[str], raw_segment: str) -> None:
-    tokens = _unwrap_tokens(tokens)
+def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
     if not tokens:
         return
     cmd = _strip_exe_name(tokens[0])
@@ -168,18 +144,51 @@ def _check_segment_tokens(tokens: list[str], raw_segment: str) -> None:
                 raise SecurityError("已拦截高危命令: 毁灭性删除（Remove-Item 根目录 -Recurse -Force）")
 
 
+def _check_segment_tokens(tokens: list[str], raw_segment: str, *, depth: int = 0) -> None:
+    unwrapped = unwrap_command_tokens(tokens)
+    _check_unwrapped_tokens(unwrapped.tokens, raw_segment)
+    if unwrapped.ambiguous:
+        # Defense in depth: even when a wrapper receives an unrecognized flag,
+        # inspect the remaining tokens after flag-like prefixes for destructive commands.
+        scan = 0
+        while scan < len(unwrapped.tokens) and unwrapped.tokens[scan].startswith("-"):
+            scan += 1
+        if scan < len(unwrapped.tokens):
+            fallback = unwrap_command_tokens(unwrapped.tokens[scan:])
+            _check_unwrapped_tokens(fallback.tokens, raw_segment)
+            for nested in fallback.nested_commands:
+                _check_command_recursive(nested, shell=None, depth=depth + 1)
+    for nested in unwrapped.nested_commands:
+        _check_command_recursive(nested, shell=None, depth=depth + 1)
+
+
 def _segments(command: str) -> list[str]:
     return [segment.strip() for segment in _SEGMENT_SPLIT.split(command) if segment.strip()]
 
 
-def check_command(command: str) -> None:
+def _check_command_recursive(command: str, *, shell: str | None = None, depth: int = 0) -> None:
+    if depth > _MAX_NESTED_DEPTH:
+        raise SecurityError("已拦截高危命令: 嵌套命令层级过深")
+    is_pwsh = (shell or "").strip().lower() == "pwsh"
+    for segment in _segments(command):
+        if is_pwsh:
+            views = [tokenize_segment(segment, posix=False).tokens]
+        else:
+            views = [tokenize_segment(segment, posix=True).tokens]
+            if shell is None or "\\" in segment:
+                win_tokens = tokenize_segment(segment, posix=False).tokens
+                if win_tokens != views[0]:
+                    views.append(win_tokens)
+        for tokens in views:
+            _check_segment_tokens(tokens, segment, depth=depth)
+
+
+def check_command(command: str, shell: str | None = None) -> None:
     """Raise SecurityError when the command matches a destructive pattern."""
     text = (command or "").strip()
     if not text:
         raise SecurityError("命令不能为空")
-    for segment in _segments(text):
-        tokens = _tokenize_segment(segment)
-        _check_segment_tokens(tokens, segment)
+    _check_command_recursive(text, shell=shell, depth=0)
 
 
 # ---------------------------------------------------------------------------

@@ -34,11 +34,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
+from urllib.parse import parse_qs
 
 import httpx
 
 from .config import Settings, StateStore, is_frozen, project_root
-from .main_server import AccessLogMiddleware, AdminHostGuard, DualPortServer, _send_json
+from .main_server import (
+    AccessLogMiddleware,
+    AdminBootstrapStore,
+    AdminHostGuard,
+    DualPortServer,
+    _send_json,
+    handle_bootstrap_exchange,
+)
 from .mcp_server.proc import hidden_subprocess_kwargs
 from .tunnel.base import TunnelController
 
@@ -139,7 +147,7 @@ class AsyncReverseProxy:
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0),
-            limits=httpx.Limits(max_connections=200, max_keepalive_connections=40, keepalive_expiry=3.0),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=40, keepalive_expiry=30.0),
         )
 
     async def aclose(self) -> None:
@@ -508,6 +516,7 @@ class SupervisorRuntime:
         tunnel: TunnelController,
         *,
         focus: Callable[[], bool] | None = None,
+        bootstrap_store: AdminBootstrapStore | None = None,
         public_bind_port: int | None = None,
         admin_bind_port: int | None = None,
         watch_sources: bool = False,
@@ -522,6 +531,7 @@ class SupervisorRuntime:
         self.store = store
         self.tunnel = tunnel
         self._focus = focus
+        self._bootstrap_store = bootstrap_store or AdminBootstrapStore()
         self._public_bind_port = public_bind_port
         self._admin_bind_port = admin_bind_port
         self._watch_sources = watch_sources and not is_frozen()
@@ -650,6 +660,23 @@ class SupervisorRuntime:
             path = scope.get("path") or ""
             method = (scope.get("method") or "GET").upper()
 
+            if path == "/ui/bootstrap" and method == "GET":
+                query_raw = (scope.get("query_string") or b"").decode("latin-1")
+                code = (parse_qs(query_raw, keep_blank_values=False).get("code") or [""])[0]
+                accept = ""
+                for raw_k, raw_v in scope.get("headers") or ():
+                    if raw_k.lower() == b"accept":
+                        accept = raw_v.decode("latin-1").lower()
+                        break
+                accept_json = "application/json" in accept and "text/html" not in accept
+                response = handle_bootstrap_exchange(
+                    supervisor.settings,
+                    supervisor._bootstrap_store,
+                    code,
+                    accept_json=accept_json,
+                )
+                await response(scope, receive, send)
+                return
             if path == "/api/events" and method == "GET":
                 await proxy.follow_admin_events(lambda: supervisor.active_worker, scope, receive, send)
                 return

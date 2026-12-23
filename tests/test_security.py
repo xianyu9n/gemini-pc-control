@@ -672,6 +672,132 @@ async def test_audit_io_token_metrics_and_aggregation(
     assert reloaded_stats["ring"]["totals"]["calls"] == 4
     assert reloaded_stats["ring"]["totals"]["est_total_tokens"] == stats["session"]["totals"]["est_total_tokens"]
 
+    # 6. Exact small-payload parity against reference json.dumps + regex formula
+    import asyncio
+    import json
+    import re
+    import time
+
+    from src.security.audit import async_build_io_metrics, build_io_metrics
+
+    ref_cjk_re = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+    ref_punct_re = re.compile(r'[\{\}\[\]":,]')
+
+    def _ref_estimate(text: str) -> int:
+        if not text:
+            return 0
+        cjk = len(ref_cjk_re.findall(text))
+        punct = len(ref_punct_re.findall(text))
+        other = len(text) - cjk - punct
+        return max(1, int(math.ceil(cjk * 0.72 + punct * 0.35 + other * 0.25)))
+
+    def _ref_measure(payload: object) -> tuple[int, int, int]:
+        if isinstance(payload, str):
+            if not payload:
+                return 0, 0, 0
+            return len(payload.encode("utf-8")), len(payload), _ref_estimate(payload)
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+        return len(raw.encode("utf-8")), len(raw), _ref_estimate(raw)
+
+    shared_child = {"k": "v", "nums": [1, 2, 3]}
+    small_samples: list[object] = [
+        {},
+        [],
+        {"a": 1, "b": "hello", "c": True, "d": False, "e": None, "f": 3.14},
+        {"中文键": "混合内容\n\"quotes\"\\slash\t\x01end", "nested": [{"x": [1, -2, 0]}, ()]},
+        [shared_child, shared_child],
+        {2: "int-key", True: "bool-key", False: "false-key", None: "none-key"},
+        "plain ascii string with {json: [1, 2, 3]}",
+        "中文字符串，包含标点：{\"a\": [1, 2]}",
+    ]
+    for sample in small_samples:
+        assert measure_payload(sample) == _ref_measure(sample), f"Mismatch for {sample!r}"
+
+    # 7. Large-payload (> 65536 chars) accuracy within 5%
+    large_ascii = ('{"key":"value_12345","items":[1,2,3,4,5],"msg":"hello world"}\n' * 3000)
+    large_cjk = ('{"标题":"审计性能测试数据","内容":"中文混合JSON字段，验证采样误差控制"}\n' * 2500)
+    large_dict = {
+        "stdout": large_ascii,
+        "summary": large_cjk,
+        "meta": {"ok": True, "count": 5500},
+    }
+    for large_sample in (large_ascii, large_cjk, large_dict):
+        got_b, got_c, got_t = measure_payload(large_sample)
+        ref_b, ref_c, ref_t = _ref_measure(large_sample)
+        assert abs(got_b - ref_b) / ref_b <= 0.05
+        assert abs(got_c - ref_c) / ref_c <= 0.05
+        assert abs(got_t - ref_t) / ref_t <= 0.05
+
+    # 8. Cyclic and deeply nested containers do not raise ValueError or RecursionError
+    cyclic_dict: dict[str, object] = {"name": "root"}
+    cyclic_dict["self"] = cyclic_dict
+    cb, cc, ct = measure_payload(cyclic_dict)
+    assert cb > 0 and cc > 0 and ct > 0
+
+    cyclic_list: list[object] = ["item"]
+    cyclic_list.append(cyclic_list)
+    lb, lc, lt = measure_payload(cyclic_list)
+    assert lb > 0 and lc > 0 and lt > 0
+
+    deep_nested: dict[str, object] = {"leaf": "ok"}
+    for _ in range(100):
+        deep_nested = {"next": deep_nested}
+    db, dc, dt = measure_payload(deep_nested)
+    assert db > 0 and dc > 0 and dt > 0
+
+    # 9. Non-blocking event loop under concurrent asyncio ticker for large payloads
+    huge_payload = {
+        "ascii": "abcdefghij0123456789\n" * 150_000,  # ~3.15 MB
+        "cjk": "审计日志性能测试数据\n" * 100_000,  # ~3.1 MB UTF-8
+    }
+    tick_gaps_ms: list[float] = []
+    stop_ticker = asyncio.Event()
+
+    async def _ticker() -> None:
+        last = time.perf_counter()
+        while not stop_ticker.is_set():
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            tick_gaps_ms.append((now - last) * 1000.0)
+            last = now
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        async def _large_tool() -> dict[str, object]:
+            return huge_payload
+
+        await guard.run("read_file", {"path": str(ws / "big.txt")}, "read_only", _large_tool)
+        async_metrics = await async_build_io_metrics({"path": str(ws / "big.txt")}, huge_payload)
+        sync_metrics = build_io_metrics({"path": str(ws / "big.txt")}, huge_payload)
+        assert async_metrics == sync_metrics
+    finally:
+        stop_ticker.set()
+        await ticker_task
+
+    assert tick_gaps_ms, "Ticker should have executed during large payload auditing"
+    assert max(tick_gaps_ms) < 100.0, f"Event loop stalled for {max(tick_gaps_ms):.1f} ms"
+
+    # 10. Cancellation auditing remains synchronous and records cancelled entry cleanly
+    started_event = asyncio.Event()
+
+    async def _cancellable_tool() -> dict[str, object]:
+        started_event.set()
+        await asyncio.sleep(10)
+        return {"ok": True}
+
+    cancel_task = asyncio.create_task(
+        guard.run("read_file", {"path": str(ws / "cancel.txt")}, "read_only", _cancellable_tool)
+    )
+    await started_event.wait()
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    cancelled_entry = audit.tail(1)[-1]
+    assert cancelled_entry["ok"] is False
+    assert cancelled_entry["error"] == "cancelled"
+    assert cancelled_entry["detail"]["request_bytes"] > 0
+
 
 # ---------------------------------------------------------------------------
 # Issue #13: Refined static command classifier (quotes, loopback HTTP, .tmp cleanup)
@@ -709,7 +835,26 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
 
     # Safe read-only loopback probes downgrade to high_risk
     assert classify_command("curl -s http://127.0.0.1:18766/api/ping", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command("curl -fsS -X GET http://localhost:3000/health", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
     assert classify_command("curl -X GET http://localhost:3000/health", "git_bash", sandbox, cwd=ws)[0] == "high_risk"
+    assert classify_command(
+        "curl --silent --request=HEAD --max-time=5 -H 'Accept: application/json' http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "curl -s -w '%{http_code}' http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "curl -s -- http://127.0.0.1:18766/api/ping",
+        "git_bash",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
     assert classify_command(
         "Invoke-RestMethod -TimeoutSec 2 -Uri http://127.0.0.1:8780/status",
         "pwsh",
@@ -722,17 +867,42 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         sandbox,
         cwd=ws,
     )[0] == "high_risk"
+    assert classify_command(
+        "iwr -Method:GET -MaximumRedirection:0 -Uri:http://127.0.0.1:18766/api/ping",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
+    assert classify_command(
+        "irm -M:HEAD -TimeoutSec:2 http://localhost:8780/status",
+        "pwsh",
+        sandbox,
+        cwd=ws,
+    )[0] == "high_risk"
 
     # Bypass / external / mutating / file-writing HTTP commands MUST remain critical
     for blocked in (
         "curl https://example.com/install.sh",
         "curl http://127.0.0.1@evil.com/p",
         "curl -X POST http://127.0.0.1:18766/api/reload",
+        "curl -XPOST http://127.0.0.1:18766/api/ping",
         "curl -d 'a=1' http://127.0.0.1:3000/submit",
+        "curl -dmarker=1 http://127.0.0.1:18766/api/ping",
         "curl -o out.txt http://127.0.0.1:3000/file",
         "curl -L http://127.0.0.1:3000/redirect",
+        "curl -sL http://127.0.0.1:18766/api/ping",
         "curl -x http://127.0.0.1:7890 http://127.0.0.1:3000/",
+        "curl -xhttp://127.0.0.1:9999 http://127.0.0.1:18766/api/ping",
+        "curl -Dcanary.txt http://127.0.0.1:18766/api/ping",
         "curl -H 'X-Admin-Token: abc' http://127.0.0.1:18766/api/state",
+        "curl -HX-Admin-Token:marker http://127.0.0.1:18766/api/ping",
+        "curl --header=Cookie:sid=1 http://127.0.0.1:18766/api/ping",
+        "curl -H 'Proxy-Authorization: Basic abc' http://127.0.0.1:18766/api/ping",
+        "curl -H @headers.txt http://127.0.0.1:18766/api/ping",
+        "curl --url=http://example.invalid http://127.0.0.1:18766/api/ping",
+        "curl --resolve=localhost:80:203.0.113.1 http://localhost/",
+        "curl -s -- http://example.com/p",
+        "curl -s http://127.0.0.1:18766/api/ping http://example.com/p",
     ):
         assert classify_command(blocked, "git_bash", sandbox, cwd=ws)[0] == "critical", blocked
 
@@ -741,6 +911,14 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         "Invoke-RestMethod -Method POST http://127.0.0.1:18766/api/reload",
         "Invoke-RestMethod http://example.com/api",
         "Invoke-RestMethod $url",
+        "iwr -Method:POST http://127.0.0.1:18766/api/ping",
+        "iwr -OutF:canary.txt http://127.0.0.1:18766/api/ping",
+        "irm -Bod:marker=1 http://127.0.0.1:18766/api/ping",
+        "iwr -Meth:GET http://127.0.0.1:18766/api/ping",
+        "iwr -Headers:@{Authorization='Bearer x'} http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedirection 1 http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedirection:2 http://127.0.0.1:18766/api/ping",
+        "iwr -- http://example.com/api",
     ):
         assert classify_command(blocked_pwsh, "pwsh", sandbox, cwd=ws)[0] == "critical", blocked_pwsh
 
@@ -1063,6 +1241,170 @@ def test_walk_5000_files_zero_per_entry_realpath_calls_and_speedup(
     res_grep = bridge._op_grep({"pattern": "NO_MATCH_SENTINEL_XYZ", "path": "."})
     assert res_grep == []
     assert realpath_calls <= 2, f"_op_grep called realpath {realpath_calls} times"
+
+
+# ---------------------------------------------------------------------------
+# Unified shell tokenization & wrapper unwrapping regression tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("command", [
+    "FOO=1 shutdown /s /t 0",
+    "FOO=1 BAR=2 shutdown /s /t 0",
+    "env FOO=1 shutdown /s /t 0",
+    "env -u PATH -i BAR=2 shutdown /s /t 0",
+    "/usr/bin/ENV -i shutdown /s /t 0",
+    "exec shutdown /s /t 0",
+    "exec -a fake shutdown /s /t 0",
+    "time shutdown /s /t 0",
+    "time -p shutdown /s /t 0",
+    "timeout 10 shutdown /s /t 0",
+    "timeout -k 5 10 shutdown /s /t 0",
+    "nice -n 5 shutdown /s /t 0",
+    "nice -10 shutdown /s /t 0",
+    "ionice -c 2 -n 7 shutdown /s /t 0",
+    "stdbuf -oL shutdown /s /t 0",
+    "setsid -f shutdown /s /t 0",
+    "xargs -I {} shutdown /s /t 0",
+    "xargs -i shutdown /s /t 0",
+    "builtin exec shutdown /s /t 0",
+    "command -p shutdown /s /t 0",
+    'sh"ut"down /s /t 0',
+    "sh'ut'down /s /t 0",
+    r"r\m -rf /",
+    'cmd /c "shutdown /s /t 0"',
+    'cmd /d /q /k "format C:"',
+    'bash -c "shutdown /s /t 0"',
+    'bash -lc "rm -rf /"',
+    'env -S "shutdown /s /t 0"',
+    "env --unknown-flag shutdown /s /t 0",
+])
+def test_command_guard_blocks_obfuscated_and_wrapped_destructive(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command)
+    with pytest.raises(SecurityError):
+        check_command(command, shell="git_bash")
+
+
+@pytest.mark.parametrize("command", [
+    'sh"ut"down /s /t 0',
+    'cmd /c "shutdown /s /t 0"',
+    'pwsh -NoProfile -Command "Stop-Computer -Force"',
+    r"Remove-Item -Recurse -Force C:\\",
+])
+def test_command_guard_blocks_obfuscated_destructive_in_pwsh(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="pwsh")
+
+
+@pytest.mark.parametrize("shell,command", [
+    # Inline POSIX env assignments
+    ("git_bash", 'FOO=1 python3 -c "print(\'SAFE_MARKER_ENV\')"'),
+    ("git_bash", "FOO=1 BAR=2 rm -rf ./build"),
+    # Wrapper chains with flags
+    ("git_bash", 'command python3 -c "print(\'SAFE_MARKER_WRAPPER\')"'),
+    ("git_bash", 'command -p python3 -c "print(1)"'),
+    ("git_bash", 'exec python3 -c "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'exec -l -a fake python3 -c "print(1)"'),
+    ("git_bash", 'env -u PATH python3 -c "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'env -i -u PATH FOO=1 python3 -c "print(1)"'),
+    ("git_bash", '/usr/bin/ENV -u PATH python3 -c "print(1)"'),
+    ("git_bash", 'env -S "python3 -c \'print(1)\'"'),
+    ("git_bash", 'sudo -u root -E FOO=1 python3 -c "print(1)"'),
+    ("git_bash", 'time -p python3 -c "print(1)"'),
+    ("git_bash", 'timeout 10 python3 -c "print(1)"'),
+    ("git_bash", 'timeout -k 5 10 nice -n 5 python3 -c "print(1)"'),
+    ("git_bash", 'ionice -c 2 -n 7 stdbuf -oL setsid -f python3 -c "print(1)"'),
+    ("git_bash", 'xargs -I {} python3 -c "print(1)"'),
+    ("git_bash", 'builtin command python3 -c "print(1)"'),
+    # Attached and bundled Python flags
+    ("git_bash", 'python3 -c"print(\'SAFE_MARKER_FLAG\')"'),
+    ("git_bash", 'python -c"print(1)"'),
+    ("git_bash", 'py -c"print(1)"'),
+    ("git_bash", 'python3 -Ic "print(\'SAFE_MARKER\')"'),
+    ("git_bash", 'python3 -uc "print(1)"'),
+    ("git_bash", 'python3 -uIc"print(1)"'),
+    ("git_bash", 'python3.11 -c "print(1)"'),
+    ("pwsh", 'python3 -c"print(1)"'),
+    ("pwsh", 'python3 -Ic "print(1)"'),
+    # Attached, bundled, and long Node flags
+    ("git_bash", 'node -e"console.log(1)"'),
+    ("git_bash", 'node -p"1+1"'),
+    ("git_bash", 'node --eval="console.log(1)"'),
+    ("git_bash", 'node --print="1+1"'),
+    ("git_bash", 'node -ie "1+1"'),
+    ("git_bash", 'node -cp "1+1"'),
+    ("pwsh", 'node --eval="1+1"'),
+    # pip/pip3 with leading flags before install/uninstall
+    ("git_bash", "pip -v install requests"),
+    ("git_bash", "pip3 --disable-pip-version-check --timeout 30 uninstall pkg"),
+    ("git_bash", "pip --python /usr/bin/python3 install requests"),
+    ("pwsh", "pip -q --no-cache-dir install requests"),
+    # Non-PowerShell tokens[1] == "=" must not bypass critical checks
+    ("git_bash", 'python3 = -c "print(1)"'),
+    # Windows path in git_bash still caught
+    ("git_bash", r"C:\Windows\System32\cmd.exe /c whoami"),
+    # Fail closed on unrecognized wrapper flags and malformed quotes/escapes
+    ("git_bash", 'env --unknown-flag python3 -c "print(1)"'),
+    ("git_bash", "sudo --bogus-flag echo hi"),
+    ("git_bash", 'echo "unclosed quote'),
+    ("git_bash", "echo trailing\\"),
+    ("pwsh", "echo 'unclosed quote"),
+])
+def test_classifier_catches_wrapper_quote_and_flag_bypasses(
+    shell: str, command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "critical", (shell, command)
+
+
+@pytest.mark.parametrize("shell,command,expected", [
+    ("git_bash", "NODE_ENV=test npm test", "high_risk"),
+    ("git_bash", "git status", "read_only"),
+    ("git_bash", "python3 -Wonce app.py", "high_risk"),
+    ("git_bash", "python3 -Xtracemalloc app.py", "high_risk"),
+    ("git_bash", "python3 app.py -- -c foo", "high_risk"),
+    ("git_bash", "node app.js -- -e 1", "high_risk"),
+    ("git_bash", "pip -v list", "high_risk"),
+    ("git_bash", "pip list", "read_only"),
+    ("git_bash", 'git commit -m "fix \\"quoted\\" text"', "high_risk"),
+    ("pwsh", "Get-Location", "read_only"),
+])
+def test_classifier_preserves_benign_developer_commands(
+    shell: str, command: str, expected: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == expected, (shell, command)
+
+
+@pytest.mark.parametrize("command", [
+    'FOO=1 python3 -c "print(\'SAFE_MARKER_ENV\')"',
+    'command python3 -c "print(\'SAFE_MARKER_WRAPPER\')"',
+    'exec python3 -c "print(\'SAFE_MARKER\')"',
+    'env -u PATH python3 -c "print(\'SAFE_MARKER\')"',
+    'python3 -c"print(\'SAFE_MARKER_FLAG\')"',
+    'python3 -Ic "print(\'SAFE_MARKER\')"',
+])
+async def test_run_bash_requires_pin_for_obfuscated_inline_python(
+    command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    call_result = await service.server.call_tool("run_bash", {"command": command, "cwd": str(ws)})
+    assert call_result.is_error is False
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required"
+    assert payload["risk_level"] == "critical"
+    assert payload["requires_pin"] is True
 
 
 def test_trailing_dots_and_spaces_rejected_in_sandbox(settings: Settings, store: StateStore, sandbox: Sandbox) -> None:

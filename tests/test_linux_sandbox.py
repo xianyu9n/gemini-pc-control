@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import stat as stat_mod
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from src.config import Settings, StateStore
-from src.mcp_server import tools_sandbox
+from src.mcp_server import tools_fs, tools_sandbox
 from src.mcp_server.proc import ProcessResult
 from src.mcp_server.server import build_service
 from src.security.action_summarizer import summarize_action
+from src.security.sandbox import SecurityError, is_reparse_or_symlink
 
 
 def _make_deps(tmp_path: Path):
@@ -173,6 +178,7 @@ async def test_run_linux_sandbox_mocked_success_and_payload(
     assert result["network"] is False
     assert result["mount_point"] == "/work"
     assert result["workspace_root"] == str(ws.resolve())
+    assert result["workspace_truncated"] is False
     assert result["timed_out"] is False
 
     sent_payload = json.loads(captured["argv"][2])
@@ -215,5 +221,424 @@ async def test_run_linux_sandbox_handles_timeout(
         timeout_sec=5,
     )
     assert result["ok"] is False
+    assert result["infra_error"] is True
+    assert result["workspace_truncated"] is False
     assert result["timed_out"] is True
     assert "超时" in result["error"]
+    infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+    assert infra_events and infra_events[-1]["error"] == "timeout"
+
+
+def test_is_reparse_or_symlink_detects_symlinks_and_windows_reparse_points(tmp_path: Path) -> None:
+    regular = tmp_path / "regular.txt"
+    regular.write_text("ok", encoding="utf-8")
+    assert is_reparse_or_symlink(regular) is False
+    assert tools_fs._is_reparse_or_symlink is is_reparse_or_symlink
+
+    fake_reparse_stat = SimpleNamespace(
+        st_mode=stat_mod.S_IFDIR | 0o755,
+        st_file_attributes=getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400),
+    )
+    assert is_reparse_or_symlink(regular, st=fake_reparse_stat) is True  # type: ignore[arg-type]
+
+    link = tmp_path / "link.txt"
+    try:
+        os.symlink(regular, link)
+    except OSError:
+        pytest.skip("symlinks not permitted in this environment")
+    assert is_reparse_or_symlink(link) is True
+
+
+def test_stage_filtered_workspace_excludes_protected_files_and_symlinks(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hello world\n", encoding="utf-8")
+    (ws / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / ".env.local").write_text("LOCAL_SECRET=1\n", encoding="utf-8")
+    (ws / ".Env.Prod").write_text("CASE_SECRET=1\n", encoding="utf-8")
+    sub = ws / "sub"
+    sub.mkdir()
+    (sub / "ok.txt").write_text("nested ok\n", encoding="utf-8")
+    (sub / ".env.staging").write_text("NESTED_SECRET=1\n", encoding="utf-8")
+
+    data_dir = ws / "data"
+    data_dir.mkdir()
+    (data_dir / "oauth_store.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("OUTSIDE_CANARY\n", encoding="utf-8")
+
+    symlinks_created = False
+    try:
+        os.symlink(outside_file, ws / "escape_link")
+        os.symlink(outside_dir, ws / "escape_dir_link")
+        os.symlink(tmp_path / "nonexistent_target", ws / "broken_link")
+        symlinks_created = True
+    except OSError:
+        pass
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(ws)},
+        data_dir=data_dir,
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "state.json", [str(ws)])
+    service = build_service(settings, store)
+
+    staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
+    try:
+        assert staged.truncated is False
+        assert (staged.root / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
+        assert (staged.root / ".env.example").read_text(encoding="utf-8") == "EXAMPLE=1\n"
+        assert (staged.root / "sub" / "ok.txt").read_text(encoding="utf-8") == "nested ok\n"
+
+        assert not (staged.root / ".env").exists()
+        assert not (staged.root / ".env.local").exists()
+        assert not (staged.root / ".Env.Prod").exists()
+        assert not (staged.root / "sub" / ".env.staging").exists()
+        assert not (staged.root / "data").exists()
+        assert not (staged.root / "data" / "oauth_store.json").exists()
+        if symlinks_created:
+            assert not (staged.root / "escape_link").exists()
+            assert not (staged.root / "escape_dir_link").exists()
+            assert not (staged.root / "broken_link").exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+    assert not staged.root.exists()
+
+
+def test_stage_filtered_workspace_respects_file_dir_and_byte_caps(tmp_path: Path) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "a.txt").write_bytes(b"a" * 10)
+    (ws / "b.txt").write_bytes(b"b" * 10)
+    (ws / "c.txt").write_bytes(b"c" * 50)
+    (ws / "d1").mkdir()
+    (ws / "d2").mkdir()
+
+    staged_files = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_files=2,
+        max_total_bytes=25,
+    )
+    try:
+        copied = sorted(p.name for p in staged_files.root.iterdir() if p.is_file())
+        assert len(copied) == 2
+        assert "c.txt" not in copied
+        assert staged_files.truncated is True
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged_files.root)
+
+    staged_dirs = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_dirs=1,
+    )
+    try:
+        copied_dirs = sorted(p.name for p in staged_dirs.root.iterdir() if p.is_dir())
+        assert len(copied_dirs) == 1
+        assert staged_dirs.truncated is True
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged_dirs.root)
+
+    staged_bytes = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_total_bytes=25,
+    )
+    try:
+        assert not (staged_bytes.root / "c.txt").exists()
+        assert staged_bytes.truncated is True
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged_bytes.root)
+
+
+def test_stage_filtered_workspace_skips_skip_dirs_without_starving_source_files(tmp_path: Path) -> None:
+    service, ws = _make_deps(tmp_path)
+    for skip_name in (".git", ".venv", "node_modules", "__pycache__"):
+        skip_dir = ws / skip_name / "nested"
+        skip_dir.mkdir(parents=True)
+        for idx in range(5):
+            (skip_dir / f"blob_{idx}.bin").write_bytes(b"x" * 100)
+
+    src_dir = ws / "src"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    tests_dir = ws / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_app.py").write_text("assert True\n", encoding="utf-8")
+
+    # Tight caps that can only hold the real project files (hello.txt + src/app.py + tests/test_app.py)
+    # and would be exhausted immediately if .git / .venv / node_modules / __pycache__ were traversed.
+    staged = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_files=3,
+        max_dirs=2,
+        max_total_bytes=200,
+    )
+    try:
+        assert staged.truncated is False
+        assert (staged.root / "hello.txt").is_file()
+        assert (staged.root / "src" / "app.py").read_text(encoding="utf-8") == "print('ok')\n"
+        assert (staged.root / "tests" / "test_app.py").read_text(encoding="utf-8") == "assert True\n"
+        for skip_name in (".git", ".venv", "node_modules", "__pycache__"):
+            assert not (staged.root / skip_name).exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_surfaces_workspace_truncated_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "extra1.txt").write_text("1", encoding="utf-8")
+    (ws / "extra2.txt").write_text("2", encoding="utf-8")
+
+    fake_node = tmp_path / "node.exe"
+    fake_node.write_text("", encoding="utf-8")
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tools_sandbox, "find_node24_executable", lambda: fake_node)
+    monkeypatch.setattr(tools_sandbox, "find_unkernel_package_dir", lambda: fake_pkg)
+    orig_stage = tools_sandbox._stage_filtered_workspace
+    monkeypatch.setattr(
+        tools_sandbox,
+        "_stage_filtered_workspace",
+        lambda source_root, sandbox: orig_stage(source_root, sandbox, max_files=1),
+    )
+
+    async def _fake_run_process(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        payload_out = {"ok": True, "exit_code": 0, "signal": None, "stdout": "ok\n", "stderr": ""}
+        return ProcessResult(
+            exit_code=0,
+            stdout=f"__UNKERNEL_RESULT__:{json.dumps(payload_out)}\n",
+            stderr="",
+            duration_ms=10.0,
+            timed_out=False,
+            truncated=False,
+        )
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _fake_run_process)
+
+    result = await tools_sandbox.run_linux_sandbox(
+        service.deps,
+        command="ls /work",
+        workspace_root=str(ws),
+    )
+    assert result["ok"] is True
+    assert result["workspace_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_cleans_up_staged_dir_on_timeout_and_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    fake_node = tmp_path / "node.exe"
+    fake_node.write_text("", encoding="utf-8")
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tools_sandbox, "find_node24_executable", lambda: fake_node)
+    monkeypatch.setattr(tools_sandbox, "find_unkernel_package_dir", lambda: fake_pkg)
+
+    seen_mount_roots: list[Path] = []
+
+    async def _fake_timeout(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        payload = json.loads(argv[2])
+        mount_root = Path(payload["mount_root"])
+        assert mount_root.is_dir()
+        seen_mount_roots.append(mount_root)
+        return ProcessResult(
+            exit_code=None,
+            stdout="",
+            stderr="killed",
+            duration_ms=1000.0,
+            timed_out=True,
+            truncated=False,
+        )
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _fake_timeout)
+    res = await tools_sandbox.run_linux_sandbox(service.deps, command="sleep 9", workspace_root=str(ws))
+    assert res["timed_out"] is True
+    assert len(seen_mount_roots) == 1
+    assert not seen_mount_roots[0].exists()
+
+    async def _fake_crash(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        payload = json.loads(argv[2])
+        mount_root = Path(payload["mount_root"])
+        assert mount_root.is_dir()
+        seen_mount_roots.append(mount_root)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _fake_crash)
+    with pytest.raises(ToolError, match="boom"):
+        await tools_sandbox.run_linux_sandbox(service.deps, command="ls", workspace_root=str(ws))
+    assert len(seen_mount_roots) == 2
+    assert not seen_mount_roots[1].exists()
+
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_node_stub_excludes_env_data_and_symlinks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node executable not available on PATH")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hello world\n", encoding="utf-8")
+    (ws / ".env.example").write_text("PUBLIC=1\n", encoding="utf-8")
+    (ws / ".env").write_text("SANDBOX_MARKER=INERT_ENV_CANARY\n", encoding="utf-8")
+    (ws / ".env.local").write_text("LOCAL_CANARY=1\n", encoding="utf-8")
+    data_dir = ws / "data"
+    data_dir.mkdir()
+    (data_dir / "oauth_store.json").write_text('{"access_token":"canary"}\n', encoding="utf-8")
+
+    outside_file = tmp_path / "outside_secret.txt"
+    outside_file.write_text("OUTSIDE_SECRET_CANARY\n", encoding="utf-8")
+    symlink_created = False
+    try:
+        os.symlink(outside_file, ws / "escape_link")
+        symlink_created = True
+    except OSError:
+        pass
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(ws)},
+        data_dir=data_dir,
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "state.json", [str(ws)])
+    service = build_service(settings, store)
+
+    # Confirm baseline read_file blocks .env and outside symlink.
+    with pytest.raises((SecurityError, ToolError)):
+        tools_fs.read_file(service.deps, str(ws / ".env"))
+    if symlink_created:
+        with pytest.raises((SecurityError, ToolError)):
+            tools_fs.read_file(service.deps, str(ws / "escape_link"))
+
+    # Create a local unkernel package stub that records the hostDir passed to nodeFs.
+    stub_pkg = tmp_path / "unkernel_stub"
+    (stub_pkg / "dist").mkdir(parents=True)
+    (stub_pkg / "dist" / "node.mjs").write_text(
+        """
+import fs from "node:fs";
+import path from "node:path";
+
+function walk(dir, base = "") {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = base ? `${base}/${entry.name}` : entry.name;
+    out.push(rel);
+    if (entry.isDirectory()) {
+      out.push(...walk(path.join(dir, entry.name), rel));
+    }
+  }
+  return out.sort();
+}
+
+export function nodeFs(hostDir) {
+  return { hostDir, entries: walk(hostDir) };
+}
+
+export async function fetchDistro() {
+  return {};
+}
+
+export async function createKernel() {
+  let mounted = null;
+  return {
+    async mount(target, backend, opts) {
+      mounted = { target, hostDir: backend.hostDir, entries: backend.entries, readOnly: opts.readOnly };
+    },
+    async exec() {
+      return {
+        exitCode: 0,
+        signal: null,
+        stdout: JSON.stringify(mounted),
+        stderr: "",
+      };
+    },
+    async stop() {},
+  };
+}
+""",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("UNKERNEL_NODE_PATH", node_bin)
+    monkeypatch.setenv("UNKERNEL_PACKAGE_DIR", str(stub_pkg))
+
+    res = await tools_sandbox.run_linux_sandbox(
+        service.deps,
+        command="cat /work/.env /work/escape_link",
+        workspace_root=str(ws),
+    )
+
+    assert res["ok"] is True
+    assert res["workspace_root"] == str(ws.resolve())
+    mounted = json.loads(res["stdout"])
+    assert mounted["target"] == "/work"
+    assert mounted["readOnly"] is True
+    assert mounted["hostDir"] != str(ws.resolve())
+    assert not Path(mounted["hostDir"]).exists()
+
+    entries = set(mounted["entries"])
+    assert "hello.txt" in entries
+    assert ".env.example" in entries
+    assert ".env" not in entries
+    assert ".env.local" not in entries
+    assert "data" not in entries
+    assert "data/oauth_store.json" not in entries
+    if symlink_created:
+        assert "escape_link" not in entries
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_distinguishes_normal_exit_vs_wasm_trap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ws = _make_deps(tmp_path)
+    fake_node = tmp_path / "node.exe"
+    fake_node.write_text("", encoding="utf-8")
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tools_sandbox, "find_node24_executable", lambda: fake_node)
+    monkeypatch.setattr(tools_sandbox, "find_unkernel_package_dir", lambda: fake_pkg)
+
+    async def _normal_fail(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        out = {"ok": False, "exit_code": 1, "signal": None, "stdout": "", "stderr": "no match\n"}
+        return ProcessResult(0, f"__UNKERNEL_RESULT__:{json.dumps(out)}\n", "", 50.0)
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _normal_fail)
+    r_normal = await tools_sandbox.run_linux_sandbox(service.deps, command="grep nope /etc/hosts")
+    assert r_normal["ok"] is False
+    assert r_normal["infra_error"] is False
+    assert not [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+
+    async def _wasm_trap(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        out = {"ok": False, "exit_code": 254, "signal": None, "stdout": "", "stderr": "", "error": "wasm trap"}
+        return ProcessResult(0, f"__UNKERNEL_RESULT__:{json.dumps(out)}\n", "", 80.0)
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _wasm_trap)
+    r_trap = await tools_sandbox.run_linux_sandbox(service.deps, command="bad")
+    assert r_trap["ok"] is False
+    assert r_trap["infra_error"] is True
+    infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
+    assert infra_events and infra_events[-1]["error"] == "guest_infra_error"

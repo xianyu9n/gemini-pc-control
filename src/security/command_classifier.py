@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 from .command_guard import check_command
 from .sandbox import Sandbox, SecurityError, translate_msys_path
+from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_tokens
 
 CommandRisk = Literal["read_only", "high_risk", "critical"]
 
@@ -142,13 +143,7 @@ _CRITICAL_PWSH_CMDS = frozenset({
 
 
 def _strip_exe(token: str) -> str:
-    cleaned = token.strip().strip('"').strip("'")
-    name = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1].lower()
-    for ext in (".exe", ".com", ".bat", ".cmd"):
-        if name.endswith(ext):
-            name = name[: -len(ext)]
-            break
-    return name
+    return strip_exe_name(token)
 
 
 def _has_unsafe_syntax(command: str, shell: str) -> bool:
@@ -337,7 +332,9 @@ def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
             and not any(a.startswith("--prefix") for a in args[1:])
         )
     if cmd in {"pip", "pip3", "uv"}:
-        return bool(args) and args[0].lower() in {"--version", "-v", "list", "show", "freeze"}
+        if args in (["--version"], ["-V"]):
+            return True
+        return bool(args) and args[0].lower() in {"list", "show", "freeze"}
     if cmd == "pytest":
         # --collect-only executes module top-level code & conftest.py -> NOT read_only!
         return args in (["--version"], ["-V"])
@@ -394,23 +391,20 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
 _LOOPBACK_HTTP_CMDS = frozenset({"curl", "invoke-webrequest", "iwr", "invoke-restmethod", "irm"})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_HTTP_METHODS = frozenset({"get", "head", "options"})
-_CURL_FORBIDDEN_FLAGS = frozenset({
-    "-o", "--output", "-O", "--remote-name", "--remote-name-all",
-    "-K", "--config", "-T", "--upload-file", "-F", "--form", "--form-string",
-    "-d", "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json",
-    "-L", "--location", "--location-trusted", "-x", "--proxy", "--next",
-    "-u", "--user", "-b", "--cookie", "-c", "--cookie-jar", "-D", "--dump-header",
+_CURL_SAFE_SHORT_BOOL_FLAGS = frozenset({"s", "S", "i", "I", "v", "f", "k", "4", "6"})
+_CURL_SAFE_LONG_BOOL_FLAGS = frozenset({
+    "--silent", "--show-error", "--include", "--head", "--fail", "--insecure", "--ipv4", "--ipv6",
 })
-_CURL_VALUE_FLAGS = frozenset({
-    "-X", "--request", "-m", "--max-time", "--connect-timeout", "-H", "--header",
-    "-A", "--user-agent", "-w", "--write-out", "--retry", "--retry-delay",
+_CURL_SAFE_SHORT_VALUE_FLAGS = frozenset({"-m", "-A", "-w"})
+_CURL_SAFE_LONG_VALUE_FLAGS = frozenset({
+    "--max-time", "--connect-timeout", "--user-agent", "--write-out", "--retry", "--retry-delay",
 })
-_PWSH_HTTP_FORBIDDEN_FLAGS = frozenset({
-    "-outfile", "-o", "-infile", "-body", "-form", "-proxy", "-proxycredential",
-    "-credential", "-sessionvariable", "-websession", "-certificate", "-certificatethumbprint",
+_CURL_FORBIDDEN_HEADER_TOKENS = ("admin-token", "authorization", "cookie", "proxy-authorization")
+_PWSH_HTTP_SAFE_SWITCHES = frozenset({
+    "-usebasicparsing", "-skipcertificatecheck", "-skipheadervalidation",
 })
-_PWSH_HTTP_VALUE_FLAGS = frozenset({
-    "-method", "-m", "-timeoutsec", "-headers", "-useragent", "-contenttype", "-maximumredirection",
+_PWSH_HTTP_SAFE_VALUE_FLAGS = frozenset({
+    "-timeoutsec", "-useragent", "-contenttype",
 })
 _TMP_DELETE_CMDS = frozenset({"rm", "del", "erase", "remove-item", "ri", "rmdir", "rd"})
 _TMP_DELETE_UNSAFE_CHARS = ("*", "?", "[", "]", "$", "`", "%", "~")
@@ -549,87 +543,166 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
     if cmd not in _LOOPBACK_HTTP_CMDS or not rest:
         return False
     urls: list[str] = []
+    positional_only = False
     idx = 0
     n = len(rest)
     while idx < n:
         tok = rest[idx]
         if any(ch in tok for ch in ("$", "`", "%")):
             return False
+        if positional_only:
+            urls.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            positional_only = True
+            idx += 1
+            continue
+
         low = tok.lower()
         if cmd == "curl":
-            is_forbidden_short = tok in {"-o", "-O", "-K", "-T", "-F", "-d", "-L", "-x", "-u", "-b", "-c", "-D"}
-            is_forbidden_long = low in _CURL_FORBIDDEN_FLAGS and low.startswith("--")
-            if is_forbidden_short or is_forbidden_long or any(
-                low.startswith(flag + "=") for flag in _CURL_FORBIDDEN_FLAGS if flag.startswith("--")
-            ):
-                return False
-            if tok.startswith("-o") and len(tok) > 2:
-                return False
             if tok == "-X" or low == "--request" or low.startswith("--request="):
                 if "=" in low:
-                    method = low.split("=", 1)[1]
+                    raw_method = tok.split("=", 1)[1]
                 else:
                     if idx + 1 >= n:
                         return False
-                    method = rest[idx + 1].strip().strip('"').strip("'").lower()
+                    raw_method = rest[idx + 1]
+                    if any(ch in raw_method for ch in ("$", "`", "%")):
+                        return False
                     idx += 1
+                method = raw_method.strip().strip('"').strip("'").lower()
                 if method not in _SAFE_HTTP_METHODS:
                     return False
                 idx += 1
                 continue
             if tok == "-H" or low == "--header" or low.startswith("--header="):
-                hdr = low.split("=", 1)[1] if "=" in low else (rest[idx + 1].lower() if idx + 1 < n else "")
-                if "=" not in low:
+                if "=" in low:
+                    raw_hdr = tok.split("=", 1)[1]
+                else:
+                    if idx + 1 >= n:
+                        return False
+                    raw_hdr = rest[idx + 1]
+                    if any(ch in raw_hdr for ch in ("$", "`", "%")):
+                        return False
                     idx += 1
-                if "admin-token" in hdr or "authorization" in hdr:
+                hdr = raw_hdr.strip().strip('"').strip("'").lower()
+                if not hdr or hdr.startswith("@") or any(bad in hdr for bad in _CURL_FORBIDDEN_HEADER_TOKENS):
                     return False
                 idx += 1
                 continue
-            if tok in _CURL_VALUE_FLAGS or (low.startswith("--") and low in _CURL_VALUE_FLAGS):
+            if tok in _CURL_SAFE_SHORT_VALUE_FLAGS or low in _CURL_SAFE_LONG_VALUE_FLAGS:
                 if idx + 1 >= n:
+                    return False
+                val = rest[idx + 1]
+                unsafe_chars = ("$", "`") if tok == "-w" or low == "--write-out" else ("$", "`", "%")
+                if any(ch in val for ch in unsafe_chars):
+                    return False
+                cleaned_val = val.strip().strip('"').strip("'")
+                if not cleaned_val:
+                    return False
+                if (tok == "-w" or low == "--write-out") and cleaned_val.startswith("@"):
                     return False
                 idx += 2
                 continue
-            if low.startswith("-"):
+            if low.startswith("--") and "=" in low:
+                flag_low, raw_val = low.split("=", 1)
+                if flag_low not in _CURL_SAFE_LONG_VALUE_FLAGS:
+                    return False
+                cleaned_val = raw_val.strip().strip('"').strip("'")
+                if not cleaned_val:
+                    return False
+                if flag_low == "--write-out" and cleaned_val.startswith("@"):
+                    return False
                 idx += 1
                 continue
+            if low in _CURL_SAFE_LONG_BOOL_FLAGS:
+                idx += 1
+                continue
+            if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 2:
+                if all(ch in _CURL_SAFE_SHORT_BOOL_FLAGS for ch in tok[1:]):
+                    idx += 1
+                    continue
+                return False
+            if tok.startswith("-"):
+                return False
             urls.append(tok)
             idx += 1
             continue
 
-        # PowerShell Invoke-WebRequest / Invoke-RestMethod
-        if low in _PWSH_HTTP_FORBIDDEN_FLAGS or any(
-            low.startswith(flag + ":") for flag in _PWSH_HTTP_FORBIDDEN_FLAGS
-        ):
+        # PowerShell Invoke-WebRequest / Invoke-RestMethod (strict full-name allowlist)
+        if low in _PWSH_HTTP_SAFE_SWITCHES:
+            idx += 1
+            continue
+        if tok.startswith("-") and ":" in tok:
+            flag_low = low.split(":", 1)[0]
+            raw_val = tok.split(":", 1)[1]
+            cleaned_val = raw_val.strip().strip('"').strip("'")
+            if flag_low in ("-uri", "-url"):
+                if not cleaned_val:
+                    return False
+                urls.append(raw_val)
+                idx += 1
+                continue
+            if flag_low in ("-method", "-m"):
+                if cleaned_val.lower() not in _SAFE_HTTP_METHODS:
+                    return False
+                idx += 1
+                continue
+            if flag_low == "-maximumredirection":
+                if cleaned_val != "0":
+                    return False
+                idx += 1
+                continue
+            if flag_low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
+                if not cleaned_val or cleaned_val.startswith("-"):
+                    return False
+                idx += 1
+                continue
             return False
         if low in ("-uri", "-url"):
             if idx + 1 >= n:
                 return False
-            urls.append(rest[idx + 1])
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            urls.append(raw_val)
             idx += 2
-            continue
-        if low.startswith("-uri:") or low.startswith("-url:"):
-            urls.append(tok.split(":", 1)[1])
-            idx += 1
             continue
         if low in ("-method", "-m"):
             if idx + 1 >= n:
                 return False
-            method = rest[idx + 1].strip().strip('"').strip("'").lower()
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            method = raw_val.strip().strip('"').strip("'").lower()
             if method not in _SAFE_HTTP_METHODS:
                 return False
             idx += 2
             continue
-        if low in _PWSH_HTTP_VALUE_FLAGS:
+        if low == "-maximumredirection":
             if idx + 1 >= n:
                 return False
-            if low == "-headers":
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            if raw_val.strip().strip('"').strip("'") != "0":
+                return False
+            idx += 2
+            continue
+        if low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
+            if idx + 1 >= n:
+                return False
+            raw_val = rest[idx + 1]
+            if any(ch in raw_val for ch in ("$", "`", "%")):
+                return False
+            cleaned_val = raw_val.strip().strip('"').strip("'")
+            if not cleaned_val or cleaned_val.startswith("-"):
                 return False
             idx += 2
             continue
         if low.startswith("-"):
-            idx += 1
-            continue
+            return False
         urls.append(tok)
         idx += 1
 
@@ -729,37 +802,134 @@ def _is_safe_tmp_delete(cmd: str, rest: list[str], sandbox: Sandbox, *, cwd: Pat
     return True
 
 
+_PWSH_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PYTHON_CMD_RE = re.compile(r"^(?:python(?:3(?:\.\d+)?)?|py)$")
+_PIP_GLOBAL_VALUE_FLAGS = frozenset({
+    "--python", "--log", "--proxy", "--retries", "--timeout",
+    "--exists-action", "--trusted-host", "--cert", "--client-cert",
+    "--cache-dir", "--keyring-provider", "--use-feature", "--use-deprecated",
+    "--config-settings",
+})
+_MAX_CRITICAL_NESTED_DEPTH = 4
+
+
+def _has_python_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg == "-c" or arg.startswith("-c"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch == "c":
+                    return True
+                if ch in {"W", "X", "m"} or not ch.isalpha():
+                    break
+    return False
+
+
+def _has_node_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        low = arg.lower()
+        if low in {"-e", "-p", "--eval", "--print"}:
+            return True
+        if low.startswith(("--eval=", "--print=")):
+            return True
+        if arg.startswith(("-e", "-p")):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch in ("e", "p"):
+                    return True
+                if ch == "r" or not ch.isalpha():
+                    break
+    return False
+
+
+def _pip_subcommand(args: list[str]) -> str | None:
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        low = tok.lower()
+        if low == "--":
+            idx += 1
+            return args[idx].lower() if idx < n else None
+        if low.startswith("--"):
+            if "=" in low:
+                idx += 1
+                continue
+            if low in _PIP_GLOBAL_VALUE_FLAGS:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if low.startswith("-") and len(low) >= 2:
+            idx += 1
+            continue
+        return low
+    return None
+
+
 def _is_critical_segment(
     tokens: list[str],
     *,
     is_pwsh: bool = False,
     sandbox: Sandbox | None = None,
     cwd: Path | None = None,
+    _depth: int = 0,
 ) -> str | None:
     if not tokens:
         return None
-    # Skip pure variable / hashtable key assignments (e.g. "Cmd = $p.CommandLine")
-    if len(tokens) >= 2 and tokens[1] == "=":
+    if _depth > _MAX_CRITICAL_NESTED_DEPTH:
+        return "嵌套命令层级过深，需要 PIN 确认"
+    # Skip PowerShell variable / hashtable key assignments only (e.g. "$body = ..." or "Cmd = $p.CommandLine")
+    if is_pwsh and len(tokens) >= 2 and tokens[1] == "=":
+        if tokens[0].startswith("$") or (_PWSH_IDENT_RE.fullmatch(tokens[0]) and len(tokens) <= 3):
+            return None
+
+    unwrapped = unwrap_command_tokens(tokens)
+    if unwrapped.ambiguous:
+        return f"命令包装器参数无法安全解析 ({unwrapped.reason})，需要 PIN 确认"
+    for wrapper in unwrapped.saw_wrappers:
+        if wrapper in _CRITICAL_BASH_CMDS or wrapper in _CRITICAL_PWSH_CMDS:
+            return f"极高危命令 ({wrapper})，需要 PIN 确认"
+
+    for nested in unwrapped.nested_commands:
+        nested_segments = _split_critical_segments(nested, is_pwsh=is_pwsh)
+        if nested_segments is None:
+            return "嵌套命令引号格式异常，需要 PIN 确认"
+        for nested_seg in nested_segments:
+            nested_tok = tokenize_segment(nested_seg, posix=(not is_pwsh))
+            if nested_tok.malformed:
+                return f"嵌套命令引号或转义格式异常 ({nested_tok.reason})，需要 PIN 确认"
+            nested_reason = _is_critical_segment(
+                nested_tok.tokens,
+                is_pwsh=is_pwsh,
+                sandbox=sandbox,
+                cwd=cwd,
+                _depth=_depth + 1,
+            )
+            if nested_reason is not None:
+                return nested_reason
+
+    if not unwrapped.tokens:
         return None
-    # Unwrap simple wrappers like & or .
-    idx = 0
-    while idx < len(tokens) and tokens[idx] in {"&", ".", "call", "env", "sudo", "nohup"}:
-        idx += 1
-    if idx >= len(tokens):
-        return None
-    cmd = _strip_exe(tokens[idx])
-    rest = tokens[idx + 1 :]
+    cmd = _strip_exe(unwrapped.tokens[0])
+    rest = unwrapped.tokens[1:]
     if cmd in _LOOPBACK_HTTP_CMDS and _is_safe_loopback_http(cmd, rest, is_pwsh=is_pwsh):
         return None
     if sandbox is not None and cmd in _TMP_DELETE_CMDS and _is_safe_tmp_delete(cmd, rest, sandbox, cwd=cwd):
         return None
     if cmd in _CRITICAL_BASH_CMDS or cmd in _CRITICAL_PWSH_CMDS:
         return f"极高危命令 ({cmd})，需要 PIN 确认"
-    if cmd in {"python", "python3", "py"} and any(a in {"-c", "-m"} and a == "-c" for a in rest):
+    if _PYTHON_CMD_RE.fullmatch(cmd) and _has_python_inline_flag(rest):
         return "内联 Python 代码执行 (python -c)，需要 PIN 确认"
-    if cmd == "node" and any(a in {"-e", "--eval", "-p", "--print"} for a in rest):
+    if cmd == "node" and _has_node_inline_flag(rest):
         return "内联 Node 代码执行 (node -e)，需要 PIN 确认"
-    if cmd in {"pip", "pip3"} and rest and rest[0].lower() in {"install", "uninstall"}:
+    if cmd in {"pip", "pip3"} and _pip_subcommand(rest) in {"install", "uninstall"}:
         return "包安装/卸载命令，需要 PIN 确认"
     if cmd in {"npm", "pnpm"} and any(a.lower() in {"-g", "--global"} for a in rest):
         return "全局包变更命令，需要 PIN 确认"
@@ -899,7 +1069,7 @@ def classify_command(
     cwd: Path | None = None,
 ) -> tuple[CommandRisk, str]:
     """Return (risk, reason) for a shell command after check_command()."""
-    check_command(command)
+    check_command(command, shell=shell)
     text = command.strip()
     is_pwsh = shell == "pwsh"
 
@@ -928,16 +1098,21 @@ def classify_command(
 
     crit_segments = _split_critical_segments(text, is_pwsh=is_pwsh)
     if crit_segments is None:
-        # Unbalanced quotes or unclosed here-string: fail closed to raw regex splitting
-        crit_segments = [s.strip() for s in _ALL_SEPARATOR_RE.split(text) if s.strip()]
+        # Unbalanced quotes or unclosed here-string: fail closed to critical
+        return "critical", "命令存在未闭合引号或转义，需要 PIN 确认"
 
     for seg in crit_segments:
-        try:
-            tokens = shlex.split(seg, posix=(not is_pwsh))
-        except ValueError:
-            tokens = seg.split()
-        reason = _is_critical_segment(tokens, is_pwsh=is_pwsh, sandbox=sandbox, cwd=cwd)
+        tok_res = tokenize_segment(seg, posix=(not is_pwsh))
+        if tok_res.malformed:
+            return "critical", f"命令引号或转义格式异常 ({tok_res.reason})，需要 PIN 确认"
+        reason = _is_critical_segment(tok_res.tokens, is_pwsh=is_pwsh, sandbox=sandbox, cwd=cwd)
         if reason is not None:
             return "critical", reason
+        if not is_pwsh and "\\" in seg:
+            win_res = tokenize_segment(seg, posix=False)
+            if not win_res.malformed:
+                win_reason = _is_critical_segment(win_res.tokens, is_pwsh=False, sandbox=sandbox, cwd=cwd)
+                if win_reason is not None:
+                    return "critical", win_reason
 
     return "high_risk", "常规变更命令，需要对话内确认"
