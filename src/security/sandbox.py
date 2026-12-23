@@ -256,6 +256,16 @@ class Sandbox:
         self._oauth_store = self.project_dir / "data" / "oauth_store.json"
         self._data_dir = self.project_dir / "data"
         self._settings_data_dir = Path(_strip_extended_prefix(os.path.realpath(str(self.settings.data_dir))))
+        secret_dir_norms: list[str] = []
+        for directory in (*self._secret_dirs, self._data_dir, self._settings_data_dir):
+            norm_dir = _norm(directory).rstrip("\\/")
+            if norm_dir and norm_dir not in secret_dir_norms:
+                secret_dir_norms.append(norm_dir)
+        self._secret_dir_exact: frozenset[str] = frozenset(secret_dir_norms)
+        self._secret_dir_prefixes: tuple[str, ...] = tuple(d + os.sep for d in secret_dir_norms)
+        self._secret_file_norms: frozenset[str] = frozenset(
+            _norm(secret_file).rstrip("\\/") for secret_file in (*self._secret_files, self._oauth_store)
+        )
 
     # -- public API --------------------------------------------------------
     def check_read(self, raw: str) -> Path:
@@ -289,20 +299,21 @@ class Sandbox:
             return True
         return self._is_secret_path(path)
 
-    def _is_secret_path(self, path: Path) -> bool:
-        for directory in self._secret_dirs:
-            if is_within(path, directory):
-                return True
-        norm_path = _norm(path)
-        for secret_file in self._secret_files:
-            if norm_path == _norm(secret_file):
-                return True
-        name_lower = path.name.lower()
+    def is_protected_resolved(self, path: Path | str) -> bool:
+        """Fast-path protection check for canonical non-symlink paths descended from a check_read root."""
+        try:
+            return self._is_secret_path(path)
+        except SecurityError:
+            return True
+
+    def _is_secret_path(self, path: Path | str) -> bool:
+        norm_path = _norm(path).rstrip("\\/")
+        if norm_path in self._secret_dir_exact or norm_path.startswith(self._secret_dir_prefixes):
+            return True
+        if norm_path in self._secret_file_norms:
+            return True
+        name_lower = os.path.basename(norm_path).lower()
         if name_lower.startswith(".env") and name_lower != ".env.example":
-            return True
-        if is_within(path, self._data_dir) or is_within(path, self._settings_data_dir):
-            return True
-        if norm_path == _norm(self._oauth_store):
             return True
         return False
 
