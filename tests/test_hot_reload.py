@@ -13,6 +13,7 @@ import httpx
 
 from src.config import Settings, StateStore
 from src.hot_reload import SupervisorRuntime
+from src.main_server import AdminBootstrapStore
 from src.oauth.store import OAuthStore
 from src.security.approval import ApprovalQueue
 from src.tunnel.base import TunnelController, TunnelProvider, TunnelState
@@ -143,16 +144,44 @@ async def test_blue_green_reload_zero_502_and_preserves_state(settings: Settings
     tunnel = TunnelController(_FakeTunnel(settings), store)
     await tunnel.start()
 
-    supervisor = SupervisorRuntime(settings, store, tunnel, startup_timeout=25.0, drain_timeout=8.0)
+    bootstrap_store = AdminBootstrapStore()
+    bootstrap_code = bootstrap_store.issue()
+    supervisor = SupervisorRuntime(
+        settings,
+        store,
+        tunnel,
+        bootstrap_store=bootstrap_store,
+        startup_timeout=25.0,
+        drain_timeout=8.0,
+    )
     await supervisor.start()
 
     pub_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.public_port}", timeout=20.0, trust_env=False)
     adm_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=20.0, trust_env=False)
     try:
-        # 1. Fetch /ui to obtain the pinned admin_token cookie
+        # 1. Unauthenticated /ui must not mint admin_token; authenticate via single-use bootstrap code
+        anon_ui = await adm_client.get("/ui")
+        assert anon_ui.status_code == 401
+        assert "admin_token" not in adm_client.cookies
+
+        boot_resp = await adm_client.get(f"/ui/bootstrap?code={bootstrap_code}", follow_redirects=False)
+        assert boot_resp.status_code == 303
+        assert boot_resp.headers["location"] == "/ui"
+        assert boot_resp.headers["cache-control"] == "no-store"
+        assert boot_resp.headers["referrer-policy"] == "no-referrer"
+        assert "admin_token" in adm_client.cookies
+
         ui_resp = await adm_client.get("/ui")
         assert ui_resp.status_code == 200
-        assert "admin_token" in adm_client.cookies
+        assert "set-cookie" not in ui_resp.headers
+
+        # Bootstrap code is single-use and cannot be replayed
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=10.0, trust_env=False
+        ) as replay_client:
+            replay_resp = await replay_client.get(f"/ui/bootstrap?code={bootstrap_code}", follow_redirects=False)
+            assert replay_resp.status_code == 401
+            assert "admin_token" not in replay_client.cookies
 
         ping1 = (await adm_client.get("/api/ping")).json()
         pid1 = ping1["pid"]

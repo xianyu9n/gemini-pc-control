@@ -191,7 +191,12 @@ async def test_desktop_controls_mcp_l2_without_sending_or_executing(settings: Se
     monkeypatch.setattr("src.mcp_server.tools_shell.run_shell", shell)
     routes = build_admin_routes(settings, store, service.deps, Mock(), service)
     app = create_admin_app(settings, store, extra_routes=routes)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1", trust_env=False) as client:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1",
+        headers={"X-Admin-Token": settings.admin_token_value},
+        trust_env=False,
+    ) as client:
         panel = (await client.get("/ui")).text
         assert 'id="decision-enabled"' in panel
         assert 'id="decision-threshold"' in panel
