@@ -850,3 +850,218 @@ def test_critical_markers_ignore_single_quoted_literals_only(settings, store):
     ):
         assert classify_command(cmd, shell, sandbox, cwd=ws)[0] == "critical", (shell, cmd)
 
+
+# ---------------------------------------------------------------------------
+# Pre-normalized sandbox rules & is_protected_resolved fast path
+# ---------------------------------------------------------------------------
+def test_is_protected_resolved_matches_is_protected_across_rule_types(
+    tmp_path: Path, settings: Settings, store: StateStore
+) -> None:
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    sandbox = Sandbox(settings, store, project_dir=project_dir)
+
+    ssh_dir = Path(os.path.realpath(str(home_dir() / ".ssh")))
+    ssh_sibling = Path(os.path.realpath(str(home_dir() / ".ssh_backup")))
+    gitconfig = Path(os.path.realpath(str(home_dir() / ".gitconfig")))
+
+    cases: list[tuple[Path, bool]] = [
+        (ws / "regular.py", False),
+        (ws / ".env", True),
+        (ws / ".env.local", True),
+        (ws / ".ENV.PROD", True),
+        (ws / ".env.example", False),
+        (ws / ".ENV.EXAMPLE", False),
+        (ssh_dir, True),
+        (ssh_dir / "id_rsa", True),
+        (ssh_sibling / "id_rsa", False),
+        (gitconfig, True),
+        (sandbox._data_dir, True),
+        (sandbox._data_dir / "audit.log", True),
+        (sandbox._oauth_store, True),
+        (sandbox._settings_data_dir, True),
+        (sandbox._settings_data_dir / "state.json", True),
+        (project_dir / "data_backup" / "ok.txt", False),
+    ]
+    for candidate, expected in cases:
+        assert sandbox.is_protected(candidate) is expected, candidate
+        assert sandbox.is_protected_resolved(candidate) is expected, candidate
+        assert sandbox.is_protected_resolved(str(candidate)) is expected, str(candidate)
+
+    # Extended UNC prefix must still fail closed on the fast path
+    assert sandbox.is_protected(r"\\?\UNC\evil\share\secret.txt") is True
+    assert sandbox.is_protected_resolved(r"\\?\UNC\evil\share\secret.txt") is True
+
+
+def test_is_protected_resolved_avoids_realpath_and_rule_renormalization(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.security import sandbox as sandbox_mod
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    regular = ws / "app.py"
+    regular.write_text("print('ok')\n", encoding="utf-8")
+    sandbox = Sandbox(settings, store)
+
+    assert isinstance(sandbox._secret_dir_exact, frozenset)
+    assert isinstance(sandbox._secret_dir_prefixes, tuple)
+    assert isinstance(sandbox._secret_file_norms, frozenset)
+
+    norm_calls = 0
+    real_norm = sandbox_mod._norm
+
+    def spy_norm(path: Path | str) -> str:
+        nonlocal norm_calls
+        norm_calls += 1
+        return real_norm(path)
+
+    realpath_calls = 0
+    real_realpath = os.path.realpath
+
+    def spy_realpath(path: str, *args: object, **kwargs: object) -> str:
+        nonlocal realpath_calls
+        realpath_calls += 1
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(sandbox_mod, "_norm", spy_norm)
+    monkeypatch.setattr(os.path, "realpath", spy_realpath)
+
+    assert sandbox.is_protected_resolved(str(regular)) is False
+    assert norm_calls == 1
+    assert realpath_calls == 0
+
+    # Default is_protected() must still resolve symlinks pointing to ~/.ssh
+    ssh_link = ws / "ssh_link"
+    try:
+        os.symlink(home_dir() / ".ssh", ssh_link)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    assert sandbox.is_protected(ssh_link) is True
+    assert realpath_calls >= 1
+
+
+def test_traversals_block_symlinks_and_reparse_points_to_secrets_and_outside(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.server import build_service
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "ok.txt").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+    (ws / ".env").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+    (ws / ".env.example").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+    fake_junction = ws / "junction_entry.txt"
+    fake_junction.write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "hidden.txt").write_text("NEEDLE_TOKEN\n", encoding="utf-8")
+
+    try:
+        os.symlink(outside, ws / "link_outside.txt")
+        os.symlink(outside_dir, ws / "link_outside_dir")
+        os.symlink(home_dir() / ".ssh", ws / "link_ssh")
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+
+    real_is_reparse = tools_fs._is_reparse_or_symlink
+
+    def spy_reparse(path: Path | str, *, st: os.stat_result | None = None) -> bool:
+        if os.path.basename(str(path)) == "junction_entry.txt":
+            return True
+        return real_is_reparse(path, st=st)
+
+    monkeypatch.setattr(tools_fs, "_is_reparse_or_symlink", spy_reparse)
+    monkeypatch.setattr("src.codemode.bridge._is_reparse_or_symlink", spy_reparse)
+
+    service = build_service(settings, store)
+    deps = service.deps
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    listed = {e["path"] for e in tools_fs.list_directory(deps, str(ws))["entries"]}
+    assert listed == {"ok.txt", ".env.example"}
+
+    searched = {m["relative"] for m in tools_fs.search_files(deps, "NEEDLE_TOKEN", str(ws))["matches"]}
+    assert searched == {"ok.txt", ".env.example"}
+
+    globbed = set(bridge._op_glob({"pattern": "**/*", "root": "."}))
+    assert globbed == {"ok.txt", ".env.example"}
+
+    grepped = {m["path"] for m in bridge._op_grep({"pattern": "NEEDLE_TOKEN", "path": "."})}
+    assert grepped == {"ok.txt", ".env.example"}
+
+
+def test_walk_5000_files_zero_per_entry_realpath_calls_and_speedup(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.server import build_service
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    paths: list[str] = []
+    for d in range(50):
+        sub = ws / f"pkg_{d:02d}"
+        sub.mkdir()
+        for f in range(100):
+            p = sub / f"mod_{f:03d}.txt"
+            p.write_text("hello\n", encoding="utf-8")
+            paths.append(str(p))
+
+    service = build_service(settings, store)
+    deps = service.deps
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    # Measure direct 5,000-entry speedup before monkeypatching os.path.realpath
+    t0 = time.perf_counter()
+    for p in paths:
+        assert deps.sandbox.is_protected(p) is False
+    slow_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    for p in paths:
+        assert deps.sandbox.is_protected_resolved(p) is False
+    fast_ms = (time.perf_counter() - t1) * 1000.0
+    assert fast_ms * 5.0 < slow_ms, f"expected >=5x speedup, got slow={slow_ms:.2f}ms fast={fast_ms:.2f}ms"
+
+    realpath_calls = 0
+    real_realpath = os.path.realpath
+
+    def spy_realpath(path: str, *args: object, **kwargs: object) -> str:
+        nonlocal realpath_calls
+        realpath_calls += 1
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", spy_realpath)
+
+    realpath_calls = 0
+    res_search = tools_fs.search_files(deps, "NO_MATCH_SENTINEL_XYZ", str(ws))
+    assert res_search["scanned_files"] == 5000
+    assert realpath_calls <= 2, f"search_files called realpath {realpath_calls} times"
+
+    realpath_calls = 0
+    res_list = tools_fs.list_directory(deps, str(ws), max_depth=3, max_entries=1000)
+    assert res_list["count"] == 1000
+    assert realpath_calls <= 2, f"list_directory called realpath {realpath_calls} times"
+
+    realpath_calls = 0
+    res_glob = bridge._op_glob({"pattern": "*.txt", "root": ".", "max_results": 1000})
+    assert len(res_glob) == 1000
+    assert realpath_calls <= 2, f"_op_glob called realpath {realpath_calls} times"
+
+    realpath_calls = 0
+    res_grep = bridge._op_grep({"pattern": "NO_MATCH_SENTINEL_XYZ", "path": "."})
+    assert res_grep == []
+    assert realpath_calls <= 2, f"_op_grep called realpath {realpath_calls} times"
+
+

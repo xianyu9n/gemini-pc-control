@@ -387,7 +387,7 @@ class WorkspaceBridge:
                     break
                 try:
                     st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected(item.path):
+                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
                         continue
                     is_dir = stat_mod.S_ISDIR(st.st_mode)
                     if is_dir:
@@ -524,7 +524,7 @@ class WorkspaceBridge:
                     break
                 try:
                     st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected(item.path):
+                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
                         continue
                     if stat_mod.S_ISDIR(st.st_mode):
                         if item.name not in SKIP_DIRS:

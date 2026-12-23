@@ -139,7 +139,7 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
                 break
             try:
                 st = item.stat(follow_symlinks=False)
-                if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected(item.path):
+                if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
                     continue
                 relative = os.path.relpath(item.path, root).replace(os.sep, "/")
                 is_dir = stat_mod.S_ISDIR(st.st_mode)
@@ -355,7 +355,7 @@ def search_files(
             name for name in dir_names
             if name not in SKIP_DIRS
             and not _is_reparse_or_symlink(Path(current) / name)
-            and not deps.sandbox.is_protected(Path(current) / name)
+            and not deps.sandbox.is_protected_resolved(Path(current) / name)
         ]
         for name in sorted(file_names):
             if time.monotonic() > deadline:
@@ -373,7 +373,7 @@ def search_files(
             file_path = Path(current) / name
             try:
                 st = os.lstat(file_path)
-                if _is_reparse_or_symlink(file_path, st=st) or deps.sandbox.is_protected(file_path):
+                if _is_reparse_or_symlink(file_path, st=st) or deps.sandbox.is_protected_resolved(file_path):
                     continue
                 if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
                     continue
