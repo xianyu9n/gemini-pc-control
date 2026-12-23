@@ -18,6 +18,7 @@ Security model
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -179,6 +180,10 @@ class OAuthStore:
         self.replay_grace_seconds = max(0, int(replay_grace_seconds))
         self.max_grace_replays = max(0, int(max_grace_replays))
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._generation = 0
+        self._persisted_generation = 0
+        self._token_json_cache: dict[tuple[Any, ...], bytes] = {}
         self._clients: dict[str, dict[str, Any]] = {}
         self._codes: dict[str, CodeRecord] = {}
         self._tokens: dict[str, TokenRecord] = {}
@@ -228,21 +233,79 @@ class OAuthStore:
         except OSError:  # pragma: no cover - best effort
             pass
 
+    def _capture_snapshot_locked(
+        self,
+    ) -> tuple[int, dict[str, dict[str, Any]], dict[str, CodeRecord], dict[str, TokenRecord]]:
+        self._generation += 1
+        return (
+            self._generation,
+            dict(self._clients),
+            dict(self._codes),
+            dict(self._tokens),
+        )
+
+    def _persist_snapshot(
+        self,
+        snapshot: tuple[int, dict[str, dict[str, Any]], dict[str, CodeRecord], dict[str, TokenRecord]],
+    ) -> None:
+        generation, clients, codes, tokens = snapshot
+        with self._io_lock:
+            if generation <= self._persisted_generation:
+                return
+            saved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            clients_json = json.dumps(clients, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            codes_json = json.dumps(
+                {key: record.model_dump(mode="json") for key, record in codes.items()},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            old_cache = self._token_json_cache
+            new_cache: dict[tuple[Any, ...], bytes] = {}
+            token_parts: list[bytes] = []
+            for idx, (key, record) in enumerate(tokens.items()):
+                cache_key = (
+                    key,
+                    id(record),
+                    record.revoked_at,
+                    record.reason,
+                    record.replaced_by,
+                    record.grace_replays,
+                    record.expires_at,
+                )
+                encoded = old_cache.get(cache_key)
+                if encoded is None:
+                    encoded = (json.dumps(key, ensure_ascii=False) + ":" + record.model_dump_json()).encode("utf-8")
+                new_cache[cache_key] = encoded
+                token_parts.append(encoded)
+                if idx & 255 == 255:
+                    time.sleep(0)
+            tokens_json = b"{" + b",".join(token_parts) + b"}"
+            data = (
+                b'{"version":1,"saved_at":'
+                + json.dumps(saved_at, ensure_ascii=False).encode("utf-8")
+                + b',"clients":'
+                + clients_json
+                + b',"codes":'
+                + codes_json
+                + b',"tokens":'
+                + tokens_json
+                + b"}\n"
+            )
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, self._path)
+            except OSError as exc:  # pragma: no cover - disk full / permissions
+                logger.error("写入 oauth_store.json 失败: %s", exc)
+            else:
+                self._token_json_cache = new_cache
+                self._persisted_generation = generation
+
     def _save(self) -> None:
-        payload = {
-            "version": 1,
-            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "clients": self._clients,
-            "codes": {key: record.model_dump(mode="json") for key, record in self._codes.items()},
-            "tokens": {key: record.model_dump(mode="json") for key, record in self._tokens.items()},
-        }
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        try:
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, self._path)
-        except OSError as exc:  # pragma: no cover - disk full / permissions
-            logger.error("写入 oauth_store.json 失败: %s", exc)
+        with self._lock:
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
 
     def _digest(self, value: str) -> str:
         return hmac.new(self._key, value.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -261,7 +324,8 @@ class OAuthStore:
     def save_client(self, client: OAuthClientInformationFull) -> None:
         with self._lock:
             self._clients[client.client_id] = client.model_dump(mode="json")
-            self._save()
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
         logger.info("已注册 OAuth 客户端 %s (%s)", client.client_id, client.client_name or "-")
 
     def register_client_atomic(self, client: OAuthClientInformationFull, *, max_clients: int = MAX_DCR_CLIENTS) -> None:
@@ -286,7 +350,8 @@ class OAuthStore:
                 if len(self._clients) >= max_clients:
                     raise RegistrationError("invalid_client_metadata", "已达到最大动态客户端注册上限")
             self._clients[client.client_id] = client.model_dump(mode="json")
-            self._save()
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
         logger.info("已注册 OAuth 客户端 %s (%s)", client.client_id, client.client_name or "-")
 
     def list_clients(self) -> list[dict[str, Any]]:
@@ -353,7 +418,8 @@ class OAuthStore:
         with self._lock:
             self._prune(now)
             self._codes[record.code_hash] = record
-            self._save()
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
         return code
 
     def load_authorization_code(self, client_id: str, code: str) -> AuthorizationCode | None:
@@ -376,29 +442,37 @@ class OAuthStore:
         )
 
     def exchange_authorization_code(self, code_model: AuthorizationCode) -> OAuthToken:
+        error: TokenError | None = None
+        token: OAuthToken | None = None
         with self._lock:
             record = self._codes.pop(self._digest(code_model.code), None)
             if record is None:
                 logger.warning("拒绝 authorization_code 兑换: reason=unknown_or_used_code client=%s", code_model.client_id[:12])
                 raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
             if record.expires_at < time.time():
-                self._save()
+                snapshot = self._capture_snapshot_locked()
                 logger.warning("拒绝 authorization_code 兑换: reason=code_expired client=%s", code_model.client_id[:12])
-                raise TokenError(error="invalid_grant", error_description="authorization code has expired")
-            if record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
-                self._save()
-                raise TokenError(error="invalid_grant", error_description="authorization code does not belong to this client")
-            token = self._issue_pair(
-                client_id=record.client_id,
-                scopes=record.scopes,
-                resource=record.resource,
-                subject=record.subject,
-                family_id=uuid.uuid4().hex,
-                save=False,
-            )
-            self._prune(time.time())
-            self._save()
-            return token
+                error = TokenError(error="invalid_grant", error_description="authorization code has expired")
+            elif record.client_id != code_model.client_id:  # pragma: no cover - SDK checks first
+                snapshot = self._capture_snapshot_locked()
+                error = TokenError(error="invalid_grant", error_description="authorization code does not belong to this client")
+            else:
+                token = self._issue_pair(
+                    client_id=record.client_id,
+                    scopes=record.scopes,
+                    resource=record.resource,
+                    subject=record.subject,
+                    family_id=uuid.uuid4().hex,
+                    save=False,
+                )
+                self._prune(time.time())
+                snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
+        if error is not None:
+            raise error
+        if token is None:  # pragma: no cover - unreachable
+            raise TokenError(error="invalid_grant", error_description="authorization code exchange failed")
+        return token
 
     # -- tokens ------------------------------------------------------------
     def _issue_pair(
@@ -436,12 +510,15 @@ class OAuthStore:
             family_id=family_id,
             issued_at=now,
         )
+        snapshot = None
         with self._lock:
             self._tokens[access_record.token_hash] = access_record
             self._tokens[refresh_record.token_hash] = refresh_record
             if save:
                 self._prune(now)
-                self._save()
+                snapshot = self._capture_snapshot_locked()
+        if snapshot is not None:
+            self._persist_snapshot(snapshot)
         return OAuthToken(
             access_token=access_token,
             token_type="Bearer",  # noqa: S106
@@ -466,6 +543,7 @@ class OAuthStore:
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         now = int(time.time())
         digest = self._digest(token)
+        snapshot = None
         with self._lock:
             record = self._tokens.get(digest)
             if record is None or record.kind != "refresh" or record.client_id != client_id:
@@ -476,14 +554,14 @@ class OAuthStore:
                 if not self._is_grace_replay(record, now):
                     # Replay of a rotated/revoked refresh token: kill the family.
                     self._revoke_family(record.family_id, reason="refresh_replay", now=now)
-                    self._save()
+                    snapshot = self._capture_snapshot_locked()
                     logger.warning("检测到 refresh token 重放，已吊销 token 家族 %s", family_id_short(record.family_id))
-                    return None
-                logger.debug(
-                    "宽限期内的 refresh token 重放，放行（家族 %s，距轮换 %ss）",
-                    family_id_short(record.family_id), now - (record.revoked_at or now),
-                )
-            if record.expires_at is not None and record.expires_at < now:
+                else:
+                    logger.debug(
+                        "宽限期内的 refresh token 重放，放行（家族 %s，距轮换 %ss）",
+                        family_id_short(record.family_id), now - (record.revoked_at or now),
+                    )
+            if snapshot is None and record.expires_at is not None and record.expires_at < now:
                 logger.warning(
                     "拒绝 refresh token: reason=expired expired_ago=%ss family=%s client=%s",
                     now - record.expires_at,
@@ -491,6 +569,9 @@ class OAuthStore:
                     client_id[:12],
                 )
                 return None
+        if snapshot is not None:
+            self._persist_snapshot(snapshot)
+            return None
         return RefreshToken(
             token=token,
             client_id=record.client_id,
@@ -515,31 +596,39 @@ class OAuthStore:
             if scopes and not set(effective_scopes).issubset(set(record.scopes)):
                 raise TokenError(error="invalid_scope", error_description="requested scopes exceed original grant")
             was_revoked = record.revoked_at is not None
+            family_id = record.family_id
             token = self._issue_pair(
                 client_id=record.client_id,
                 scopes=effective_scopes,
                 resource=record.resource,
                 subject=record.subject,
-                family_id=record.family_id,
+                family_id=family_id,
                 save=False,
             )
             if not was_revoked:
-                record.revoked_at = now
-                record.reason = "rotated"
                 new_refresh = token.refresh_token or ""
-                record.replaced_by = self._digest(new_refresh)
+                self._tokens[digest] = record.model_copy(
+                    update={
+                        "revoked_at": now,
+                        "reason": "rotated",
+                        "replaced_by": self._digest(new_refresh),
+                    }
+                )
             else:
                 # Grace re-exchange keeps original revoked_at and replaced_by so the
                 # window never slides and the primary rotation chain stays intact.
-                record.grace_replays += 1
+                self._tokens[digest] = record.model_copy(
+                    update={"grace_replays": record.grace_replays + 1}
+                )
             self._prune(now)
-            self._save()
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
         if was_revoked:
             logger.info(
-                "宽限期内重放已重新签发（家族 %s，原轮换时间未变）", family_id_short(record.family_id)
+                "宽限期内重放已重新签发（家族 %s，原轮换时间未变）", family_id_short(family_id)
             )
         else:
-            logger.info("refresh token 已轮换（家族 %s）", family_id_short(record.family_id))
+            logger.info("refresh token 已轮换（家族 %s）", family_id_short(family_id))
         return token
 
     def load_access_token(self, token: str) -> AccessToken | None:
@@ -596,14 +685,16 @@ class OAuthStore:
             if record is None:
                 return
             self._revoke_family(record.family_id, reason="revoked")
-            self._save()
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)
 
     def _revoke_family(self, family_id: str, *, reason: str, now: int | None = None) -> None:
         now = int(time.time()) if now is None else now
-        for record in self._tokens.values():
+        for key, record in list(self._tokens.items()):
             if record.family_id == family_id and record.revoked_at is None:
-                record.revoked_at = now
-                record.reason = reason
+                self._tokens[key] = record.model_copy(
+                    update={"revoked_at": now, "reason": reason}
+                )
 
     def active_token_count(self) -> int:
         now = int(time.time())
@@ -626,9 +717,12 @@ class OAuthStore:
             if code.expires_at + 5 < now:
                 del self._codes[key]
                 removed += 1
-        retention = self.refresh_ttl + 86400
+        refresh_retention = self.refresh_ttl + 86400
         for key, record in list(self._tokens.items()):
-            if record.expires_at is not None and record.expires_at + retention < now:
+            if record.expires_at is None:
+                continue
+            retention = 5 if record.kind == "access" else refresh_retention
+            if record.expires_at + retention < now:
                 del self._tokens[key]
                 removed += 1
         return removed
@@ -674,7 +768,7 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
                 raise RegistrationError("invalid_redirect_uri", "仅允许 https 或本机 loopback 回调: " + url)
         store = getattr(self, "store", None)
         if store is not None:
-            store.register_client_atomic(client_info, max_clients=MAX_DCR_CLIENTS)
+            await asyncio.to_thread(store.register_client_atomic, client_info, max_clients=MAX_DCR_CLIENTS)
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         ticket = self._create_ticket(client, params)
@@ -688,23 +782,23 @@ class LocalOwnerProvider(OAuthAuthorizationServerProvider):
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode
     ) -> OAuthToken:
-        token = self.store.exchange_authorization_code(authorization_code)
+        token = await asyncio.to_thread(self.store.exchange_authorization_code, authorization_code)
         self.forget_completed_by_code(authorization_code.code)
         return token
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
-        return self.store.load_refresh_token(client.client_id, refresh_token)
+        return await asyncio.to_thread(self.store.load_refresh_token, client.client_id, refresh_token)
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        return self.store.exchange_refresh_token(refresh_token, scopes)
+        return await asyncio.to_thread(self.store.exchange_refresh_token, refresh_token, scopes)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         return self.store.load_access_token(token)
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        self.store.revoke(token)
+        await asyncio.to_thread(self.store.revoke, token)
 
     # -- approval tickets --------------------------------------------------
     def _create_ticket(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> ApprovalTicket:
