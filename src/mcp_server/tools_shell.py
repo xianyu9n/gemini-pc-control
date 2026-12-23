@@ -63,7 +63,7 @@ async def run_shell(
     timeout_sec: int = TIMEOUT_DEFAULT,
 ) -> dict[str, Any]:
     resolved = normalize_shell(deps, shell)
-    check_command(command)
+    check_command(command, shell=resolved)
     timeout = clamp_timeout(timeout_sec)
     working_dir = resolve_cwd(deps, cwd)
     argv = shell_argv(deps, resolved, command)
@@ -88,7 +88,7 @@ async def start_background_task(
     cwd: str | None = None,
 ) -> dict[str, Any]:
     resolved = normalize_shell(deps, shell)
-    check_command(command)
+    check_command(command, shell=resolved)
     working_dir = resolve_cwd(deps, cwd)
     argv = shell_argv(deps, resolved, command)
     record = await deps.tasks.start(
