@@ -499,6 +499,23 @@ async def test_headless_stop_file_triggers_graceful_shutdown(tmp_path: Path) -> 
             await asyncio.wait_for(run_task, timeout=5.0)
 
 
+async def test_list_undo_runs_off_event_loop_thread(desktop: DesktopEnv, monkeypatch) -> None:
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    real_list_entries = desktop.service.deps.undo.list_entries
+
+    def wrapped_list_entries(limit: int = 30):
+        observed_threads.append(threading.get_ident())
+        return real_list_entries(limit)
+
+    monkeypatch.setattr(desktop.service.deps.undo, "list_entries", wrapped_list_entries)
+    response = await desktop.admin.get("/api/undo")
+    assert response.status_code == 200
+    assert observed_threads and all(tid != loop_thread_id for tid in observed_threads)
+
+
 async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -> None:
     import re
 

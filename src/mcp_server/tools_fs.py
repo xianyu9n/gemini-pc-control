@@ -63,11 +63,36 @@ def _detect_newline(raw: bytes, target: Path) -> str:
 
 
 def _normalized_text(content: str, newline: str) -> str:
-    return content.replace("\r\n", "\n").replace("\r", "\n").replace("\n", newline)
+    if "\r" in content:
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
+    if newline != "\n":
+        content = content.replace("\n", newline)
+    return content
 
 
-def _written_sha256(content: str, newline: str) -> str:
-    return hashlib.sha256(_normalized_text(content, newline).encode("utf-8")).hexdigest()
+def _encode_normalized_text(content: str, newline: str) -> bytes:
+    return _normalized_text(content, newline).encode("utf-8")
+
+
+def _written_sha256(content: str | bytes, newline: str = "\n") -> str:
+    data = content if isinstance(content, bytes) else _encode_normalized_text(content, newline)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _read_bytes_with_stat(target: Path) -> tuple[bytes, os.stat_result | None]:
+    st_before = os.lstat(target)
+    with target.open("rb") as handle:
+        raw = handle.read()
+        st_after = os.fstat(handle.fileno())
+    if (
+        not stat_mod.S_ISLNK(st_before.st_mode)
+        and stat_mod.S_ISREG(st_after.st_mode)
+        and len(raw) == st_after.st_size
+        and (st_before.st_dev, st_before.st_ino, st_before.st_size, st_before.st_mtime_ns)
+        == (st_after.st_dev, st_after.st_ino, st_after.st_size, st_after.st_mtime_ns)
+    ):
+        return raw, st_after
+    return raw, None
 
 
 def _validate_staged_write(deps: ToolDeps, target: Path, entry: UndoEntry | None) -> None:
@@ -78,14 +103,14 @@ def _validate_staged_write(deps: ToolDeps, target: Path, entry: UndoEntry | None
 
 
 def _atomic_write_text(
-    target: Path, content: str, *, newline: str = "\n", before_replace: Callable[[], None] | None = None,
+    target: Path, content: str | bytes, *, newline: str = "\n", before_replace: Callable[[], None] | None = None,
 ) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / (".write-" + secrets.token_hex(6) + ".tmp")
-    normalized = _normalized_text(content, newline)
+    payload = content if isinstance(content, bytes) else _encode_normalized_text(content, newline)
     try:
-        with tmp.open("w", encoding="utf-8", newline="") as handle:
-            handle.write(normalized)
+        with tmp.open("wb") as handle:
+            handle.write(payload)
         if before_replace is not None:
             before_replace()
         os.replace(tmp, target)
@@ -225,21 +250,23 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
     if existed and not overwrite:
         raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
     newline = _default_newline(target)
+    payload = encoded if (newline == "\n" and "\r" not in content) else _encode_normalized_text(content, newline)
+    after_hash = _written_sha256(payload, newline)
     try:
         with deps.undo.staged_write(
-            target, tool="write_file", sha256_after=_written_sha256(content, newline),
+            target, tool="write_file", sha256_after=after_hash,
         ) as undo_entry:
             if not overwrite and os.path.lexists(target):
                 raise ToolError("目标已存在且 overwrite=False，已拒绝覆盖: " + str(target))
             _atomic_write_text(
-                target, content, newline=newline,
+                target, payload, newline=newline,
                 before_replace=lambda: _validate_staged_write(deps, target, undo_entry),
             )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
     result: dict[str, Any] = {
         "path": str(target),
-        "bytes": target.stat().st_size,
+        "bytes": len(payload),
         "created": not existed,
     }
     if undo_entry is not None:
@@ -258,11 +285,12 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     size = target.stat().st_size
     if size > MAX_READ_BYTES:
         raise ToolError("文件过大（" + str(size) + " 字节），超过 edit_file 8MB 上限")
-    raw = target.read_bytes()
+    raw, preimage_stat = _read_bytes_with_stat(target)
     if b"\x00" in raw[:1_000_000]:
         raise ToolError("检测到二进制文件，请改用 write_binary_file")
     newline = _detect_newline(raw, target)
-    text = _decode_text(raw).replace("\r\n", "\n").replace("\r", "\n")
+    decoded = _decode_text(raw)
+    text = decoded.replace("\r\n", "\n").replace("\r", "\n") if "\r" in decoded else decoded
     norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
     norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
     occurrences = text.count(norm_old)
@@ -274,14 +302,22 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     updated_bytes = updated.encode("utf-8")
     if len(updated_bytes) > MAX_WRITE_BYTES:
         raise ToolError("编辑后文件超过 8MB 上限")
+    payload = updated_bytes if newline == "\n" else _encode_normalized_text(updated, newline)
+    before_sha = hashlib.sha256(raw).hexdigest()
+    after_hash = _written_sha256(payload, newline)
     try:
         with deps.undo.staged_write(
-            target, tool="edit_file", sha256_after=_written_sha256(updated, newline),
+            target,
+            tool="edit_file",
+            sha256_after=after_hash,
+            preimage_bytes=raw,
+            preimage_sha256=before_sha,
+            preimage_stat=preimage_stat,
         ) as undo_entry:
-            if undo_entry is not None and undo_entry.sha256_before != hashlib.sha256(raw).hexdigest():
+            if undo_entry is not None and undo_entry.sha256_before != before_sha:
                 raise ToolError("文件在读取后发生变化，已拒绝覆盖: " + str(target))
             _atomic_write_text(
-                target, updated, newline=newline,
+                target, payload, newline=newline,
                 before_replace=lambda: _validate_staged_write(deps, target, undo_entry),
             )
     except OSError as exc:
@@ -290,7 +326,7 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
         "path": str(target),
         "occurrences_before": occurrences,
         "bytes_before": len(raw),
-        "bytes_after": target.stat().st_size,
+        "bytes_after": len(payload),
     }
     if undo_entry is not None:
         result["undo_id"] = undo_entry.id

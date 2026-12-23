@@ -341,3 +341,56 @@ async def test_take_screenshot_lease_expiry_restores_critical_and_request_work_l
         if row.get("event") == "approval" and (row.get("detail") or {}).get("approval_id") == prop["approval_id"]
     ]
     assert any((row.get("detail") or {}).get("allow_session_minutes") == 60 for row in approval_rows)
+
+
+def test_snapshot_before_write_reads_source_at_most_once_and_preserves_metadata(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    import builtins
+    import hashlib
+    import os
+
+    undo = UndoStore(tmp_path / "undo")
+    target = tmp_path / "sample.txt"
+    payload = b"hello streaming snapshot\n" * 1024
+    target.write_bytes(payload)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    orig_mtime = time.time() - 60.0
+    os.utime(target, (orig_mtime, orig_mtime))
+    target_stat = os.lstat(target)
+
+    read_paths: list[str] = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        if "r" in mode and "w" not in mode and "+" not in mode:
+            read_paths.append(str(Path(file).resolve(strict=False)))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    # 1. Disk streaming path: reads target exactly once and never re-reads .bak.
+    entry = undo.snapshot_before_write(target, tool="write_file", staged=True)
+    assert entry is not None and entry.backup_path is not None
+    assert entry.sha256_before == expected_sha
+    assert read_paths == [str(target.resolve(strict=False))]
+    assert abs(Path(entry.backup_path).stat().st_mtime - target_stat.st_mtime) < 1.0
+    undo.discard(entry)
+
+    # 2. Verified-memory path: reads target zero times from disk and preserves metadata.
+    read_paths.clear()
+    mem_entry = undo.snapshot_before_write(
+        target,
+        tool="edit_file",
+        staged=True,
+        preimage_bytes=payload,
+        preimage_sha256=expected_sha,
+        preimage_stat=target_stat,
+    )
+    assert mem_entry is not None and mem_entry.backup_path is not None
+    assert mem_entry.sha256_before == expected_sha
+    assert read_paths == []
+    assert Path(mem_entry.backup_path).read_bytes() == payload
+    assert abs(Path(mem_entry.backup_path).stat().st_mtime - target_stat.st_mtime) < 1.0
+    undo.discard(mem_entry)
+
