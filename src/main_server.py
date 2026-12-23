@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import signal
@@ -28,7 +29,7 @@ import time
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import parse_qs
 
 import uvicorn
@@ -254,7 +255,56 @@ def create_public_app(
 # Admin app (18766)
 # ---------------------------------------------------------------------------
 DEFAULT_BOOTSTRAP_TTL_SECONDS = 120.0
+MAX_SESSION_BODY_BYTES = 4096
+SESSION_MAX_FAILURES = 5
+SESSION_BASE_BACKOFF_SECONDS = 15.0
+SESSION_MAX_BACKOFF_SECONDS = 300.0
 _UI_HTML_CACHE: tuple[float, str] | None = None
+
+
+class AdminSessionLimiter:
+    """Thread-safe consecutive-failure backoff limiter for POST /api/session."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = SESSION_MAX_FAILURES,
+        base_backoff_seconds: float = SESSION_BASE_BACKOFF_SECONDS,
+        max_backoff_seconds: float = SESSION_MAX_BACKOFF_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._max_failures = max(1, int(max_failures))
+        self._base_backoff = max(1.0, float(base_backoff_seconds))
+        self._max_backoff = max(self._base_backoff, float(max_backoff_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._locked_until = 0.0
+
+    def check_retry_after(self) -> float:
+        """Return remaining lockout seconds (0.0 if not currently locked)."""
+        now = self._clock()
+        with self._lock:
+            remaining = self._locked_until - now
+            return remaining if remaining > 0.0 else 0.0
+
+    def record_failure(self) -> float:
+        """Record a failed attempt; returns lockout seconds if threshold reached."""
+        now = self._clock()
+        with self._lock:
+            self._failures += 1
+            if self._failures < self._max_failures:
+                return 0.0
+            exponent = self._failures - self._max_failures
+            backoff = min(self._max_backoff, self._base_backoff * (2**exponent))
+            self._locked_until = max(self._locked_until, now + backoff)
+            return self._locked_until - now
+
+    def record_success(self) -> None:
+        """Reset failure counter and lockout after a successful login."""
+        with self._lock:
+            self._failures = 0
+            self._locked_until = 0.0
 
 
 class AdminBootstrapStore:
@@ -322,7 +372,12 @@ def _set_admin_cookie(response: Response, settings: Settings) -> None:
     )
 
 
-def _render_login_response(*, error: str = "", status_code: int = 401) -> HTMLResponse:
+def _render_login_response(
+    *,
+    error: str = "",
+    status_code: int = 401,
+    extra_headers: dict[str, str] | None = None,
+) -> HTMLResponse:
     error_block = (
         f'<div class="err" role="alert">{escape(error)}</div>' if error else ""
     )
@@ -368,19 +423,22 @@ button:hover {{ background:#0891b2; }}
 </main>
 </body>
 </html>"""
+    headers = {
+        "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": (
+            "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; "
+            "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        ),
+    }
+    if extra_headers:
+        headers.update(extra_headers)
     return HTMLResponse(
         html,
         status_code=status_code,
-        headers={
-            "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer",
-            "X-Frame-Options": "DENY",
-            "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": (
-                "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; "
-                "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-            ),
-        },
+        headers=headers,
     )
 
 
@@ -464,23 +522,81 @@ async def _ui_bootstrap(request: Request) -> Response:
     return handle_bootstrap_exchange(settings, bootstrap_store, code, accept_json=accept_json)
 
 
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
+    """Read request body up to max_bytes; return None if the payload exceeds the limit."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length.strip()) > max_bytes:
+                return None
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _session_rate_limit_response(*, is_form: bool, retry_after: float) -> Response:
+    retry_seconds = max(1, math.ceil(retry_after))
+    if is_form:
+        return _render_login_response(
+            error=f"尝试次数过多，请在 {retry_seconds} 秒后重试。",
+            status_code=429,
+            extra_headers={"Retry-After": str(retry_seconds)},
+        )
+    return JSONResponse(
+        {"detail": "too many failed attempts", "retry_after": retry_seconds},
+        status_code=429,
+        headers={
+            "Retry-After": str(retry_seconds),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 async def _api_session(request: Request) -> Response:
     settings: Settings = request.app.state.settings
-    bootstrap_store: AdminBootstrapStore | None = getattr(request.app.state, "bootstrap_store", None)
+    limiter: AdminSessionLimiter | None = getattr(request.app.state, "session_limiter", None)
     content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
     is_form = content_type == "application/x-www-form-urlencoded"
+
+    if limiter is not None:
+        retry_after = limiter.check_retry_after()
+        if retry_after > 0.0:
+            return _session_rate_limit_response(is_form=is_form, retry_after=retry_after)
+
+    raw_body = await _read_bounded_body(request, MAX_SESSION_BODY_BYTES)
+    if raw_body is None:
+        if is_form:
+            return _render_login_response(error="请求体过大，请重试。", status_code=413)
+        return JSONResponse(
+            {"detail": "request body too large"},
+            status_code=413,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     password = ""
     submitted_token = (request.headers.get("x-admin-token") or "").strip()
-    bootstrap_code = ""
 
-    raw_body = await request.body()
     if raw_body:
         if is_form:
             parsed_form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
             password = (parsed_form.get("password") or [""])[0]
             if not submitted_token:
                 submitted_token = (parsed_form.get("admin_token") or [""])[0].strip()
-            bootstrap_code = (parsed_form.get("code") or [""])[0].strip()
         else:
             try:
                 parsed_json = json.loads(raw_body.decode("utf-8"))
@@ -499,14 +615,16 @@ async def _api_session(request: Request) -> Response:
             password = str(parsed_json.get("password") or "")
             if not submitted_token:
                 submitted_token = str(parsed_json.get("admin_token") or "").strip()
-            bootstrap_code = str(parsed_json.get("code") or "").strip()
 
     authenticated = (
         (bool(submitted_token) and hmac.compare_digest(submitted_token, settings.admin_token_value))
         or (bool(password) and hmac.compare_digest(password, settings.approval_password))
-        or (bool(bootstrap_code) and bootstrap_store is not None and bootstrap_store.consume(bootstrap_code))
     )
     if not authenticated:
+        if limiter is not None:
+            lockout = limiter.record_failure()
+            if lockout > 0.0:
+                return _session_rate_limit_response(is_form=is_form, retry_after=lockout)
         if is_form:
             return _render_login_response(error="密码错误，请重试。", status_code=401)
         return JSONResponse(
@@ -518,6 +636,9 @@ async def _api_session(request: Request) -> Response:
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    if limiter is not None:
+        limiter.record_success()
 
     if is_form:
         response: Response = RedirectResponse(
@@ -614,6 +735,7 @@ def create_admin_app(
     app.state.settings = settings
     app.state.state_store = store
     app.state.bootstrap_store = bootstrap_store or AdminBootstrapStore()
+    app.state.session_limiter = AdminSessionLimiter()
     app.state.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return app
 

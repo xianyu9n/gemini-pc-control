@@ -9,7 +9,14 @@ import httpx
 
 from src.config import Settings, StateStore
 from src.desktop.ui_routes import build_admin_routes
-from src.main_server import AdminBootstrapStore, AdminHostGuard, create_apps
+from src.main_server import (
+    MAX_SESSION_BODY_BYTES,
+    AdminBootstrapStore,
+    AdminHostGuard,
+    AdminSessionLimiter,
+    create_admin_app,
+    create_apps,
+)
 from src.mcp_server.server import build_service
 from src.oauth.middleware import BearerAuthGate
 from src.security.audit import AuditLog
@@ -162,6 +169,113 @@ async def test_api_session_login_with_password_and_admin_token(settings: Setting
         assert ok_tok.json() == {"ok": True}
         assert "admin_token" in api_client.cookies
         assert (await api_client.get("/api/state")).status_code == 200
+
+
+async def test_api_session_does_not_accept_bootstrap_code(settings: Settings, store: StateStore) -> None:
+    bootstrap_store = AdminBootstrapStore()
+    code = bootstrap_store.issue(ttl_seconds=60.0)
+    _public_app, admin_app = create_apps(settings, store, bootstrap_store=bootstrap_store)
+    transport = httpx.ASGITransport(app=admin_app)
+    base_url = f"http://127.0.0.1:{settings.admin_port}"
+
+    async with httpx.AsyncClient(transport=transport, base_url=base_url, trust_env=False) as client:
+        # POST /api/session must not accept or consume bootstrap codes (kept strictly on GET /ui/bootstrap)
+        resp_json = await client.post("/api/session", json={"code": code})
+        assert resp_json.status_code == 401
+        assert "admin_token" not in client.cookies
+
+        resp_form = await client.post("/api/session", data={"code": code}, follow_redirects=False)
+        assert resp_form.status_code == 401
+        assert "admin_token" not in client.cookies
+
+        # The bootstrap code remains unconsumed and works via GET /ui/bootstrap
+        boot = await client.get(f"/ui/bootstrap?code={code}", follow_redirects=False)
+        assert boot.status_code == 303
+        assert "admin_token" in client.cookies
+
+
+async def test_api_session_rejects_oversized_body(settings: Settings, store: StateStore) -> None:
+    _public_app, admin_app = create_apps(settings, store)
+    transport = httpx.ASGITransport(app=admin_app)
+    base_url = f"http://127.0.0.1:{settings.admin_port}"
+    oversized = "a" * (MAX_SESSION_BODY_BYTES + 128)
+
+    async with httpx.AsyncClient(transport=transport, base_url=base_url, trust_env=False) as client:
+        r_json = await client.post("/api/session", json={"password": oversized})
+        assert r_json.status_code == 413
+        assert "admin_token" not in client.cookies
+        assert r_json.headers.get("cache-control") == "no-store"
+
+        r_form = await client.post(
+            "/api/session",
+            data={"password": oversized},
+            follow_redirects=False,
+        )
+        assert r_form.status_code == 413
+        assert "admin_token" not in client.cookies
+        assert r_form.headers.get("cache-control") == "no-store"
+
+
+async def test_api_session_rate_limits_consecutive_failures_with_backoff(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    now = [1000.0]
+    admin_core = create_admin_app(settings, store)
+    admin_core.state.session_limiter = AdminSessionLimiter(
+        max_failures=5,
+        base_backoff_seconds=15.0,
+        max_backoff_seconds=300.0,
+        clock=lambda: now[0],
+    )
+    admin_app = AdminHostGuard(admin_core, settings)
+    transport = httpx.ASGITransport(app=admin_app)
+    base_url = f"http://127.0.0.1:{settings.admin_port}"
+
+    async with httpx.AsyncClient(transport=transport, base_url=base_url, trust_env=False) as client:
+        for _ in range(4):
+            r = await client.post("/api/session", json={"password": "wrong"})
+            assert r.status_code == 401
+            assert "admin_token" not in client.cookies
+
+        # 5th consecutive failure triggers 429 lockout with Retry-After
+        locked = await client.post("/api/session", json={"password": "wrong"})
+        assert locked.status_code == 429
+        assert int(locked.headers["retry-after"]) == 15
+        assert locked.headers.get("cache-control") == "no-store"
+        assert "admin_token" not in client.cookies
+
+        # While locked, even valid credentials and form submissions are rejected with 429
+        blocked_valid = await client.post("/api/session", json={"password": settings.approval_password})
+        assert blocked_valid.status_code == 429
+        assert "retry-after" in blocked_valid.headers
+        assert "admin_token" not in client.cookies
+
+        blocked_form = await client.post(
+            "/api/session",
+            data={"password": settings.approval_password},
+            follow_redirects=False,
+        )
+        assert blocked_form.status_code == 429
+        assert "retry-after" in blocked_form.headers
+        assert "admin_token" not in client.cookies
+
+        # Advance clock past initial 15s backoff; another failure doubles backoff to 30s
+        now[0] += 16.0
+        locked_again = await client.post("/api/session", json={"password": "wrong"})
+        assert locked_again.status_code == 429
+        assert int(locked_again.headers["retry-after"]) == 30
+
+        # Advance clock past 30s backoff; valid password succeeds and resets failure counter
+        now[0] += 31.0
+        ok = await client.post("/api/session", json={"password": settings.approval_password})
+        assert ok.status_code == 200
+        assert ok.json() == {"ok": True}
+        assert "admin_token" in client.cookies
+
+        # Failure counter was reset, so a single bad attempt returns 401 (not 429)
+        after_reset = await client.post("/api/session", json={"password": "wrong"})
+        assert after_reset.status_code == 401
 
 
 async def test_admin_host_guard_rejects_duplicate_host_and_joins_split_cookies(settings: Settings) -> None:
