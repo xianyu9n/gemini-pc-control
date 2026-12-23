@@ -850,3 +850,67 @@ def test_critical_markers_ignore_single_quoted_literals_only(settings, store):
     ):
         assert classify_command(cmd, shell, sandbox, cwd=ws)[0] == "critical", (shell, cmd)
 
+
+def test_trailing_dots_and_spaces_rejected_in_sandbox(settings: Settings, store: StateStore, sandbox: Sandbox) -> None:
+    from src.security.sandbox import _reject_unsafe_raw_path, is_critical_write_target
+
+    workspace = Path(settings.default_workspaces[0])
+    workspace.mkdir(parents=True, exist_ok=True)
+    sub = workspace / "sub"
+    sub.mkdir(exist_ok=True)
+
+    # Trailing dots and trailing spaces on final or intermediate segments must be rejected.
+    bad_rel_paths = (
+        "canary.bat.",
+        "canary.bat ",
+        "canary.bat. ",
+        ".vscode/tasks.json.",
+        ".vscode/tasks.json ",
+        ".git./hooks/pre-commit",
+        ".git /hooks/pre-commit",
+        "sub./note.txt",
+        "sub /note.txt",
+        "...",
+    )
+    for rel in bad_rel_paths:
+        raw_posix = f"{workspace}/{rel}"
+        raw_win = f"{workspace}\\{rel.replace('/', chr(92))}"
+        with pytest.raises(SecurityError):
+            _reject_unsafe_raw_path(raw_posix)
+        with pytest.raises(SecurityError):
+            _reject_unsafe_raw_path(raw_win)
+        with pytest.raises(SecurityError):
+            sandbox.check_write(raw_posix)
+        with pytest.raises(SecurityError):
+            sandbox.check_read(raw_posix)
+
+    # Standard relative segments (., ..), dotfiles, and drive roots must remain allowed.
+    for safe_raw in (
+        str(workspace / "." / "notes.txt"),
+        str(sub / ".." / "notes.txt"),
+        str(workspace / ".gitignore"),
+        str(workspace / ".env.example"),
+        r"C:\workspace\notes.txt",
+        "C:\\",
+    ):
+        assert _reject_unsafe_raw_path(safe_raw) == safe_raw
+
+    assert sandbox.check_write(str(workspace / "." / "notes.txt")) == (workspace / "notes.txt").resolve()
+    assert sandbox.check_write(str(sub / ".." / "notes.txt")) == (workspace / "notes.txt").resolve()
+    assert sandbox.check_write(str(workspace / ".gitignore")) == (workspace / ".gitignore").resolve()
+    assert sandbox.check_write(str(workspace / ".env.example")) == (workspace / ".env.example").resolve()
+
+    # Defense in depth: direct calls to is_critical_write_target still detect trailing-dot/space targets.
+    for critical_target in (
+        workspace / "canary.bat.",
+        workspace / "canary.cmd ",
+        workspace / "canary.ps1. .",
+        workspace / ".vscode" / "tasks.json.",
+        workspace / ".vscode " / "tasks.json ",
+        workspace / ".git." / "hooks" / "pre-commit",
+        workspace / ".git " / "hooks." / "pre-commit",
+        workspace / ".bashrc.",
+    ):
+        assert is_critical_write_target(critical_target) is not None, critical_target
+
+
