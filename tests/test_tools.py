@@ -416,11 +416,239 @@ async def test_write_binary_chunks_with_sha_verification(mcp: McpEnv) -> None:
     assert "sha256 校验失败" in text_of(bad)
 
 
+def test_read_binary_caches_hash_and_recomputes_after_external_edit(mcp: McpEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.mcp_server import tools_transfer
+
+    payload = secrets.token_bytes(200_000)
+    target = mcp.workspace / "cached_read.bin"
+    target.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+
+    calls = 0
+    real_stream = tools_transfer._stream_sha256
+
+    def counted_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tools_transfer, "_stream_sha256", counted_stream)
+
+    first = read_binary_file(mcp.deps, str(target), chunk_index=0, chunk_size=65536)
+    assert isinstance(first, dict)
+    assert first["sha256"] == expected
+    assert calls == 1
+
+    for idx in range(1, first["total_chunks"]):
+        chunk = read_binary_file(mcp.deps, str(target), chunk_index=idx, chunk_size=65536)
+        assert isinstance(chunk, dict)
+        assert chunk["sha256"] == expected
+    assert calls == 1
+
+    # External modification changes stat signature -> cache miss and recompute
+    updated = payload + b"external-edit"
+    target.write_bytes(updated)
+    updated_expected = hashlib.sha256(updated).hexdigest()
+    refreshed = read_binary_file(mcp.deps, str(target), chunk_index=0, chunk_size=65536)
+    assert isinstance(refreshed, dict)
+    assert refreshed["sha256"] == updated_expected
+    assert calls == 2
+
+
+def test_read_large_image_caches_digest_for_subsequent_chunks(mcp: McpEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.mcp_server import tools_transfer
+
+    target = mcp.workspace / "cached_img.png"
+    noise = secrets.token_bytes(64 * 64 * 3)
+    PILImage.frombytes("RGB", (64, 64), noise).save(target, format="PNG")
+    expected = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    calls = 0
+    real_stream = tools_transfer._stream_sha256
+
+    def counted_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tools_transfer, "_stream_sha256", counted_stream)
+
+    first = read_binary_file(mcp.deps, str(target), chunk_index=0, chunk_size=2048)
+    assert isinstance(first, list)
+    meta = json.loads(first[1].text)
+    assert meta["sha256"] == expected
+    assert meta["total_chunks"] > 1
+    assert calls == 0
+
+    for idx in range(1, meta["total_chunks"]):
+        chunk = read_binary_file(mcp.deps, str(target), chunk_index=idx, chunk_size=2048)
+        assert isinstance(chunk, dict)
+        assert chunk["sha256"] == expected
+    assert calls == 0
+
+
+def test_write_binary_append_incremental_hash_mismatch_and_external_edit(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from src.mcp_server import tools_transfer
+
+    target = mcp.workspace / "incremental.bin"
+    chunks = [secrets.token_bytes(4096) for _ in range(4)]
+
+    calls = 0
+    real_stream = tools_transfer._stream_sha256
+
+    def counted_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tools_transfer, "_stream_sha256", counted_stream)
+
+    running = hashlib.sha256()
+    for idx, part in enumerate(chunks):
+        running.update(part)
+        res = write_binary_file(
+            mcp.deps,
+            str(target),
+            base64.b64encode(part).decode("ascii"),
+            append=idx > 0,
+            expected_sha256=running.hexdigest(),
+        )
+        assert res["sha256"] == running.hexdigest()
+        assert res["verified"] is True
+    assert calls == 0
+    assert target.read_bytes() == b"".join(chunks)
+
+    # Mismatched expected_sha256 must fail before appending and must not corrupt file or cache
+    with pytest.raises(ToolError, match="sha256 校验失败"):
+        write_binary_file(
+            mcp.deps,
+            str(target),
+            base64.b64encode(b"BAD_CHUNK").decode("ascii"),
+            append=True,
+            expected_sha256="0" * 64,
+        )
+    assert target.read_bytes() == b"".join(chunks)
+    assert calls == 0
+
+    # Subsequent valid append still hits the intact cached hasher without re-streaming disk
+    extra = b"GOOD_TAIL"
+    running.update(extra)
+    res_after_bad = write_binary_file(
+        mcp.deps,
+        str(target),
+        base64.b64encode(extra).decode("ascii"),
+        append=True,
+        expected_sha256=running.hexdigest(),
+    )
+    assert res_after_bad["sha256"] == running.hexdigest()
+    assert calls == 0
+
+    # External edit invalidates cached write hasher -> streams disk once, then resumes caching
+    external_data = b"EXTERNALLY_REPLACED_DATA"
+    target.write_bytes(external_data)
+    tail1 = b"_TAIL1"
+    expected1 = hashlib.sha256(external_data + tail1).hexdigest()
+    res1 = write_binary_file(
+        mcp.deps,
+        str(target),
+        base64.b64encode(tail1).decode("ascii"),
+        append=True,
+        expected_sha256=expected1,
+    )
+    assert res1["sha256"] == expected1
+    assert calls == 1
+
+    tail2 = b"_TAIL2"
+    expected2 = hashlib.sha256(external_data + tail1 + tail2).hexdigest()
+    res2 = write_binary_file(
+        mcp.deps,
+        str(target),
+        base64.b64encode(tail2).decode("ascii"),
+        append=True,
+        expected_sha256=expected2,
+    )
+    assert res2["sha256"] == expected2
+    assert calls == 1
+    assert target.read_bytes() == external_data + tail1 + tail2
+
+
+def test_file_hash_cache_lru_eviction(tmp_path: Path) -> None:
+    from src.mcp_server.common import FileHashCache
+
+    cache = FileHashCache(max_read_entries=2, max_write_entries=2)
+    p1, p2, p3 = tmp_path / "a.bin", tmp_path / "b.bin", tmp_path / "c.bin"
+    sig = (1, 1, 10, 100)
+
+    cache.put_read_digest(p1, sig, "d1")
+    cache.put_read_digest(p2, sig, "d2")
+    assert cache.get_read_digest(p1, sig) == "d1"  # promotes p1
+    cache.put_read_digest(p3, sig, "d3")  # evicts p2
+    assert cache.get_read_digest(p1, sig) == "d1"
+    assert cache.get_read_digest(p2, sig) is None
+    assert cache.get_read_digest(p3, sig) == "d3"
+
+    h1, h2, h3 = hashlib.sha256(b"1"), hashlib.sha256(b"2"), hashlib.sha256(b"3")
+    cache.put_write_hasher(p1, sig, h1)
+    cache.put_write_hasher(p2, sig, h2)
+    got1 = cache.get_write_hasher(p1, sig)  # promotes p1
+    assert got1 is not None and got1.hexdigest() == h1.hexdigest()
+    cache.put_write_hasher(p3, sig, h3)  # evicts p2
+    assert cache.get_write_hasher(p2, sig) is None
+    got3 = cache.get_write_hasher(p3, sig)
+    assert got3 is not None and got3.hexdigest() == h3.hexdigest()
+
+
 async def test_download_ssrf_guard_direct(mcp: McpEnv) -> None:
     with pytest.raises(SecurityError):
         await download_url_to_workspace(mcp.deps, "http://127.0.0.1:18766/ui", str(mcp.workspace / "x.bin"))
     with pytest.raises(SecurityError):
         await download_url_to_workspace(mcp.deps, "http://169.254.169.254/latest/meta-data/", str(mcp.workspace / "y.bin"))
+
+
+async def test_download_populates_read_hash_cache(mcp: McpEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    from src.mcp_server import tools_transfer
+
+    payload = secrets.token_bytes(100_000)
+    expected = hashlib.sha256(payload).hexdigest()
+    dest = mcp.workspace / "downloaded.bin"
+
+    def make_client(**options):
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, content=payload))
+        return httpx.AsyncClient(transport=transport, **options)
+
+    fake_http = SimpleNamespace(
+        AsyncClient=make_client, URL=httpx.URL, Timeout=httpx.Timeout, HTTPError=httpx.HTTPError
+    )
+    check = SimpleNamespace(host="fixture.invalid", addresses={"192.0.2.1"})
+    monkeypatch.setattr(tools_transfer, "httpx", fake_http)
+    monkeypatch.setattr(tools_transfer, "validate_public_url", lambda _url: check)
+
+    calls = 0
+    real_stream = tools_transfer._stream_sha256
+
+    def counted_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(tools_transfer, "_stream_sha256", counted_stream)
+
+    dl = await download_url_to_workspace(mcp.deps, "https://fixture.invalid/blob", str(dest))
+    assert dl["sha256"] == expected
+    assert calls == 0
+
+    chunk = read_binary_file(mcp.deps, str(dest), chunk_index=0, chunk_size=65536)
+    assert isinstance(chunk, dict)
+    assert chunk["sha256"] == expected
+    assert calls == 0
 
 
 # ---------------------------------------------------------------------------
