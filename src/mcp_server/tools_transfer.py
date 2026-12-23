@@ -31,7 +31,7 @@ from mcp.types import TextContent, ToolAnnotations
 
 from ..security.command_guard import validate_public_url
 from ..security.sandbox import is_critical_write_target, is_within
-from .common import ToolDeps
+from .common import ToolDeps, stat_signature
 
 IMAGE_FORMATS = {
     ".png": "png",
@@ -50,7 +50,12 @@ REDIRECT_LIMIT = 5
 USER_AGENT = "gemini-pc-control/0.1"
 
 
-def _stream_sha256(path: Path, extra_tail: bytes = b"") -> tuple[str, int]:
+def _stream_sha256(
+    path: Path,
+    extra_tail: bytes = b"",
+    *,
+    out_hasher: list[Any] | None = None,
+) -> tuple[str, int]:
     """Compute whole-file SHA-256 in O(1) RAM via 1 MB streaming chunks."""
     digest = hashlib.sha256()
     total = 0
@@ -65,6 +70,8 @@ def _stream_sha256(path: Path, extra_tail: bytes = b"") -> tuple[str, int]:
     if extra_tail:
         total += len(extra_tail)
         digest.update(extra_tail)
+    if out_hasher is not None:
+        out_hasher.append(digest)
     return digest.hexdigest(), total
 
 
@@ -78,7 +85,9 @@ def read_binary_file(
     if not target.exists() or not target.is_file():
         raise ToolError("文件不存在: " + str(target))
     chunk_size = max(1024, min(int(chunk_size), 5 * 1024 * 1024))
-    total_bytes = target.stat().st_size
+    st = target.stat()
+    total_bytes = st.st_size
+    sig = stat_signature(st)
     total_chunks = max(1, math.ceil(total_bytes / chunk_size))
     chunk_index = int(chunk_index)
     if chunk_index < 0 or chunk_index >= total_chunks:
@@ -91,6 +100,11 @@ def read_binary_file(
             raise ToolError("图片超过 20MB，请改用分片 Base64 读取")
         raw_bytes = target.read_bytes()
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            if stat_signature(target.stat()) == sig:
+                deps.hash_cache.put_read_digest(target, sig, sha256)
+        except OSError:
+            pass
         first_chunk = raw_bytes[:chunk_size]
         meta = {
             "path": str(target),
@@ -114,7 +128,16 @@ def read_binary_file(
         handle.seek(start)
         chunk_bytes = handle.read(chunk_size)
 
-    sha256, _ = _stream_sha256(target)
+    cached_sha256 = deps.hash_cache.get_read_digest(target, sig)
+    if cached_sha256 is not None:
+        sha256 = cached_sha256
+    else:
+        sha256, _ = _stream_sha256(target)
+        try:
+            if stat_signature(target.stat()) == sig:
+                deps.hash_cache.put_read_digest(target, sig, sha256)
+        except OSError:
+            pass
     payload = base64.b64encode(chunk_bytes).decode("ascii")
     return {
         "path": str(target),
@@ -150,9 +173,37 @@ def write_binary_file(
         raise ToolError("目标是目录，不能写入: " + str(target))
 
     expected = expected_sha256.strip().lower() if expected_sha256 else None
+    candidate_hasher: Any | None = None
     if append:
         # Verify final hash BEFORE appending so a mismatch never corrupts existing data
-        sha256, total_bytes = _stream_sha256(target, extra_tail=payload)
+        try:
+            pre_stat: os.stat_result | None = target.stat()
+        except FileNotFoundError:
+            pre_stat = None
+
+        if pre_stat is None:
+            candidate_hasher = hashlib.sha256(payload)
+            sha256 = candidate_hasher.hexdigest()
+            total_bytes = len(payload)
+        else:
+            pre_sig = stat_signature(pre_stat)
+            cached_hasher = deps.hash_cache.get_write_hasher(target, pre_sig)
+            if cached_hasher is not None:
+                candidate_hasher = cached_hasher
+                candidate_hasher.update(payload)
+                sha256 = candidate_hasher.hexdigest()
+                total_bytes = pre_stat.st_size + len(payload)
+            else:
+                hasher_holder: list[Any] = []
+                _, existing_bytes = _stream_sha256(target, out_hasher=hasher_holder)
+                if hasher_holder:
+                    candidate_hasher = hasher_holder[0].copy()
+                    candidate_hasher.update(payload)
+                    sha256 = candidate_hasher.hexdigest()
+                    total_bytes = existing_bytes + len(payload)
+                else:
+                    sha256, total_bytes = _stream_sha256(target, extra_tail=payload)
+
         if expected and sha256 != expected:
             raise ToolError("sha256 校验失败: 期望 " + expected + "，实际 " + sha256)
         try:
@@ -160,9 +211,11 @@ def write_binary_file(
             with open(target, "ab") as handle:
                 handle.write(payload)
         except OSError as exc:
+            deps.hash_cache.invalidate(target)
             raise ToolError("写入失败: " + str(exc)) from exc
     else:
-        sha256 = hashlib.sha256(payload).hexdigest()
+        candidate_hasher = hashlib.sha256(payload)
+        sha256 = candidate_hasher.hexdigest()
         total_bytes = len(payload)
         if expected and sha256 != expected:
             raise ToolError("sha256 校验失败: 期望 " + expected + "，实际 " + sha256)
@@ -175,6 +228,15 @@ def write_binary_file(
         except OSError as exc:
             _safe_unlink(tmp)
             raise ToolError("写入失败: " + str(exc)) from exc
+
+    try:
+        post_sig = stat_signature(target.stat())
+    except OSError:
+        deps.hash_cache.invalidate(target)
+    else:
+        deps.hash_cache.put_read_digest(target, post_sig, sha256)
+        if candidate_hasher is not None:
+            deps.hash_cache.put_write_hasher(target, post_sig, candidate_hasher)
 
     return {
         "path": str(target),
@@ -279,12 +341,20 @@ async def download_url_to_workspace(
     except Exception as exc:
         _safe_unlink(tmp)
         raise ToolError("写入目标文件失败: " + str(exc)) from exc
+    digest = sha256.hexdigest()
+    try:
+        post_sig = stat_signature(final_target.stat())
+    except OSError:
+        deps.hash_cache.invalidate(final_target)
+    else:
+        deps.hash_cache.put_read_digest(final_target, post_sig, digest)
+        deps.hash_cache.put_write_hasher(final_target, post_sig, sha256)
     return {
         "url": url,
         "final_url": current,
         "path": str(final_target),
         "bytes": total,
-        "sha256": sha256.hexdigest(),
+        "sha256": digest,
         "content_type": content_type,
         "status": 200,
         "redirects": redirects,

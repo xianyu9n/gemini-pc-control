@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol
 
 from ..config import Settings, StateStore
 from ..security.approval import ApprovalQueue
@@ -31,8 +36,10 @@ from .tasks import BackgroundTaskManager
 
 __all__ = [
     "CREATE_NO_WINDOW",
+    "FileHashCache",
     "GIT_BASH_PATH",
     "MAX_OUTPUT_CHARS",
+    "StatSignature",
     "TIMEOUT_DEFAULT",
     "TIMEOUT_MAX",
     "ProcessResult",
@@ -44,9 +51,88 @@ __all__ = [
     "pwsh_executable",
     "run_process",
     "spawn_hidden_subprocess",
+    "stat_signature",
     "terminate_process_tree",
     "truncate_text",
 ]
+
+
+StatSignature = tuple[int, int, int, int]
+
+
+def stat_signature(st: os.stat_result) -> StatSignature:
+    """Return a stat-based cache validation signature (st_dev, st_ino, st_size, st_mtime_ns)."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+class IncrementalHash(Protocol):
+    """Minimal protocol satisfied by hashlib SHA-256 hash objects."""
+
+    def copy(self) -> IncrementalHash: ...
+    def update(self, data: bytes, /) -> None: ...
+    def hexdigest(self) -> str: ...
+
+
+class FileHashCache:
+    """Bounded, thread-safe stat-validated cache for whole-file digests and incremental append hashers."""
+
+    def __init__(self, max_read_entries: int = 64, max_write_entries: int = 16) -> None:
+        self._max_read_entries = max(1, int(max_read_entries))
+        self._max_write_entries = max(1, int(max_write_entries))
+        self._lock = threading.Lock()
+        self._read_digests: OrderedDict[str, tuple[StatSignature, str]] = OrderedDict()
+        self._write_hashers: OrderedDict[str, tuple[StatSignature, IncrementalHash]] = OrderedDict()
+
+    @staticmethod
+    def _key(path: Path) -> str:
+        return os.path.normcase(str(path))
+
+    def get_read_digest(self, path: Path, sig: StatSignature) -> str | None:
+        key = self._key(path)
+        with self._lock:
+            entry = self._read_digests.get(key)
+            if entry is None:
+                return None
+            if entry[0] != sig:
+                del self._read_digests[key]
+                return None
+            self._read_digests.move_to_end(key)
+            return entry[1]
+
+    def put_read_digest(self, path: Path, sig: StatSignature, digest: str) -> None:
+        key = self._key(path)
+        with self._lock:
+            self._read_digests[key] = (sig, digest)
+            self._read_digests.move_to_end(key)
+            while len(self._read_digests) > self._max_read_entries:
+                self._read_digests.popitem(last=False)
+
+    def get_write_hasher(self, path: Path, sig: StatSignature) -> IncrementalHash | None:
+        key = self._key(path)
+        with self._lock:
+            entry = self._write_hashers.get(key)
+            if entry is None:
+                return None
+            if entry[0] != sig:
+                del self._write_hashers[key]
+                return None
+            self._write_hashers.move_to_end(key)
+            return entry[1].copy()
+
+    def put_write_hasher(self, path: Path, sig: StatSignature, hasher: IncrementalHash) -> None:
+        key = self._key(path)
+        cloned = hasher.copy()
+        with self._lock:
+            self._write_hashers[key] = (sig, cloned)
+            self._write_hashers.move_to_end(key)
+            while len(self._write_hashers) > self._max_write_entries:
+                self._write_hashers.popitem(last=False)
+
+    def invalidate(self, path: Path) -> None:
+        key = self._key(path)
+        with self._lock:
+            self._read_digests.pop(key, None)
+            self._write_hashers.pop(key, None)
 
 
 @dataclass
@@ -61,6 +147,7 @@ class ToolDeps:
     tasks: BackgroundTaskManager
     guard: ToolGuard
     undo: UndoStore
+    hash_cache: FileHashCache = field(default_factory=FileHashCache)
 
     @classmethod
     def build(cls, settings: Settings, state: StateStore) -> "ToolDeps":
@@ -82,4 +169,5 @@ class ToolDeps:
             tasks=tasks,
             guard=guard,
             undo=undo,
+            hash_cache=FileHashCache(),
         )

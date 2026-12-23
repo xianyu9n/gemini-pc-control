@@ -74,6 +74,7 @@ METRIC_SPECS: tuple[MetricSpec, ...] = (
     MetricSpec("tools.binary.read_peak_bytes", "Binary pull Python peak", "B", "lower", noise_tol=524288),
     MetricSpec("tools.binary.write_peak_bytes", "Binary push Python peak", "B", "lower", noise_tol=524288),
     MetricSpec("tools.binary.hash_read_ratio", "Bytes hashed per byte pulled", "x", "lower", noise_tol=0.05),
+    MetricSpec("tools.binary.hash_write_ratio", "Bytes hashed per byte pushed", "x", "lower", noise_tol=0.05),
     MetricSpec("tools.binary.mock_download_mib_s", "In-memory HTTP transport to disk", "MiB/s", "higher", noise_tol=5),
     MetricSpec("tools.binary.mock_peak_bytes", "Mock HTTP download Python peak", "B", "lower", noise_tol=524288),
     MetricSpec("tools.media.mock_image_ms", "Synthetic screenshot pipeline", "ms", "lower", noise_tol=30),

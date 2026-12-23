@@ -110,17 +110,33 @@ async def _transfer(ws: Path, deps: ToolDeps, cfg: Workload) -> dict[str, Any]:
     with patch.object(tools_transfer, "_stream_sha256", observed):
         (_, elapsed), peak = peak_bytes(lambda: measured(pull))
 
-    split = len(source) // 2
-    left, right = (base64.b64encode(payload).decode("ascii") for payload in (source[:split], source[split:]))
-    first_digest = hashlib.sha256(source[:split]).hexdigest()
+    push_chunk = min(chunk, max(64 * 1024, len(source) // 4))
+    push_slices = [source[i : i + push_chunk] for i in range(0, len(source), push_chunk)]
+    push_b64 = [base64.b64encode(part).decode("ascii") for part in push_slices]
+    running = hashlib.sha256()
+    push_digests = []
+    for part in push_slices:
+        running.update(part)
+        push_digests.append(running.hexdigest())
+    push_stream_bytes = 0
+
+    def observed_push(*args: Any, **kwargs: Any) -> tuple[str, int]:
+        nonlocal push_stream_bytes
+        result = real_hash(*args, **kwargs)
+        push_stream_bytes += result[1]
+        return result
 
     def push() -> None:
-        tools_transfer.write_binary_file(deps, str(path), left, expected_sha256=first_digest)
-        info = tools_transfer.write_binary_file(deps, str(path), right, append=True, expected_sha256=expected)
-        if not info["verified"] or info["total_bytes"] != len(source):
+        info: dict[str, Any] = {}
+        for idx, (encoded, part_digest) in enumerate(zip(push_b64, push_digests, strict=True)):
+            info = tools_transfer.write_binary_file(
+                deps, str(path), encoded, append=idx > 0, expected_sha256=part_digest
+            )
+        if not info.get("verified") or info.get("total_bytes") != len(source) or info.get("sha256") != expected:
             raise RuntimeError("append validation missing")
 
-    (_, push_ms), push_peak = peak_bytes(lambda: measured(push))
+    with patch.object(tools_transfer, "_stream_sha256", observed_push):
+        (_, push_ms), push_peak = peak_bytes(lambda: measured(push))
     # A module-local facade: never modify process-wide HTTP/DNS behavior.
     def make_client(**options: Any) -> httpx.AsyncClient:
         transport = httpx.MockTransport(lambda _: httpx.Response(200, content=source))
@@ -143,7 +159,8 @@ async def _transfer(ws: Path, deps: ToolDeps, cfg: Workload) -> dict[str, Any]:
         raise RuntimeError("mock download mismatch")
     return {"pull_mib_s": rate(cfg.transfer_mib, elapsed), "pull_ms": elapsed, "read_peak_bytes": peak,
             "hash_read_ratio": hash_bytes / len(source), "chunks": len(source) // chunk,
-            "push_mib_s": rate(cfg.transfer_mib, push_ms), "write_peak_bytes": push_peak,
+            "push_mib_s": rate(cfg.transfer_mib, push_ms), "push_ms": push_ms, "write_peak_bytes": push_peak,
+            "push_chunks": len(push_slices), "hash_write_ratio": (len(source) + push_stream_bytes) / len(source),
             "mock_download_mib_s": rate(cfg.transfer_mib, mock_ms), "mock_peak_bytes": mock_peak}
 
 
