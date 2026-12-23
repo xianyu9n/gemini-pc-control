@@ -147,7 +147,7 @@ class AsyncReverseProxy:
             trust_env=False,
             follow_redirects=False,
             timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0),
-            limits=httpx.Limits(max_connections=200, max_keepalive_connections=40, keepalive_expiry=3.0),
+            limits=httpx.Limits(max_connections=200, max_keepalive_connections=40, keepalive_expiry=30.0),
         )
 
     async def aclose(self) -> None:
