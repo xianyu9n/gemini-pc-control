@@ -178,6 +178,7 @@ async def test_run_linux_sandbox_mocked_success_and_payload(
     assert result["network"] is False
     assert result["mount_point"] == "/work"
     assert result["workspace_root"] == str(ws.resolve())
+    assert result["workspace_truncated"] is False
     assert result["timed_out"] is False
 
     sent_payload = json.loads(captured["argv"][2])
@@ -220,6 +221,7 @@ async def test_run_linux_sandbox_handles_timeout(
         timeout_sec=5,
     )
     assert result["ok"] is False
+    assert result["workspace_truncated"] is False
     assert result["timed_out"] is True
     assert "超时" in result["error"]
 
@@ -285,43 +287,151 @@ def test_stage_filtered_workspace_excludes_protected_files_and_symlinks(tmp_path
 
     staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
     try:
-        assert (staged / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
-        assert (staged / ".env.example").read_text(encoding="utf-8") == "EXAMPLE=1\n"
-        assert (staged / "sub" / "ok.txt").read_text(encoding="utf-8") == "nested ok\n"
+        assert staged.truncated is False
+        assert (staged.root / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
+        assert (staged.root / ".env.example").read_text(encoding="utf-8") == "EXAMPLE=1\n"
+        assert (staged.root / "sub" / "ok.txt").read_text(encoding="utf-8") == "nested ok\n"
 
-        assert not (staged / ".env").exists()
-        assert not (staged / ".env.local").exists()
-        assert not (staged / ".Env.Prod").exists()
-        assert not (staged / "sub" / ".env.staging").exists()
-        assert not (staged / "data").exists()
-        assert not (staged / "data" / "oauth_store.json").exists()
+        assert not (staged.root / ".env").exists()
+        assert not (staged.root / ".env.local").exists()
+        assert not (staged.root / ".Env.Prod").exists()
+        assert not (staged.root / "sub" / ".env.staging").exists()
+        assert not (staged.root / "data").exists()
+        assert not (staged.root / "data" / "oauth_store.json").exists()
         if symlinks_created:
-            assert not (staged / "escape_link").exists()
-            assert not (staged / "escape_dir_link").exists()
-            assert not (staged / "broken_link").exists()
+            assert not (staged.root / "escape_link").exists()
+            assert not (staged.root / "escape_dir_link").exists()
+            assert not (staged.root / "broken_link").exists()
     finally:
-        tools_sandbox._cleanup_staged_workspace(staged)
-    assert not staged.exists()
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+    assert not staged.root.exists()
 
 
-def test_stage_filtered_workspace_respects_file_and_byte_caps(tmp_path: Path) -> None:
+def test_stage_filtered_workspace_respects_file_dir_and_byte_caps(tmp_path: Path) -> None:
     service, ws = _make_deps(tmp_path)
     (ws / "a.txt").write_bytes(b"a" * 10)
     (ws / "b.txt").write_bytes(b"b" * 10)
     (ws / "c.txt").write_bytes(b"c" * 50)
+    (ws / "d1").mkdir()
+    (ws / "d2").mkdir()
 
-    staged = tools_sandbox._stage_filtered_workspace(
+    staged_files = tools_sandbox._stage_filtered_workspace(
         ws.resolve(),
         service.deps.sandbox,
         max_files=2,
         max_total_bytes=25,
     )
     try:
-        copied = sorted(p.name for p in staged.iterdir() if p.is_file())
+        copied = sorted(p.name for p in staged_files.root.iterdir() if p.is_file())
         assert len(copied) == 2
         assert "c.txt" not in copied
+        assert staged_files.truncated is True
     finally:
-        tools_sandbox._cleanup_staged_workspace(staged)
+        tools_sandbox._cleanup_staged_workspace(staged_files.root)
+
+    staged_dirs = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_dirs=1,
+    )
+    try:
+        copied_dirs = sorted(p.name for p in staged_dirs.root.iterdir() if p.is_dir())
+        assert len(copied_dirs) == 1
+        assert staged_dirs.truncated is True
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged_dirs.root)
+
+    staged_bytes = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_total_bytes=25,
+    )
+    try:
+        assert not (staged_bytes.root / "c.txt").exists()
+        assert staged_bytes.truncated is True
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged_bytes.root)
+
+
+def test_stage_filtered_workspace_skips_skip_dirs_without_starving_source_files(tmp_path: Path) -> None:
+    service, ws = _make_deps(tmp_path)
+    for skip_name in (".git", ".venv", "node_modules", "__pycache__"):
+        skip_dir = ws / skip_name / "nested"
+        skip_dir.mkdir(parents=True)
+        for idx in range(5):
+            (skip_dir / f"blob_{idx}.bin").write_bytes(b"x" * 100)
+
+    src_dir = ws / "src"
+    src_dir.mkdir()
+    (src_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    tests_dir = ws / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_app.py").write_text("assert True\n", encoding="utf-8")
+
+    # Tight caps that can only hold the real project files (hello.txt + src/app.py + tests/test_app.py)
+    # and would be exhausted immediately if .git / .venv / node_modules / __pycache__ were traversed.
+    staged = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_files=3,
+        max_dirs=2,
+        max_total_bytes=200,
+    )
+    try:
+        assert staged.truncated is False
+        assert (staged.root / "hello.txt").is_file()
+        assert (staged.root / "src" / "app.py").read_text(encoding="utf-8") == "print('ok')\n"
+        assert (staged.root / "tests" / "test_app.py").read_text(encoding="utf-8") == "assert True\n"
+        for skip_name in (".git", ".venv", "node_modules", "__pycache__"):
+            assert not (staged.root / skip_name).exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_surfaces_workspace_truncated_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "extra1.txt").write_text("1", encoding="utf-8")
+    (ws / "extra2.txt").write_text("2", encoding="utf-8")
+
+    fake_node = tmp_path / "node.exe"
+    fake_node.write_text("", encoding="utf-8")
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(tools_sandbox, "find_node24_executable", lambda: fake_node)
+    monkeypatch.setattr(tools_sandbox, "find_unkernel_package_dir", lambda: fake_pkg)
+    orig_stage = tools_sandbox._stage_filtered_workspace
+    monkeypatch.setattr(
+        tools_sandbox,
+        "_stage_filtered_workspace",
+        lambda source_root, sandbox: orig_stage(source_root, sandbox, max_files=1),
+    )
+
+    async def _fake_run_process(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        payload_out = {"ok": True, "exit_code": 0, "signal": None, "stdout": "ok\n", "stderr": ""}
+        return ProcessResult(
+            exit_code=0,
+            stdout=f"__UNKERNEL_RESULT__:{json.dumps(payload_out)}\n",
+            stderr="",
+            duration_ms=10.0,
+            timed_out=False,
+            truncated=False,
+        )
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _fake_run_process)
+
+    result = await tools_sandbox.run_linux_sandbox(
+        service.deps,
+        command="ls /work",
+        workspace_root=str(ws),
+    )
+    assert result["ok"] is True
+    assert result["workspace_truncated"] is True
 
 
 @pytest.mark.asyncio

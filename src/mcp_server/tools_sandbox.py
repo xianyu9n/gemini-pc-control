@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,6 +33,7 @@ from ..security.gate import Risk
 from ..security.sandbox import Sandbox, is_reparse_or_symlink
 from .common import ToolDeps
 from .proc import hidden_subprocess_kwargs, run_process, truncate_text
+from .tools_fs import SKIP_DIRS
 
 MIN_SANDBOX_TIMEOUT_SEC = 1
 MAX_SANDBOX_TIMEOUT_SEC = 60
@@ -188,22 +190,31 @@ def _cleanup_staged_workspace(staged_root: Path | None) -> None:
         shutil.rmtree(staged_root, onerror=_handle_rmtree_error)
 
 
-def _copy_regular_file_safe(src_path: str, dst_path: Path, *, max_bytes: int) -> int | None:
-    """Copy a regular non-symlink file up to *max_bytes*, returning bytes written or None if skipped."""
+@dataclass(frozen=True)
+class _StagedWorkspace:
+    root: Path
+    truncated: bool
+
+
+def _copy_regular_file_safe(src_path: str, dst_path: Path, *, max_bytes: int) -> tuple[int | None, bool]:
+    """Copy a regular non-symlink file up to *max_bytes*, returning ``(bytes_written, exceeded_budget)``."""
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(src_path, flags)
     except OSError:
-        return None
+        return None, False
     try:
         fst = os.fstat(fd)
-        if not stat_mod.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+        if not stat_mod.S_ISREG(fst.st_mode):
             os.close(fd)
-            return None
+            return None, False
+        if fst.st_size > max_bytes:
+            os.close(fd)
+            return None, True
     except OSError:
         with contextlib.suppress(OSError):
             os.close(fd)
-        return None
+        return None, False
 
     written = 0
     try:
@@ -217,13 +228,13 @@ def _copy_regular_file_safe(src_path: str, dst_path: Path, *, max_bytes: int) ->
                     dst.close()
                     with contextlib.suppress(OSError):
                         dst_path.unlink(missing_ok=True)
-                    return None
+                    return None, True
                 dst.write(chunk)
     except OSError:
         with contextlib.suppress(OSError):
             dst_path.unlink(missing_ok=True)
-        return None
-    return written
+        return None, False
+    return written, False
 
 
 def _stage_filtered_workspace(
@@ -233,12 +244,13 @@ def _stage_filtered_workspace(
     max_files: int = MAX_SANDBOX_MOUNT_FILES,
     max_dirs: int = MAX_SANDBOX_MOUNT_DIRS,
     max_total_bytes: int = MAX_SANDBOX_MOUNT_TOTAL_BYTES,
-) -> Path:
+) -> _StagedWorkspace:
     """Create a temporary directory containing only regular, non-protected files from *source_root*."""
     staged_root = Path(tempfile.mkdtemp(prefix="gpc-linux-sandbox-"))
     file_count = 0
     dir_count = 0
     total_bytes = 0
+    truncated = False
     try:
         queue: deque[tuple[Path, Path]] = deque([(source_root, staged_root)])
         while queue:
@@ -256,7 +268,10 @@ def _stage_filtered_workspace(
                 if is_reparse_or_symlink(item.path, st=st) or sandbox.is_protected(item.path):
                     continue
                 if stat_mod.S_ISDIR(st.st_mode):
+                    if item.name.lower() in SKIP_DIRS:
+                        continue
                     if dir_count >= max_dirs:
+                        truncated = True
                         continue
                     dest_subdir = dst_dir / item.name
                     try:
@@ -267,11 +282,19 @@ def _stage_filtered_workspace(
                     queue.append((Path(item.path), dest_subdir))
                 elif stat_mod.S_ISREG(st.st_mode):
                     if file_count >= max_files:
+                        truncated = True
                         continue
                     remaining = max_total_bytes - total_bytes
                     if st.st_size > remaining:
+                        truncated = True
                         continue
-                    copied = _copy_regular_file_safe(item.path, dst_dir / item.name, max_bytes=remaining)
+                    copied, exceeded_budget = _copy_regular_file_safe(
+                        item.path,
+                        dst_dir / item.name,
+                        max_bytes=remaining,
+                    )
+                    if exceeded_budget:
+                        truncated = True
                     if copied is None:
                         continue
                     file_count += 1
@@ -279,7 +302,7 @@ def _stage_filtered_workspace(
     except BaseException:
         _cleanup_staged_workspace(staged_root)
         raise
-    return staged_root
+    return _StagedWorkspace(root=staged_root, truncated=truncated)
 
 
 async def run_linux_sandbox(
@@ -328,9 +351,12 @@ async def run_linux_sandbox(
         runner_script = _runner_script_path()
 
         staged_ws: Path | None = None
+        workspace_truncated = False
         try:
             if resolved_ws is not None:
-                staged_ws = await asyncio.to_thread(_stage_filtered_workspace, resolved_ws, deps.sandbox)
+                staged_info = await asyncio.to_thread(_stage_filtered_workspace, resolved_ws, deps.sandbox)
+                staged_ws = staged_info.root
+                workspace_truncated = staged_info.truncated
 
             payload = {
                 "package_dir": str(pkg_dir),
@@ -361,6 +387,7 @@ async def run_linux_sandbox(
                 "distro": distro_norm,
                 "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
                 "mount_point": "/work" if resolved_ws is not None else None,
+                "workspace_truncated": workspace_truncated,
                 "read_only": True,
                 "network": False,
                 "command": cmd_text,
@@ -387,6 +414,7 @@ async def run_linux_sandbox(
             "distro": distro_norm,
             "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
             "mount_point": "/work" if resolved_ws is not None else None,
+            "workspace_truncated": workspace_truncated,
             "read_only": True,
             "network": False,
             "command": cmd_text,
