@@ -83,6 +83,14 @@ def build_minimal_env(temp_dir: Path) -> dict[str, str]:
     return env
 
 
+def _default_require_low_integrity() -> bool:
+    """Default to Windows low integrity when on win32 unless explicitly opted out on the host."""
+    raw = os.environ.get("CODEMODE_LOW_INTEGRITY")
+    if raw is None or not raw.strip():
+        return sys.platform == "win32"
+    return raw.strip().lower() not in {"0", "false", "off", "no"}
+
+
 @dataclass(frozen=True)
 class RunnerConfig:
     """Resource and execution limits for an isolated Code Mode run."""
@@ -92,10 +100,9 @@ class RunnerConfig:
     active_process_limit: int = 1
     max_ipc_line_bytes: int = DEFAULT_MAX_IPC_LINE_BYTES
     python_executable: str = field(default_factory=resolve_base_python_executable)
-    # Host-only opt-in. Never exposed as a guest or public MCP parameter.
-    require_low_integrity: bool = field(default_factory=lambda: os.environ.get(
-        "CODEMODE_LOW_INTEGRITY", ""
-    ).strip().lower() not in {"", "0", "false", "off", "no"})
+    # Defaults to True on Windows with explicit host-only opt-out via CODEMODE_LOW_INTEGRITY=0.
+    # Never exposed as a guest or public MCP parameter.
+    require_low_integrity: bool = field(default_factory=_default_require_low_integrity)
 
     def clamped_timeout(self) -> float:
         return max(MIN_TIMEOUT_SEC, min(float(self.timeout_sec), MAX_TIMEOUT_SEC))
