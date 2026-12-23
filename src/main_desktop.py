@@ -32,7 +32,7 @@ import httpx
 from .config import Settings, StateStore, is_frozen, load_settings, resource_path
 from .desktop.ui_routes import build_admin_routes
 from .hot_reload import SupervisorRuntime
-from .main_server import DualPortServer
+from .main_server import AdminBootstrapStore, DualPortServer
 from .mcp_server.server import MCPService, build_service
 from .tunnel.base import TunnelController, build_tunnel
 
@@ -204,7 +204,13 @@ class DesktopRuntime:
         self.service: MCPService | None = None if self.use_supervisor else build_service(settings, store)
         self.supervisor: SupervisorRuntime | None = None
         self.server: DualPortServer | None = None
+        self.bootstrap_store = AdminBootstrapStore()
         self._stop_requested = threading.Event()
+
+    def issue_bootstrap_url(self) -> str:
+        """Issue a single-use bootstrap URL for automatic WebView2 authentication."""
+        code = self.bootstrap_store.issue()
+        return f"http://127.0.0.1:{self.settings.admin_port}/ui/bootstrap?code={code}"
 
     # -- lifecycle ---------------------------------------------------------
     async def run(self) -> None:
@@ -219,6 +225,7 @@ class DesktopRuntime:
                 self.store,
                 self.tunnel,
                 focus=self.focus_window,
+                bootstrap_store=self.bootstrap_store,
                 watch_sources=self.watch_sources,
                 log_level=self.log_level,
             )
@@ -241,6 +248,7 @@ class DesktopRuntime:
                 extra_public_routes=self.service.extra_routes,
                 extra_admin_routes=routes,
                 public_middleware=self.service.middleware,
+                bootstrap_store=self.bootstrap_store,
             )
             await self.server.start()
 
@@ -401,6 +409,10 @@ def _headless(
         signal.signal(signal.SIGTERM, _stop)
     except (ValueError, OSError):  # pragma: no cover - non main thread
         pass
+    logger.info(
+        "无头模式控制面板: http://127.0.0.1:%s/ui（请使用 .env 中的 OWNER_APPROVAL_PASSWORD 登录）",
+        settings.admin_port,
+    )
     try:
         asyncio.run(runtime.run())
     except KeyboardInterrupt:  # pragma: no cover - interactive
@@ -463,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     window = webview.create_window(
         WINDOW_TITLE,
-        "http://127.0.0.1:" + str(settings.admin_port) + "/ui",
+        runtime.issue_bootstrap_url(),
         width=1220,
         height=900,
         min_size=(980, 700),

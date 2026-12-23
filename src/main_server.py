@@ -23,10 +23,13 @@ import secrets
 import signal
 import socket
 import sys
+import threading
 import time
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import parse_qs
 
 import uvicorn
 from starlette.applications import Starlette
@@ -187,7 +190,9 @@ class AdminHostGuard:
             await _send_json(send, 403, {"detail": "forbidden origin", "origin": origin_display})
             return
         path = scope.get("path") or ""
-        if (path.startswith("/api/") or path.startswith("/_internal/")) and path not in {"/api/ping", "/api/focus"}:
+        method = (scope.get("method") or "GET").upper()
+        is_public_admin_api = path in {"/api/ping", "/api/focus"} or (path == "/api/session" and method == "POST")
+        if (path.startswith("/api/") or path.startswith("/_internal/")) and not is_public_admin_api:
             cookie_token = ""
             for part in "; ".join(cookies).split(";"):
                 k, _, v = part.strip().partition("=")
@@ -248,7 +253,169 @@ def create_public_app(
 # ---------------------------------------------------------------------------
 # Admin app (18766)
 # ---------------------------------------------------------------------------
+DEFAULT_BOOTSTRAP_TTL_SECONDS = 120.0
 _UI_HTML_CACHE: tuple[float, str] | None = None
+
+
+class AdminBootstrapStore:
+    """Thread-safe store of short-lived, single-use admin UI bootstrap codes."""
+
+    def __init__(self, *, default_ttl_seconds: float = DEFAULT_BOOTSTRAP_TTL_SECONDS) -> None:
+        self._default_ttl = float(default_ttl_seconds)
+        self._lock = threading.Lock()
+        self._codes: dict[str, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [code for code, exp in self._codes.items() if exp <= now]
+        for code in expired:
+            self._codes.pop(code, None)
+
+    def issue(self, *, ttl_seconds: float | None = None) -> str:
+        ttl = self._default_ttl if ttl_seconds is None else float(ttl_seconds)
+        code = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            self._codes[code] = now + ttl
+        return code
+
+    def consume(self, candidate: str) -> bool:
+        text = (candidate or "").strip()
+        if not text:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._prune_locked(now)
+            matched: str | None = None
+            for stored in self._codes:
+                if hmac.compare_digest(stored, text):
+                    matched = stored
+            if matched is None:
+                return False
+            self._codes.pop(matched, None)
+            return True
+
+
+def _extract_admin_cookie(request: Request) -> str:
+    cookies = request.headers.getlist("cookie")
+    for part in "; ".join(cookies).split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == "admin_token":
+            return v.strip()
+    return (request.cookies.get("admin_token") or "").strip()
+
+
+def _is_admin_authenticated(request: Request, settings: Settings) -> bool:
+    header_token = (request.headers.get("x-admin-token") or "").strip()
+    cookie_token = _extract_admin_cookie(request)
+    candidate = header_token or cookie_token
+    return bool(candidate) and hmac.compare_digest(candidate, settings.admin_token_value)
+
+
+def _set_admin_cookie(response: Response, settings: Settings) -> None:
+    response.set_cookie(
+        "admin_token",
+        settings.admin_token_value,
+        httponly=True,
+        samesite="strict",
+        path="/",
+    )
+
+
+def _render_login_response(*, error: str = "", status_code: int = 401) -> HTMLResponse:
+    error_block = (
+        f'<div class="err" role="alert">{escape(error)}</div>' if error else ""
+    )
+    html = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemini PC Control · 管理员登录</title>
+<style>
+:root {{ color-scheme: dark; --bg:#080d16; --panel:#0f1726; --line:#1f2c45; --text:#e6edf7; --muted:#8fa3bf; --bad:#fca5a5; }}
+* {{ box-sizing: border-box; }}
+body {{ margin:0; min-height:100vh; display:grid; place-items:center; padding:24px; background:radial-gradient(900px 560px at 70% -20%, #0f342b 0%, #080d16 65%); color:var(--text); font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }}
+.card {{ width:100%; max-width:400px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:24px; }}
+.brand {{ display:flex; align-items:center; gap:12px; margin-bottom:16px; }}
+.logo {{ width:38px; height:38px; border-radius:10px; border:1px solid #1f3b35; background:linear-gradient(135deg,#123b2f,#0b1220); display:grid; place-items:center; color:#5eead4; font-family:Consolas,monospace; font-weight:700; font-size:15px; }}
+h1 {{ font-size:18px; margin:0; }}
+.sub {{ font-size:12px; color:var(--muted); margin-top:2px; }}
+p.hint {{ font-size:12.5px; color:var(--muted); margin:0 0 16px; line-height:1.5; }}
+label {{ display:block; font-size:12.5px; color:var(--muted); margin-bottom:6px; }}
+input[type="password"] {{ width:100%; padding:10px 12px; border-radius:10px; border:1px solid var(--line); background:#0b1524; color:var(--text); font-size:13.5px; margin-bottom:14px; }}
+button {{ width:100%; cursor:pointer; border-radius:10px; border:1px solid #0e7490; background:#0e7490; color:#e0f2fe; padding:10px 14px; font-size:13.5px; font-weight:600; }}
+button:hover {{ background:#0891b2; }}
+.err {{ margin-bottom:14px; padding:9px 11px; border-radius:9px; border:1px solid #7f1d1d; background:#2a0f0f; color:var(--bad); font-size:12.5px; }}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand">
+    <div class="logo">GP</div>
+    <div>
+      <h1>Gemini PC Control</h1>
+      <div class="sub">本地控制面板需要验证</div>
+    </div>
+  </div>
+  <p class="hint">请输入 <code>.env</code> 中的 <code>OWNER_APPROVAL_PASSWORD</code> 以建立本机管理会话。</p>
+  {error_block}
+  <form method="post" action="/api/session" autocomplete="off">
+    <label for="password">管理员密码</label>
+    <input id="password" name="password" type="password" required autofocus autocomplete="current-password">
+    <button type="submit">登录控制面板</button>
+  </form>
+</main>
+</body>
+</html>"""
+    return HTMLResponse(
+        html,
+        status_code=status_code,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": (
+                "default-src 'self'; script-src 'none'; style-src 'unsafe-inline'; "
+                "img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            ),
+        },
+    )
+
+
+def handle_bootstrap_exchange(
+    settings: Settings,
+    bootstrap_store: AdminBootstrapStore | None,
+    code: str,
+    *,
+    accept_json: bool = False,
+) -> Response:
+    """Validate and consume a single-use bootstrap code and mint the admin cookie."""
+    if bootstrap_store is not None and bootstrap_store.consume(code):
+        response = RedirectResponse(
+            "/ui",
+            status_code=303,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+        _set_admin_cookie(response, settings)
+        return response
+    if accept_json:
+        return JSONResponse(
+            {"detail": "invalid or expired bootstrap code"},
+            status_code=401,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    return _render_login_response(error="引导登录链接无效或已失效，请输入管理员密码登录。", status_code=401)
 
 
 def _load_ui_html() -> str | None:
@@ -268,13 +435,17 @@ def _load_ui_html() -> str | None:
 
 
 async def _ui(request: Request) -> Response:
+    settings: Settings = request.app.state.settings
+    if not _is_admin_authenticated(request, settings):
+        return _render_login_response(status_code=401)
     template = _load_ui_html()
     if template is None:
         return HTMLResponse("<h1>控制面板缺失</h1><p>src/desktop/static/index.html</p>", status_code=500)
     nonce = secrets.token_urlsafe(16)
     html = template.replace("<script>", f'<script nonce="{nonce}">', 1)
-    response = HTMLResponse(html, headers={
+    return HTMLResponse(html, headers={
         "Cache-Control": "no-store",
+        "Referrer-Policy": "no-referrer",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": (
@@ -282,14 +453,94 @@ async def _ui(request: Request) -> Response:
             "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         ),
     })
+
+
+async def _ui_bootstrap(request: Request) -> Response:
     settings: Settings = request.app.state.settings
-    response.set_cookie(
-        "admin_token",
-        settings.admin_token_value,
-        httponly=True,
-        samesite="strict",
-        path="/",
+    bootstrap_store: AdminBootstrapStore | None = getattr(request.app.state, "bootstrap_store", None)
+    code = request.query_params.get("code", "")
+    accept = (request.headers.get("accept") or "").lower()
+    accept_json = "application/json" in accept and "text/html" not in accept
+    return handle_bootstrap_exchange(settings, bootstrap_store, code, accept_json=accept_json)
+
+
+async def _api_session(request: Request) -> Response:
+    settings: Settings = request.app.state.settings
+    bootstrap_store: AdminBootstrapStore | None = getattr(request.app.state, "bootstrap_store", None)
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    is_form = content_type == "application/x-www-form-urlencoded"
+    password = ""
+    submitted_token = (request.headers.get("x-admin-token") or "").strip()
+    bootstrap_code = ""
+
+    raw_body = await request.body()
+    if raw_body:
+        if is_form:
+            parsed_form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=False)
+            password = (parsed_form.get("password") or [""])[0]
+            if not submitted_token:
+                submitted_token = (parsed_form.get("admin_token") or [""])[0].strip()
+            bootstrap_code = (parsed_form.get("code") or [""])[0].strip()
+        else:
+            try:
+                parsed_json = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                return JSONResponse(
+                    {"detail": "invalid request body"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                )
+            if not isinstance(parsed_json, dict):
+                return JSONResponse(
+                    {"detail": "invalid request body"},
+                    status_code=400,
+                    headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+                )
+            password = str(parsed_json.get("password") or "")
+            if not submitted_token:
+                submitted_token = str(parsed_json.get("admin_token") or "").strip()
+            bootstrap_code = str(parsed_json.get("code") or "").strip()
+
+    authenticated = (
+        (bool(submitted_token) and hmac.compare_digest(submitted_token, settings.admin_token_value))
+        or (bool(password) and hmac.compare_digest(password, settings.approval_password))
+        or (bool(bootstrap_code) and bootstrap_store is not None and bootstrap_store.consume(bootstrap_code))
     )
+    if not authenticated:
+        if is_form:
+            return _render_login_response(error="密码错误，请重试。", status_code=401)
+        return JSONResponse(
+            {"detail": "invalid credentials"},
+            status_code=401,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    if is_form:
+        response: Response = RedirectResponse(
+            "/ui",
+            status_code=303,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    else:
+        response = JSONResponse(
+            {"ok": True},
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    _set_admin_cookie(response, settings)
     return response
 
 
@@ -346,12 +597,15 @@ def create_admin_app(
     store: StateStore,
     *,
     extra_routes: Sequence[Route] | None = None,
+    bootstrap_store: AdminBootstrapStore | None = None,
 ) -> Starlette:
     routes: list[Route] = [
         Route("/", _root, methods=["GET"]),
         Route("/ui", _ui, methods=["GET"]),
+        Route("/ui/bootstrap", _ui_bootstrap, methods=["GET"]),
         Route("/favicon.ico", _favicon, methods=["GET"]),
         Route("/api/ping", _api_ping, methods=["GET"]),
+        Route("/api/session", _api_session, methods=["POST"]),
         Route("/api/state", _api_state, methods=["GET"]),
     ]
     if extra_routes:
@@ -359,6 +613,7 @@ def create_admin_app(
     app = Starlette(routes=routes)
     app.state.settings = settings
     app.state.state_store = store
+    app.state.bootstrap_store = bootstrap_store or AdminBootstrapStore()
     app.state.started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return app
 
@@ -371,6 +626,7 @@ def create_apps(
     extra_public_routes: Sequence[Route] | None = None,
     extra_admin_routes: Sequence[Route] | None = None,
     public_middleware: Sequence[Any] | None = None,
+    bootstrap_store: AdminBootstrapStore | None = None,
 ) -> tuple[Any, Any]:
     """Build (public_app, admin_app), each wrapped in its own middleware chain."""
     public_core = create_public_app(
@@ -382,7 +638,12 @@ def create_apps(
     )
     public_gated = BearerAuthGate(public_core, metadata_url=settings.protected_resource_url)
     public_app = AccessLogMiddleware(public_gated, label="public")
-    admin_core = create_admin_app(settings, store, extra_routes=extra_admin_routes)
+    admin_core = create_admin_app(
+        settings,
+        store,
+        extra_routes=extra_admin_routes,
+        bootstrap_store=bootstrap_store,
+    )
     admin_app = AccessLogMiddleware(AdminHostGuard(admin_core, settings), label="admin")
     return public_app, admin_app
 
@@ -468,6 +729,7 @@ class DualPortServer:
         extra_public_routes: Sequence[Route] | None = None,
         extra_admin_routes: Sequence[Route] | None = None,
         public_middleware: Sequence[Any] | None = None,
+        bootstrap_store: AdminBootstrapStore | None = None,
         public_bind_port: int | None = None,
         admin_bind_port: int | None = None,
     ) -> "DualPortServer":
@@ -478,6 +740,7 @@ class DualPortServer:
             extra_public_routes=extra_public_routes,
             extra_admin_routes=extra_admin_routes,
             public_middleware=public_middleware,
+            bootstrap_store=bootstrap_store,
         )
         return cls(
             settings,
