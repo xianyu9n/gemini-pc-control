@@ -28,7 +28,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from ..security.sandbox import is_critical_write_target, is_within
+from ..security.sandbox import is_critical_write_target, is_reparse_or_symlink, is_within
 from ..security.undo import UndoEntry
 from .common import ToolDeps
 
@@ -44,19 +44,7 @@ MAX_SEARCH_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_SEARCH_SECONDS = 10.0
 DEFAULT_TAIL_CHARS = 200
 
-_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat_mod, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
-
-
-def _is_reparse_or_symlink(path: Path | str, *, st: os.stat_result | None = None) -> bool:
-    """True for POSIX symlinks AND Windows NTFS Junctions / mount points (Python 3.11 safe)."""
-    try:
-        info = st if st is not None else os.lstat(path)
-    except OSError:
-        return True
-    if stat_mod.S_ISLNK(info.st_mode):
-        return True
-    attrs = getattr(info, "st_file_attributes", 0)
-    return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+_is_reparse_or_symlink = is_reparse_or_symlink
 
 
 _CRLF_EXTENSIONS = frozenset({".bat", ".cmd", ".ps1"})

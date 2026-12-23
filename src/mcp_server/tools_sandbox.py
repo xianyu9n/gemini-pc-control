@@ -9,12 +9,17 @@ has zero network access and any mounted host workspace is hard-locked to
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import re
 import shutil
+import stat as stat_mod
 import subprocess
+import tempfile
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,6 +29,7 @@ from mcp.types import ToolAnnotations
 
 from ..config import project_root
 from ..security.gate import Risk
+from ..security.sandbox import Sandbox, is_reparse_or_symlink
 from .common import ToolDeps
 from .proc import hidden_subprocess_kwargs, run_process, truncate_text
 
@@ -34,6 +40,11 @@ DEFAULT_SANDBOX_TIMEOUT_SEC = 20
 MIN_SANDBOX_MEMORY_MIB = 64
 MAX_SANDBOX_MEMORY_MIB = 512
 DEFAULT_SANDBOX_MEMORY_MIB = 128
+
+MAX_SANDBOX_MOUNT_FILES = 5000
+MAX_SANDBOX_MOUNT_DIRS = 2000
+MAX_SANDBOX_MOUNT_TOTAL_BYTES = 64 * 1024 * 1024
+_COPY_CHUNK_BYTES = 64 * 1024
 
 MIN_NODE_VERSION = (24, 20, 0)
 _VALID_DISTROS = frozenset({"none", "alpine"})
@@ -163,6 +174,114 @@ def _parse_runner_output(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+def _handle_rmtree_error(func: Any, path: str, _exc_info: Any) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(path, stat_mod.S_IWRITE | stat_mod.S_IREAD | stat_mod.S_IEXEC)
+    with contextlib.suppress(OSError):
+        func(path)
+
+
+def _cleanup_staged_workspace(staged_root: Path | None) -> None:
+    if staged_root is None:
+        return
+    with contextlib.suppress(OSError):
+        shutil.rmtree(staged_root, onerror=_handle_rmtree_error)
+
+
+def _copy_regular_file_safe(src_path: str, dst_path: Path, *, max_bytes: int) -> int | None:
+    """Copy a regular non-symlink file up to *max_bytes*, returning bytes written or None if skipped."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(src_path, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if not stat_mod.S_ISREG(fst.st_mode) or fst.st_size > max_bytes:
+            os.close(fd)
+            return None
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return None
+
+    written = 0
+    try:
+        with os.fdopen(fd, "rb") as src, dst_path.open("wb") as dst:
+            while True:
+                chunk = src.read(_COPY_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    dst.close()
+                    with contextlib.suppress(OSError):
+                        dst_path.unlink(missing_ok=True)
+                    return None
+                dst.write(chunk)
+    except OSError:
+        with contextlib.suppress(OSError):
+            dst_path.unlink(missing_ok=True)
+        return None
+    return written
+
+
+def _stage_filtered_workspace(
+    source_root: Path,
+    sandbox: Sandbox,
+    *,
+    max_files: int = MAX_SANDBOX_MOUNT_FILES,
+    max_dirs: int = MAX_SANDBOX_MOUNT_DIRS,
+    max_total_bytes: int = MAX_SANDBOX_MOUNT_TOTAL_BYTES,
+) -> Path:
+    """Create a temporary directory containing only regular, non-protected files from *source_root*."""
+    staged_root = Path(tempfile.mkdtemp(prefix="gpc-linux-sandbox-"))
+    file_count = 0
+    dir_count = 0
+    total_bytes = 0
+    try:
+        queue: deque[tuple[Path, Path]] = deque([(source_root, staged_root)])
+        while queue:
+            src_dir, dst_dir = queue.popleft()
+            try:
+                with os.scandir(src_dir) as it:
+                    items = sorted(it, key=lambda entry: entry.name.lower())
+            except OSError:
+                continue
+            for item in items:
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_reparse_or_symlink(item.path, st=st) or sandbox.is_protected(item.path):
+                    continue
+                if stat_mod.S_ISDIR(st.st_mode):
+                    if dir_count >= max_dirs:
+                        continue
+                    dest_subdir = dst_dir / item.name
+                    try:
+                        dest_subdir.mkdir(exist_ok=True)
+                    except OSError:
+                        continue
+                    dir_count += 1
+                    queue.append((Path(item.path), dest_subdir))
+                elif stat_mod.S_ISREG(st.st_mode):
+                    if file_count >= max_files:
+                        continue
+                    remaining = max_total_bytes - total_bytes
+                    if st.st_size > remaining:
+                        continue
+                    copied = _copy_regular_file_safe(item.path, dst_dir / item.name, max_bytes=remaining)
+                    if copied is None:
+                        continue
+                    file_count += 1
+                    total_bytes += copied
+    except BaseException:
+        _cleanup_staged_workspace(staged_root)
+        raise
+    return staged_root
+
+
 async def run_linux_sandbox(
     deps: ToolDeps,
     command: str,
@@ -208,24 +327,33 @@ async def run_linux_sandbox(
         pkg_dir = find_unkernel_package_dir()
         runner_script = _runner_script_path()
 
-        payload = {
-            "package_dir": str(pkg_dir),
-            "command": cmd_text,
-            "distro": distro_norm,
-            "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
-            "timeout_sec": clamped_timeout,
-            "memory_mib": clamped_memory,
-        }
-        argv = [str(node_exe), str(runner_script), json.dumps(payload, ensure_ascii=False)]
+        staged_ws: Path | None = None
+        try:
+            if resolved_ws is not None:
+                staged_ws = await asyncio.to_thread(_stage_filtered_workspace, resolved_ws, deps.sandbox)
 
-        started = time.perf_counter()
-        # Give the outer Node wrapper a small buffer beyond guest exec timeout for VM boot/teardown.
-        proc_result = await run_process(
-            argv,
-            cwd=resolved_ws or project_root(),
-            timeout=clamped_timeout + 15,
-        )
-        duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            payload = {
+                "package_dir": str(pkg_dir),
+                "command": cmd_text,
+                "distro": distro_norm,
+                "workspace_root": str(resolved_ws) if resolved_ws is not None else None,
+                "mount_root": str(staged_ws) if staged_ws is not None else None,
+                "timeout_sec": clamped_timeout,
+                "memory_mib": clamped_memory,
+            }
+            argv = [str(node_exe), str(runner_script), json.dumps(payload, ensure_ascii=False)]
+
+            started = time.perf_counter()
+            # Give the outer Node wrapper a small buffer beyond guest exec timeout for VM boot/teardown.
+            proc_result = await run_process(
+                argv,
+                cwd=staged_ws or project_root(),
+                timeout=clamped_timeout + 15,
+            )
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        finally:
+            if staged_ws is not None:
+                await asyncio.to_thread(_cleanup_staged_workspace, staged_ws)
 
         if proc_result.timed_out:
             return {
