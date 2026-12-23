@@ -117,6 +117,59 @@ def test_search_files_blocks_redos_pattern(settings: Settings, store: StateStore
         search_files(deps, "x" * 300, str(ws), is_regex=False)
 
 
+def test_search_files_prefilter_regex_anchors_and_crlf(settings: Settings, store: StateStore) -> None:
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "01_miss.txt").write_text("unrelated line\nanother line\n", encoding="utf-8")
+    (ws / "02_crlf.txt").write_bytes(b"header\r\nstart_token middle end_token\r\nfooter\r\n")
+    (ws / "03_lf.txt").write_text("alpha\nline_anchor_target\nomega\n", encoding="utf-8")
+    deps = ToolDeps.build(settings, store)
+
+    # CRLF '$' anchor must bypass MULTILINE prefilter and match stripped line ending
+    dollar_res = search_files(deps, r"end_token$", str(ws), is_regex=True)
+    assert dollar_res["scanned_files"] == 3
+    assert dollar_res["count"] == 1
+    assert dollar_res["matches"][0]["relative"] == "02_crlf.txt"
+    assert dollar_res["matches"][0]["line"] == 2
+
+    # CRLF '^' anchor matches via MULTILINE prefilter + per-line match
+    caret_res = search_files(deps, r"^start_token", str(ws), is_regex=True)
+    assert caret_res["scanned_files"] == 3
+    assert caret_res["count"] == 1
+    assert caret_res["matches"][0]["relative"] == "02_crlf.txt"
+    assert caret_res["matches"][0]["line"] == 2
+
+    # \A and \Z match per-line boundaries (not only whole-file boundaries)
+    anchor_a = search_files(deps, r"\Aline_anchor_target", str(ws), is_regex=True)
+    assert anchor_a["scanned_files"] == 3
+    assert anchor_a["count"] == 1
+    assert anchor_a["matches"][0]["relative"] == "03_lf.txt"
+    assert anchor_a["matches"][0]["line"] == 2
+
+    anchor_z = search_files(deps, r"line_anchor_target\Z", str(ws), is_regex=True)
+    assert anchor_z["scanned_files"] == 3
+    assert anchor_z["count"] == 1
+    assert anchor_z["matches"][0]["relative"] == "03_lf.txt"
+    assert anchor_z["matches"][0]["line"] == 2
+
+    # Scoped (?-m:...) disables MULTILINE inside the pattern and must bypass prefilter
+    neg_m = search_files(deps, r"(?-m:^line_anchor_target$)", str(ws), is_regex=True)
+    assert neg_m["scanned_files"] == 3
+    assert neg_m["count"] == 1
+    assert neg_m["matches"][0]["relative"] == "03_lf.txt"
+    assert neg_m["matches"][0]["line"] == 2
+
+    # Non-matching literal query still counts all scanned files
+    miss = search_files(deps, "definitely_not_present", str(ws), is_regex=False)
+    assert miss["scanned_files"] == 3
+    assert miss["count"] == 0
+    assert miss["truncated"] is False
+
+    # Invalid regex still raises ToolError
+    with pytest.raises(ToolError, match="正则表达式无效"):
+        search_files(deps, "[unclosed", str(ws), is_regex=True)
+
+
 async def test_run_process_bounds_huge_stdout() -> None:
     code = "import sys; sys.stdout.write('A' * 300000); sys.stdout.write('\\nTAIL_MARKER\\n')"
     result = await run_process([sys.executable, "-c", code], max_output_chars=10_000, timeout=15)
