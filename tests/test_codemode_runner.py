@@ -12,7 +12,7 @@ from typing import Any
 import psutil
 import pytest
 
-from src.codemode.guest.bootstrap import make_audit_hook
+from src.codemode.guest.bootstrap import _scrub_bootstrap_globals, make_audit_hook
 from src.codemode.job_object import WindowsJobObject
 from src.codemode.runner import (
     IsolatedRunner,
@@ -90,6 +90,38 @@ def test_validator_reports_syntax_error_and_empty_script() -> None:
     assert syn.issues[0].code == "syntax_error"
 
 
+@pytest.mark.parametrize(
+    "attr",
+    [
+        "gi_frame",
+        "gi_code",
+        "cr_frame",
+        "cr_code",
+        "ag_frame",
+        "ag_code",
+        "tb_frame",
+        "tb_next",
+        "f_back",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_code",
+        "f_trace",
+    ],
+)
+def test_validator_rejects_frame_introspection_attributes(attr: str) -> None:
+    res = validate_script(f"x = obj.{attr}")
+    assert not res.ok
+    assert any(issue.code == "forbidden_frame_attr" for issue in res.issues)
+
+
+def test_validator_rejects_generator_frame_escape_chain() -> None:
+    script = "g = (x for x in range(1))\nemit('g', list(g.gi_frame.f_back.f_globals))"
+    res = validate_script(script)
+    assert not res.ok
+    assert {issue.code for issue in res.issues} == {"forbidden_frame_attr"}
+
+
 # ---------------------------------------------------------------------------
 # 2. Minimal whitelist environment tests
 # ---------------------------------------------------------------------------
@@ -151,9 +183,61 @@ def test_audit_hook_blocks_dangerous_events() -> None:
         ("open", (".env", "r", 0)),
         ("import", ("socket", None, None, None, None)),
         ("import", ("subprocess", None, None, None, None)),
+        ("import", ("sqlite3", None, None, None, None)),
+        ("import", ("tkinter", None, None, None, None)),
+        ("import", ("dbm", None, None, None, None)),
+        ("import", ()),
+        ("sqlite3.connect", (":memory:",)),
+        ("sqlite3.enable_load_extension", (None, True)),
+        ("object.__getattr__", (object(), "gi_frame")),
+        ("gc.get_objects", ()),
+        ("marshal.loads", (b"",)),
     ]:
         with pytest.raises(PermissionError):
             hook(event, args)
+
+    # Allowlisted runtime events and pre-imported stdlib module names remain permitted.
+    hook("builtins.id", (12345,))
+    for allowed_mod in ("re", "json", "math", "datetime", "pathlib", "_strptime"):
+        hook("import", (allowed_mod, None, None, None, None))
+
+
+def test_scrub_bootstrap_globals_removes_sensitive_references() -> None:
+    namespace: dict[str, Any] = {
+        "builtins": object(),
+        "sys": object(),
+        "pathlib": object(),
+        "io": object(),
+        "importlib": object(),
+        "_load_workspace_sdk_class": object(),
+        "_require_low_integrity": object(),
+        "_build_safe_builtins": object(),
+        "_WORKSPACE_SDK_CLS": object(),
+        "json": object(),
+        "traceback": object(),
+    }
+    _scrub_bootstrap_globals(namespace)
+    for secret_name in ("builtins", "sys", "pathlib", "io", "importlib"):
+        assert secret_name not in namespace
+    assert "json" in namespace
+    assert "traceback" in namespace
+
+
+def test_runner_config_low_integrity_defaults_by_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CODEMODE_LOW_INTEGRITY", raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert RunnerConfig().require_low_integrity is True
+
+    for opt_out in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("CODEMODE_LOW_INTEGRITY", opt_out)
+        assert RunnerConfig().require_low_integrity is False
+
+    monkeypatch.delenv("CODEMODE_LOW_INTEGRITY", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert RunnerConfig().require_low_integrity is False
+
+    monkeypatch.setenv("CODEMODE_LOW_INTEGRITY", "1")
+    assert RunnerConfig().require_low_integrity is True
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +302,9 @@ emit("name", p.name)
         "open('.env').read()",
         "import socket\nsocket.socket()",
         "import subprocess\nsubprocess.Popen(['cmd.exe', '/c', 'echo hi'])",
+        "import sqlite3\nsqlite3.connect(':memory:')",
+        "import dbm\nprint(dbm)",
+        "g = (x for x in range(1))\nprint(g.gi_frame.f_back.f_globals)",
     ],
 )
 async def test_runner_blocks_attacks_static_and_runtime(tmp_path: Path, attack_script: str) -> None:

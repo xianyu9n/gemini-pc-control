@@ -23,7 +23,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
 from .approval import ApprovalQueue, redact_arguments
-from .audit import AuditLog, build_io_metrics
+from .audit import AuditLog, async_build_io_metrics, build_io_metrics
 from .decision import Reviewer, ReviewRequest, local_mock, review
 from .sandbox import SecurityError
 
@@ -68,7 +68,7 @@ class ToolGuard:
         summary = summarize_action(tool, arguments, workspaces=workspaces)
 
         if snapshot["emergency_stop"]:
-            self._audit_failure(
+            await self._audit_failure(
                 tool, arguments, "Emergency stop is active", client_id, subject, started,
                 summary=summary, workspaces=workspaces,
             )
@@ -76,7 +76,7 @@ class ToolGuard:
 
         if not snapshot["tool_switches"].get(tool, True):
             message = "工具已在桌面面板关闭: " + tool
-            self._audit_failure(
+            await self._audit_failure(
                 tool, arguments, message, client_id, subject, started,
                 summary=summary, workspaces=workspaces,
             )
@@ -88,7 +88,7 @@ class ToolGuard:
             try:
                 effective_risk, risk_reason = dynamic_risk_fn()
             except SecurityError as exc:
-                self._audit_failure(
+                await self._audit_failure(
                     tool, arguments, str(exc), client_id, subject, started,
                     summary=summary, workspaces=workspaces,
                 )
@@ -130,7 +130,7 @@ class ToolGuard:
             )
             if result.decision == "deny":
                 message = "本地复核拒绝了本次操作"
-                self._audit_failure(
+                await self._audit_failure(
                     tool, arguments, message, client_id, subject, started, "offline_review_deny",
                     summary=summary, workspaces=workspaces,
                 )
@@ -171,19 +171,19 @@ class ToolGuard:
         try:
             value = await action()
         except ToolError as exc:
-            self._audit_failure(
+            await self._audit_failure(
                 tool, arguments, str(exc), client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
             )
             raise
         except SecurityError as exc:
-            self._audit_failure(
+            await self._audit_failure(
                 tool, arguments, str(exc), client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
             )
             raise ToolError(str(exc)) from exc
         except asyncio.CancelledError:
-            self._audit_failure(
+            self._audit_failure_sync(
                 tool, arguments, "cancelled", client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
             )
@@ -191,13 +191,13 @@ class ToolGuard:
         except Exception as exc:
             logger.exception("工具 %s 执行失败", tool)
             message = "工具执行失败: " + type(exc).__name__ + ": " + str(exc)
-            self._audit_failure(
+            await self._audit_failure(
                 tool, arguments, message, client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
             )
             raise ToolError(message) from exc
 
-        detail = _build_tool_call_detail(arguments, value, workspaces)
+        detail = await _build_tool_call_detail(arguments, value, workspaces)
         if approval_reason == "auto_guarded" and risk_reason.startswith("已匹配有效截屏租约 "):
             detail["lease_id"] = risk_reason.split()[-1]
         self.audit.tool_call(
@@ -306,7 +306,7 @@ class ToolGuard:
         }
 
     # -- helpers -----------------------------------------------------------
-    def _audit_failure(
+    def _record_failure(
         self,
         tool: str,
         arguments: Mapping[str, Any],
@@ -314,7 +314,8 @@ class ToolGuard:
         client_id: str | None,
         subject: str | None,
         started: float,
-        approval: str | None = None,
+        approval: str | None,
+        detail: dict[str, Any],
         *,
         summary: ActionSummary | None = None,
         workspaces: Sequence[str] = (),
@@ -328,7 +329,6 @@ class ToolGuard:
                 arguments.get("dest_path"),
             ),
         )
-        detail: dict[str, Any] = build_io_metrics(arguments, error)
         if workspace is not None:
             detail["workspace"] = workspace
         self.audit.tool_call(
@@ -343,6 +343,44 @@ class ToolGuard:
             action_category=summary.category if summary else None,
             action_summary=summary.summary if summary else None,
             detail=detail,
+        )
+
+    def _audit_failure_sync(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        error: str,
+        client_id: str | None,
+        subject: str | None,
+        started: float,
+        approval: str | None = None,
+        *,
+        summary: ActionSummary | None = None,
+        workspaces: Sequence[str] = (),
+    ) -> None:
+        detail: dict[str, Any] = build_io_metrics(arguments, error)
+        self._record_failure(
+            tool, arguments, error, client_id, subject, started, approval, detail,
+            summary=summary, workspaces=workspaces,
+        )
+
+    async def _audit_failure(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        error: str,
+        client_id: str | None,
+        subject: str | None,
+        started: float,
+        approval: str | None = None,
+        *,
+        summary: ActionSummary | None = None,
+        workspaces: Sequence[str] = (),
+    ) -> None:
+        detail: dict[str, Any] = await async_build_io_metrics(arguments, error)
+        self._record_failure(
+            tool, arguments, error, client_id, subject, started, approval, detail,
+            summary=summary, workspaces=workspaces,
         )
 
 
@@ -401,13 +439,13 @@ def _match_workspace(workspaces: Sequence[str], candidates: Sequence[Any]) -> st
     return None
 
 
-def _build_tool_call_detail(
+async def _build_tool_call_detail(
     arguments: Mapping[str, Any],
     value: Any,
     workspaces: Sequence[str],
 ) -> dict[str, Any]:
     """Build structured observability detail for successful tool_call audit entries."""
-    detail: dict[str, Any] = build_io_metrics(arguments, value)
+    detail: dict[str, Any] = await async_build_io_metrics(arguments, value)
     candidates: list[Any] = []
 
     if isinstance(value, Mapping):

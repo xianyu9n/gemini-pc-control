@@ -718,3 +718,190 @@ def test_store_load_access_token_logs_secret_free_reasons(tmp_path, caplog: pyte
     assert any("reason=expired" in m for m in messages)
     assert any("reason=revoked" in m for m in messages)
     assert all(bogus not in m and tokens.access_token not in m and tokens.refresh_token not in m for m in messages)
+
+
+def test_store_prune_kind_specific_retention(tmp_path) -> None:
+    """Expired access tokens are pruned after 5s grace while refresh tokens are kept for refresh_ttl + 86400s."""
+    from src.oauth.models import TokenRecord
+
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    now = 1_800_000_000
+    refresh_retention = store.refresh_ttl + 86400
+
+    store._tokens["acc_expired_old"] = TokenRecord(
+        token_hash="acc_expired_old",
+        kind="access",
+        client_id="cid",
+        family_id="fam1",
+        expires_at=now - 6,
+    )
+    store._tokens["acc_expired_grace"] = TokenRecord(
+        token_hash="acc_expired_grace",
+        kind="access",
+        client_id="cid",
+        family_id="fam1",
+        expires_at=now - 5,
+    )
+    store._tokens["acc_active"] = TokenRecord(
+        token_hash="acc_active",
+        kind="access",
+        client_id="cid",
+        family_id="fam1",
+        expires_at=now + 3600,
+    )
+    store._tokens["ref_rotated_recent"] = TokenRecord(
+        token_hash="ref_rotated_recent",
+        kind="refresh",
+        client_id="cid",
+        family_id="fam1",
+        expires_at=now - 1000,
+        revoked_at=now - 2000,
+        reason="rotated",
+    )
+    store._tokens["ref_expired_ancient"] = TokenRecord(
+        token_hash="ref_expired_ancient",
+        kind="refresh",
+        client_id="cid",
+        family_id="fam2",
+        expires_at=now - refresh_retention - 1,
+        revoked_at=now - refresh_retention - 10,
+        reason="rotated",
+    )
+
+    removed = store.sweep(now=now)
+    assert removed == 2
+    assert "acc_expired_old" not in store._tokens
+    assert "ref_expired_ancient" not in store._tokens
+    assert "acc_expired_grace" in store._tokens
+    assert "acc_active" in store._tokens
+    assert "ref_rotated_recent" in store._tokens
+
+
+def test_store_snapshot_monotonic_ordering_and_compact_json(tmp_path) -> None:
+    """Stale snapshots never overwrite newer generations, and disk output is compact valid v1 JSON."""
+    from mcp.shared.auth import OAuthClientInformationFull
+    from pydantic import AnyUrl
+
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    c1 = OAuthClientInformationFull(
+        client_id="client-1",
+        redirect_uris=[AnyUrl(REDIRECT_URI)],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+    )
+    c2 = OAuthClientInformationFull(
+        client_id="client-2",
+        redirect_uris=[AnyUrl(REDIRECT_URI)],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+    )
+
+    with store._lock:
+        store._clients[c1.client_id] = c1.model_dump(mode="json")
+        snap1 = store._capture_snapshot_locked()
+        store._clients[c2.client_id] = c2.model_dump(mode="json")
+        snap2 = store._capture_snapshot_locked()
+
+    # Persist newer generation first, then attempt stale generation.
+    store._persist_snapshot(snap2)
+    store._persist_snapshot(snap1)
+
+    raw = (tmp_path / "oauth_store.json").read_text(encoding="utf-8")
+    assert raw.count("\n") == 1  # Compact JSON with single trailing newline
+    loaded = json.loads(raw)
+    assert loaded["version"] == 1
+    assert set(loaded["clients"].keys()) == {"client-1", "client-2"}
+
+
+async def test_concurrent_async_oauth_writes_and_non_blocking_event_loop(
+    settings: Settings, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Async OAuth persistence offloads disk I/O off the event loop and preserves all concurrent updates."""
+    import asyncio
+    import threading
+
+    from mcp.shared.auth import OAuthClientInformationFull
+    from pydantic import AnyUrl
+
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, settings.public_base_url)
+    provider = LocalOwnerProvider(settings, store)
+
+    # Seed an active token so we can verify load_access_token is never blocked by _io_lock.
+    init_code = store.issue_authorization_code(
+        "seed-cid", ["mcp"], "chal", REDIRECT_URI, True, settings.resource_url
+    )
+    loaded_init = store.load_authorization_code("seed-cid", init_code)
+    assert loaded_init is not None
+    seed_tokens = store.exchange_authorization_code(loaded_init)
+
+    io_entered = threading.Event()
+    release_io = threading.Event()
+    orig_persist = store._persist_snapshot
+
+    def slow_persist(snapshot: Any) -> None:
+        io_entered.set()
+        release_io.wait(timeout=2.0)
+        time.sleep(0.03)
+        orig_persist(snapshot)
+
+    monkeypatch.setattr(store, "_persist_snapshot", slow_persist)
+
+    # Start a slow refresh exchange on a worker thread and verify the event loop & load_access_token stay responsive.
+    refresh_model = await provider.load_refresh_token(
+        OAuthClientInformationFull(client_id="seed-cid", redirect_uris=[AnyUrl(REDIRECT_URI)]),
+        seed_tokens.refresh_token or "",
+    )
+    assert refresh_model is not None
+
+    heartbeat_gaps: list[float] = []
+    stop_heartbeat = asyncio.Event()
+
+    async def heartbeat() -> None:
+        last = time.perf_counter()
+        while not stop_heartbeat.is_set():
+            await asyncio.sleep(0.005)
+            now = time.perf_counter()
+            heartbeat_gaps.append((now - last) * 1000.0)
+            last = now
+
+    hb_task = asyncio.create_task(heartbeat())
+    client_obj = OAuthClientInformationFull(client_id="seed-cid", redirect_uris=[AnyUrl(REDIRECT_URI)])
+    exchange_task = asyncio.create_task(provider.exchange_refresh_token(client_obj, refresh_model, ["mcp"]))
+
+    # Wait until worker thread is inside disk I/O (holding _io_lock, outside _lock).
+    while not io_entered.is_set():
+        await asyncio.sleep(0.002)
+
+    # load_access_token must succeed immediately without waiting for release_io.
+    t0 = time.perf_counter()
+    assert await provider.load_access_token(seed_tokens.access_token) is not None
+    assert (time.perf_counter() - t0) < 0.05
+
+    release_io.set()
+    rotated = await exchange_task
+    assert rotated.access_token != seed_tokens.access_token
+
+    # Concurrent registrations must all persist cleanly with valid JSON and no lost updates.
+    monkeypatch.setattr(store, "_persist_snapshot", orig_persist)
+    clients = [
+        OAuthClientInformationFull(
+            client_id=f"concurrent-{idx}",
+            redirect_uris=[AnyUrl(REDIRECT_URI)],
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"],
+        )
+        for idx in range(10)
+    ]
+    await asyncio.gather(*(provider.register_client(c) for c in clients))
+
+    stop_heartbeat.set()
+    await hb_task
+
+    assert heartbeat_gaps, "heartbeat should have ticked while worker thread persisted"
+    # Even with 30ms+ simulated disk I/O, event-loop heartbeat should not stall anywhere near that.
+    assert sorted(heartbeat_gaps)[len(heartbeat_gaps) // 2] < 20.0
+
+    persisted = json.loads((tmp_path / "oauth_store.json").read_text(encoding="utf-8"))
+    for idx in range(10):
+        assert f"concurrent-{idx}" in persisted["clients"]
+

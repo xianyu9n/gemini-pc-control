@@ -516,4 +516,51 @@ async def test_list_undo_runs_off_event_loop_thread(desktop: DesktopEnv, monkeyp
     assert observed_threads and all(tid != loop_thread_id for tid in observed_threads)
 
 
+async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -> None:
+    import re
+
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    # No unguarded setInterval polling loops may exist in the control panel.
+    assert "setInterval(" not in html
+
+    # All six polled refresh functions must enforce per-endpoint in-flight guards.
+    for key in ("system", "tasks", "leases", "tunnel", "undo", "reload"):
+        assert f"runGuarded('{key}'" in html, f"missing in-flight guard for {key}"
+
+    # fetchJson must preserve HTTP status so 404 on /api/reload/status stops polling permanently.
+    assert "err.status = response.status;" in html
+    assert "err.status === 404" in html
+    assert "reloadUnsupported = true;" in html
+    assert "if (!reloadUnsupported) pollers.reload.run(" in html
+
+    # SSE hello must skip initial duplicate refreshState / refreshReload and only resync on reconnect.
+    assert "sseHelloSeen" in html
+
+    # Idle steady-state poll intervals must keep total idle traffic <= 24 req/min and below 30s keepalive.
+    def _ms(name: str) -> int:
+        match = re.search(rf"var\s+{name}\s*=\s*(\d+)\s*;", html)
+        assert match is not None, f"missing poll constant {name}"
+        return int(match.group(1))
+
+    poll_system = _ms("POLL_SYSTEM_MS")
+    poll_tasks_idle = _ms("POLL_TASKS_IDLE_MS")
+    poll_tasks_active = _ms("POLL_TASKS_ACTIVE_MS")
+    poll_leases_active = _ms("POLL_LEASES_ACTIVE_MS")
+    poll_tunnel = _ms("POLL_TUNNEL_MS")
+    poll_undo = _ms("POLL_UNDO_MS")
+    poll_reload = _ms("POLL_RELOAD_MS")
+
+    assert poll_tasks_active < poll_tasks_idle
+    assert poll_leases_active > 0
+    for interval in (poll_system, poll_tasks_idle, poll_tunnel, poll_undo, poll_reload):
+        assert 5000 <= interval < 30000
+
+    # Leases do not poll while idle (0 req/min); supervisor idle rate is sum of the remaining 5 pollers.
+    idle_rpm_supervisor = sum(60000.0 / ms for ms in (poll_system, poll_tasks_idle, poll_tunnel, poll_undo, poll_reload))
+    assert idle_rpm_supervisor <= 24.0
+
+
 

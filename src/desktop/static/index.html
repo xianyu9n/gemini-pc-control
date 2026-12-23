@@ -333,7 +333,9 @@ td.right { text-align:right; }
       return response.json().catch(function () { return {}; }).then(function (body) {
         if (!response.ok) {
           var detail = body && body.detail ? body.detail : ('HTTP ' + response.status);
-          throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+          var err = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+          err.status = response.status;
+          throw err;
         }
         return body;
       });
@@ -341,28 +343,123 @@ td.right { text-align:right; }
   }
   function postJson(path, body) { return fetchJson(path, { method: 'POST', body: JSON.stringify(body || {}) }); }
 
-  // ---------- boot + polling ----------
+  // ---------- boot + guarded adaptive polling ----------
+  var POLL_SYSTEM_MS = 10000;
+  var POLL_TASKS_ACTIVE_MS = 2500;
+  var POLL_TASKS_IDLE_MS = 15000;
+  var POLL_LEASES_ACTIVE_MS = 2500;
+  var POLL_TUNNEL_MS = 15000;
+  var POLL_UNDO_MS = 15000;
+  var POLL_RELOAD_MS = 15000;
+  var VISIBILITY_DEBOUNCE_MS = 150;
+
+  var inflight = {};
+  var pollers = {};
+  var visibilityTimer = null;
+  var hasRunningTasks = false;
+  var hasActiveLeases = false;
+
+  function runGuarded(key, taskFn) {
+    if (inflight[key]) return inflight[key];
+    var promise = Promise.resolve().then(taskFn).finally(function () {
+      delete inflight[key];
+    });
+    inflight[key] = promise;
+    return promise;
+  }
+
+  function createPoller(name, taskFn, getDelayMs) {
+    var timer = null;
+    var stopped = false;
+
+    function clear() {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    }
+
+    function schedule() {
+      clear();
+      if (stopped || document.hidden) return;
+      var delay = getDelayMs();
+      if (!(delay > 0)) return;
+      timer = setTimeout(function () {
+        timer = null;
+        run(false);
+      }, delay);
+    }
+
+    function run(force) {
+      clear();
+      if (stopped || (!force && document.hidden)) return Promise.resolve();
+      return Promise.resolve(taskFn()).finally(function () {
+        schedule();
+      });
+    }
+
+    function stop() {
+      stopped = true;
+      clear();
+    }
+
+    var poller = { run: run, schedule: schedule, clear: clear, stop: stop };
+    pollers[name] = poller;
+    return poller;
+  }
+
+  function clearAllPollers() {
+    Object.keys(pollers).forEach(function (name) {
+      pollers[name].clear();
+    });
+  }
+
+  function scheduleClock() {
+    if (!document.hidden) text('footer-clock', new Date().toLocaleTimeString());
+    setTimeout(scheduleClock, 1000);
+  }
+
   function boot() {
+    createPoller('system', refreshSystem, function () { return POLL_SYSTEM_MS; });
+    createPoller('tasks', refreshTasks, function () { return hasRunningTasks ? POLL_TASKS_ACTIVE_MS : POLL_TASKS_IDLE_MS; });
+    createPoller('leases', refreshLeases, function () { return hasActiveLeases ? POLL_LEASES_ACTIVE_MS : 0; });
+    createPoller('tunnel', refreshTunnel, function () { return POLL_TUNNEL_MS; });
+    createPoller('undo', refreshUndo, function () { return POLL_UNDO_MS; });
+    createPoller('reload', refreshReload, function () { return reloadUnsupported ? 0 : POLL_RELOAD_MS; });
+
     refreshState();
-    refreshTunnel();
-    refreshSystem();
-    refreshTasks();
+    pollers.tunnel.run(true);
+    pollers.system.run(true);
+    pollers.tasks.run(true);
     refreshAudit();
     refreshTokenStats();
-    refreshLeases();
-    refreshUndo();
-    refreshReload();
+    pollers.leases.run(true);
+    pollers.undo.run(true);
+    pollers.reload.run(true);
     bindControls();
     bindStream();
-    setInterval(function () { if (!document.hidden) refreshSystem(); }, 3000);
-    setInterval(function () { if (!document.hidden) { refreshTasks(); refreshLeases(); } }, 2500);
-    setInterval(function () { if (!document.hidden) { refreshTunnel(); refreshUndo(); } }, 5000);
-    setInterval(function () { if (!document.hidden) refreshReload(); }, 4000);
-    setInterval(function () { if (!document.hidden) text('footer-clock', new Date().toLocaleTimeString()); }, 1000);
+
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden) { refreshSystem(); refreshTasks(); refreshLeases(); refreshUndo(); refreshReload(); refreshTokenStats(); }
+      if (visibilityTimer !== null) {
+        clearTimeout(visibilityTimer);
+        visibilityTimer = null;
+      }
+      clearAllPollers();
+      if (document.hidden) return;
+      visibilityTimer = setTimeout(function () {
+        visibilityTimer = null;
+        if (document.hidden) return;
+        pollers.system.run(false);
+        pollers.tasks.run(false);
+        pollers.leases.run(false);
+        pollers.undo.run(false);
+        pollers.tunnel.schedule();
+        if (!reloadUnsupported) pollers.reload.run(false);
+        refreshTokenStats();
+      }, VISIBILITY_DEBOUNCE_MS);
     });
     text('footer-clock', new Date().toLocaleTimeString());
+    setTimeout(scheduleClock, 1000);
   }
 
   function refreshState() {
@@ -592,7 +689,9 @@ td.right { text-align:right; }
 
   // ---------- tunnel ----------
   function refreshTunnel() {
-    fetchJson(API + '/tunnel').then(function (data) { applyTunnel(data.tunnel); }).catch(function () {});
+    return runGuarded('tunnel', function () {
+      return fetchJson(API + '/tunnel').then(function (data) { applyTunnel(data.tunnel); }).catch(function () {});
+    });
   }
 
   function applyTunnel(tunnel) {
@@ -614,6 +713,7 @@ td.right { text-align:right; }
 
   // ---------- hot reload ----------
   var reloadInitialized = false;
+  var reloadUnsupported = false;
   var supervisorMode = false;
   var reloading = false;
   var pendingReloadGitPull = false;
@@ -635,14 +735,21 @@ td.right { text-align:right; }
   }
 
   function refreshReload() {
-    return fetchJson(API + '/reload/status').then(renderReload).catch(function () {
-      supervisorMode = false;
-      text('reload-mode', '单进程模式');
-      text('reload-watch', '不可用');
-      text('reload-worker', '-');
-      text('reload-last', '-');
-      syncReloadButtons();
-      text('reload-hint', '当前为单进程模式（打包版或 --no-hot-reload），热更新代理未启用。');
+    if (reloadUnsupported) return Promise.resolve();
+    return runGuarded('reload', function () {
+      return fetchJson(API + '/reload/status').then(renderReload).catch(function (err) {
+        if (err && err.status === 404) {
+          reloadUnsupported = true;
+          if (pollers.reload) pollers.reload.stop();
+        }
+        supervisorMode = false;
+        text('reload-mode', '单进程模式');
+        text('reload-watch', '不可用');
+        text('reload-worker', '-');
+        text('reload-last', '-');
+        syncReloadButtons();
+        text('reload-hint', '当前为单进程模式（打包版或 --no-hot-reload），热更新代理未启用。');
+      });
     });
   }
 
@@ -736,7 +843,9 @@ td.right { text-align:right; }
 
   // ---------- system ----------
   function refreshSystem() {
-    fetchJson(API + '/system').then(renderSystem).catch(function () {});
+    return runGuarded('system', function () {
+      return fetchJson(API + '/system').then(renderSystem).catch(function () {});
+    });
   }
 
   function renderSystem(data) {
@@ -781,64 +890,69 @@ td.right { text-align:right; }
 
   // ---------- tasks ----------
   function refreshTasks() {
-    fetchJson(API + '/tasks').then(function (data) {
-      text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
-      var container = el('task-list');
-      container.textContent = '';
-      if (!data.tasks || !data.tasks.length) {
-        var empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = '暂无后台任务';
-        container.appendChild(empty);
-        return;
-      }
-      data.tasks.slice().reverse().forEach(function (task) {
-        var box = document.createElement('div');
-        box.className = 'task';
-        var line = document.createElement('div');
-        line.className = 'line';
-        var badge = document.createElement('span');
-        badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
-        badge.textContent = task.status;
-        var cmd = document.createElement('span');
-        cmd.className = 'cmd';
-        cmd.textContent = task.command;
-        cmd.title = task.command;
-        var meta = document.createElement('span');
-        meta.className = 'k';
-        meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
-        var view = document.createElement('button');
-        view.className = 'small ghost';
-        view.textContent = '日志';
-        var stop = document.createElement('button');
-        stop.className = 'small';
-        stop.textContent = '停止';
-        stop.disabled = task.status !== 'running';
-        stop.addEventListener('click', function () {
-          postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
-            toast('任务已停止');
-            refreshTasks();
-          }).catch(function (err) { toast(err.message); });
+    return runGuarded('tasks', function () {
+      return fetchJson(API + '/tasks').then(function (data) {
+        hasRunningTasks = Boolean(data && data.running > 0);
+        text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
+        var container = el('task-list');
+        container.textContent = '';
+        if (!data.tasks || !data.tasks.length) {
+          var empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '暂无后台任务';
+          container.appendChild(empty);
+          return;
+        }
+        data.tasks.slice().reverse().forEach(function (task) {
+          var box = document.createElement('div');
+          box.className = 'task';
+          var line = document.createElement('div');
+          line.className = 'line';
+          var badge = document.createElement('span');
+          badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
+          badge.textContent = task.status;
+          var cmd = document.createElement('span');
+          cmd.className = 'cmd';
+          cmd.textContent = task.command;
+          cmd.title = task.command;
+          var meta = document.createElement('span');
+          meta.className = 'k';
+          meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
+          var view = document.createElement('button');
+          view.className = 'small ghost';
+          view.textContent = '日志';
+          var stop = document.createElement('button');
+          stop.className = 'small';
+          stop.textContent = '停止';
+          stop.disabled = task.status !== 'running';
+          stop.addEventListener('click', function () {
+            postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
+              toast('任务已停止');
+              refreshTasks();
+            }).catch(function (err) { toast(err.message); });
+          });
+          var tail = document.createElement('pre');
+          tail.style.display = 'none';
+          view.addEventListener('click', function () {
+            if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
+            fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
+              tail.textContent = detail.tail || '（暂无输出）';
+              tail.style.display = 'block';
+            }).catch(function (err) { toast(err.message); });
+          });
+          line.appendChild(badge);
+          line.appendChild(cmd);
+          line.appendChild(meta);
+          line.appendChild(view);
+          line.appendChild(stop);
+          box.appendChild(line);
+          box.appendChild(tail);
+          container.appendChild(box);
         });
-        var tail = document.createElement('pre');
-        tail.style.display = 'none';
-        view.addEventListener('click', function () {
-          if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
-          fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
-            tail.textContent = detail.tail || '（暂无输出）';
-            tail.style.display = 'block';
-          }).catch(function (err) { toast(err.message); });
-        });
-        line.appendChild(badge);
-        line.appendChild(cmd);
-        line.appendChild(meta);
-        line.appendChild(view);
-        line.appendChild(stop);
-        box.appendChild(line);
-        box.appendChild(tail);
-        container.appendChild(box);
+      }).catch(function () {}).finally(function () {
+        if (pollers.tasks) pollers.tasks.schedule();
       });
-    }).catch(function () {});
+    });
   }
 
   // ---------- token stats ----------
@@ -1029,81 +1143,96 @@ td.right { text-align:right; }
   }
 
   function refreshLeases() {
-    fetchJson(API + '/leases').then(function (data) {
-      var container = el('lease-list');
-      container.textContent = '';
-      var leases = data.leases || [];
-      if (!leases.length) {
-        var empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = '暂无生效租约';
-        container.appendChild(empty);
-        return;
-      }
-      leases.forEach(function (lease) {
-        var row = document.createElement('div');
-        row.className = 'ws-item';
-        var label = document.createElement('span');
-        label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
-        label.title = JSON.stringify(lease);
-        var btn = document.createElement('button');
-        btn.className = 'small ghost';
-        btn.textContent = '撤销';
-        btn.addEventListener('click', function () {
-          postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-            toast('已撤销租约');
-            refreshLeases();
-          }).catch(function (err) { toast(err.message); });
+    return runGuarded('leases', function () {
+      return fetchJson(API + '/leases').then(function (data) {
+        var container = el('lease-list');
+        container.textContent = '';
+        var leases = data.leases || [];
+        hasActiveLeases = leases.length > 0;
+        if (!leases.length) {
+          var empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '暂无生效租约';
+          container.appendChild(empty);
+          return;
+        }
+        leases.forEach(function (lease) {
+          var row = document.createElement('div');
+          row.className = 'ws-item';
+          var label = document.createElement('span');
+          label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
+          label.title = JSON.stringify(lease);
+          var btn = document.createElement('button');
+          btn.className = 'small ghost';
+          btn.textContent = '撤销';
+          btn.addEventListener('click', function () {
+            postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
+              toast('已撤销租约');
+              refreshLeases();
+            }).catch(function (err) { toast(err.message); });
+          });
+          row.appendChild(label);
+          row.appendChild(btn);
+          container.appendChild(row);
         });
-        row.appendChild(label);
-        row.appendChild(btn);
-        container.appendChild(row);
+      }).catch(function () {}).finally(function () {
+        if (pollers.leases) {
+          if (hasActiveLeases) pollers.leases.schedule();
+          else pollers.leases.clear();
+        }
       });
-    }).catch(function () {});
+    });
   }
 
   function refreshUndo() {
-    fetchJson(API + '/undo').then(function (data) {
-      var container = el('undo-list');
-      container.textContent = '';
-      var entries = (data.entries || []).slice(0, 8);
-      if (!entries.length) {
-        var empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = '暂无快照记录';
-        container.appendChild(empty);
-        return;
-      }
-      entries.forEach(function (entry) {
-        var row = document.createElement('div');
-        row.className = 'ws-item';
-        var label = document.createElement('span');
-        label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
-        label.title = entry.path;
-        var btn = document.createElement('button');
-        btn.className = 'small ghost';
-        btn.textContent = '撤销';
-        btn.disabled = Boolean(entry.restored);
-        btn.addEventListener('click', function () {
-          postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
-            toast('已回滚文件修改');
-            refreshUndo();
-          }).catch(function (err) { toast(err.message); });
+    return runGuarded('undo', function () {
+      return fetchJson(API + '/undo').then(function (data) {
+        var container = el('undo-list');
+        container.textContent = '';
+        var entries = (data.entries || []).slice(0, 8);
+        if (!entries.length) {
+          var empty = document.createElement('div');
+          empty.className = 'empty';
+          empty.textContent = '暂无快照记录';
+          container.appendChild(empty);
+          return;
+        }
+        entries.forEach(function (entry) {
+          var row = document.createElement('div');
+          row.className = 'ws-item';
+          var label = document.createElement('span');
+          label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
+          label.title = entry.path;
+          var btn = document.createElement('button');
+          btn.className = 'small ghost';
+          btn.textContent = '撤销';
+          btn.disabled = Boolean(entry.restored);
+          btn.addEventListener('click', function () {
+            postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
+              toast('已回滚文件修改');
+              refreshUndo();
+            }).catch(function (err) { toast(err.message); });
+          });
+          row.appendChild(label);
+          row.appendChild(btn);
+          container.appendChild(row);
         });
-        row.appendChild(label);
-        row.appendChild(btn);
-        container.appendChild(row);
-      });
-    }).catch(function () {});
+      }).catch(function () {});
+    });
   }
 
   // ---------- SSE ----------
   function bindStream() {
     if (!window.EventSource) return;
+    var sseHelloSeen = false;
     var source = new EventSource(API + '/events');
     source.addEventListener('hello', function () {
+      if (!sseHelloSeen) {
+        sseHelloSeen = true;
+        return;
+      }
       refreshState();
-      refreshReload();
+      if (!reloadUnsupported) refreshReload();
     });
     source.addEventListener('state', function (event) {
       try { applyState(JSON.parse(event.data)); } catch (err) {}
