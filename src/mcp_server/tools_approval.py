@@ -13,7 +13,7 @@ from mcp.types import ToolAnnotations
 
 from ..security.action_summarizer import summarize_action
 from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
-from ..security.audit import build_io_metrics
+from ..security.audit import async_build_io_metrics
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
 from .common import ToolDeps
@@ -165,6 +165,7 @@ async def confirm_pending_action(
     try:
         result = await popped.action()
     except ToolError as exc:
+        detail = await async_build_io_metrics(popped.arguments, str(exc))
         deps.audit.tool_call(
             tool=popped.tool,
             ok=False,
@@ -176,10 +177,11 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
-            detail=build_io_metrics(popped.arguments, str(exc)),
+            detail=detail,
         )
         raise
     except SecurityError as exc:
+        detail = await async_build_io_metrics(popped.arguments, str(exc))
         deps.audit.tool_call(
             tool=popped.tool,
             ok=False,
@@ -191,12 +193,13 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
-            detail=build_io_metrics(popped.arguments, str(exc)),
+            detail=detail,
         )
         raise ToolError(str(exc)) from exc
     except Exception as exc:
         logger.exception("确认执行工具 %s 失败", popped.tool)
         message = "工具执行失败: " + type(exc).__name__ + ": " + str(exc)
+        detail = await async_build_io_metrics(popped.arguments, message)
         deps.audit.tool_call(
             tool=popped.tool,
             ok=False,
@@ -208,10 +211,11 @@ async def confirm_pending_action(
             approval="approved_in_chat",
             action_category=popped.action_category or None,
             action_summary=popped.action_summary or None,
-            detail=build_io_metrics(popped.arguments, message),
+            detail=detail,
         )
         raise ToolError(message) from exc
 
+    detail = await async_build_io_metrics(popped.arguments, result)
     deps.audit.tool_call(
         tool=popped.tool,
         ok=True,
@@ -222,7 +226,7 @@ async def confirm_pending_action(
         approval="approved_in_chat",
         action_category=popped.action_category or None,
         action_summary=popped.action_summary or None,
-        detail=build_io_metrics(popped.arguments, result),
+        detail=detail,
     )
     return result
 
