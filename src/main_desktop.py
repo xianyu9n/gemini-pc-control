@@ -41,6 +41,9 @@ logger = logging.getLogger("src.desktop")
 LOG_FILENAME = "desktop.log"
 WINDOW_TITLE = "Gemini PC Control"
 HEADLESS_STOP_FILENAME = "headless.stop"
+# 公网隧道自检：每 30 秒看一眼 Funnel 是否还在，掉了就自动重开（重试退避到 300 秒）。
+TUNNEL_WATCH_INTERVAL_SECONDS = 30.0
+TUNNEL_WATCH_RETRY_MAX_SECONDS = 300.0
 
 
 def headless_stop_file(settings: Settings) -> Path:
@@ -252,6 +255,7 @@ class DesktopRuntime:
             )
             await self.server.start()
 
+        tunnel_watcher: asyncio.Task[None] | None = None
         if self.start_tunnel and self.settings.tunnel_provider != "none":
             try:
                 await asyncio.wait_for(self.tunnel.start(), timeout=180)
@@ -259,6 +263,7 @@ class DesktopRuntime:
                     await self.supervisor.sync_tunnel_status(self.store.tunnel_status)
             except Exception:  # noqa: BLE001 - a tunnel failure must not kill the window
                 logger.exception("公网隧道启动失败，仍以本地模式运行")
+            tunnel_watcher = asyncio.create_task(self._watch_tunnel())
         logger.info("MCP 地址: %s", self.settings.mcp_url)
         if self.auto_stop_seconds > 0:
             logger.info("联调模式：%.0f 秒后自动停止", self.auto_stop_seconds)
@@ -279,6 +284,12 @@ class DesktopRuntime:
                     await stop_watcher
                 except asyncio.CancelledError:
                     pass
+            if tunnel_watcher is not None:
+                tunnel_watcher.cancel()
+                try:
+                    await tunnel_watcher
+                except asyncio.CancelledError:
+                    pass
             if self.stop_file is not None:
                 try:
                     self.stop_file.unlink(missing_ok=True)
@@ -293,6 +304,52 @@ class DesktopRuntime:
                 self.stop_event.set()
                 return
             await asyncio.sleep(interval)
+
+    async def _watch_tunnel(self, interval: float = TUNNEL_WATCH_INTERVAL_SECONDS) -> None:
+        """Keep the public tunnel up: re-check it periodically and re-open it if it dropped.
+
+        Tailscale Funnel config can disappear while the daemon keeps running
+        (``tailscale serve reset`` / the admin console turning Funnel off); without
+        this check the app keeps reporting a stale "online" while Gemini can no
+        longer reach /mcp.  A manual stop from the panel disables auto-recover
+        until the tunnel is started again.
+        """
+        logger.info("隧道看门狗已启动（每 %.0f 秒自检一次）", interval)
+        delay = interval
+        while self.stop_event is not None and not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if not self.tunnel.auto_recover:
+                delay = interval
+                continue
+            try:
+                state = await self.tunnel.refresh()
+            except Exception:  # noqa: BLE001 - keep watching even if one check fails
+                logger.exception("隧道健康检查失败")
+                state = self.tunnel.snapshot()
+            if state.get("status") == "online":
+                delay = interval
+                continue
+            logger.warning("公网隧道离线（%s），尝试自动重开", state.get("message") or state.get("status"))
+            try:
+                state = await self.tunnel.start()
+            except Exception:  # noqa: BLE001
+                logger.exception("自动重开隧道失败")
+                state = self.tunnel.snapshot()
+            if self.supervisor is not None:
+                try:
+                    await self.supervisor.sync_tunnel_status(self.store.tunnel_status)
+                except Exception:  # noqa: BLE001
+                    logger.exception("同步隧道状态到 Worker 失败")
+            if state.get("status") == "online":
+                logger.info("公网隧道已自动重开: %s", state.get("public_url"))
+                delay = interval
+            else:
+                delay = min(max(delay * 2, interval), TUNNEL_WATCH_RETRY_MAX_SECONDS)
+                logger.warning("隧道自动重开未成功，%s 秒后重试: %s", delay, state.get("message") or state.get("status"))
 
     async def shutdown(self) -> None:
         if self.service is not None:

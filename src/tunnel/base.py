@@ -133,23 +133,34 @@ class TunnelController:
         self.provider = provider
         self.store = store
         self._lock = asyncio.Lock()
+        self._auto_recover = True
         store.set_tunnel_status("online" if provider.state.status == "online" else "offline")
 
     @property
     def name(self) -> str:
         return self.provider.name
 
+    @property
+    def auto_recover(self) -> bool:
+        """Whether the periodic watchdog may re-open the tunnel after it dropped.
+
+        A manual stop (``stop()``) turns this off; ``start()`` turns it back on.
+        """
+        return self._auto_recover
+
     def snapshot(self) -> dict[str, Any]:
         return self.provider.state.model_dump()
 
     async def start(self) -> dict[str, Any]:
         async with self._lock:
+            self._auto_recover = True
             state = await self.provider.start()
             self.store.set_tunnel_status("online" if state.status == "online" else "offline")
             return state.model_dump()
 
     async def stop(self) -> dict[str, Any]:
         async with self._lock:
+            self._auto_recover = False
             state = await self.provider.stop()
             self.store.set_tunnel_status("offline")
             return state.model_dump()

@@ -250,6 +250,75 @@ async def test_tunnel_control_api(desktop: DesktopEnv) -> None:
     assert desktop.store.tunnel_status == "offline"
 
 
+async def test_tunnel_watchdog_reopens_after_drop(settings: Settings, store: StateStore) -> None:
+    """Funnel 配置被外部清掉（tailscale funnel status -> No serve config）时，看门狗要自动重开并同步状态。"""
+    from src import main_desktop
+
+    class FlakyTunnel(TunnelProvider):
+        name = "flaky"
+
+        def __init__(self, settings: Settings) -> None:
+            super().__init__(settings)
+            self.online = True
+            self.start_calls = 0
+
+        async def start(self) -> TunnelState:
+            self.start_calls += 1
+            self.online = True
+            return self._set("online", "reopened")
+
+        async def stop(self) -> TunnelState:
+            self.online = False
+            return self._set("offline", "stopped")
+
+        async def refresh(self) -> TunnelState:
+            if self.online:
+                return self._set("online", "still online")
+            return self._set("offline", "funnel gone")
+
+    class FakeSupervisor:
+        def __init__(self) -> None:
+            self.synced: list[str] = []
+
+        async def sync_tunnel_status(self, status: str) -> None:
+            self.synced.append(status)
+
+    async def wait_for(predicate, timeout: float = 2.0) -> bool:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if predicate():
+                return True
+            await asyncio.sleep(0.02)
+        return predicate()
+
+    provider = FlakyTunnel(settings)
+    controller = TunnelController(provider, store)
+    supervisor = FakeSupervisor()
+    runtime = main_desktop.DesktopRuntime.__new__(main_desktop.DesktopRuntime)
+    runtime.settings = settings
+    runtime.store = store
+    runtime.tunnel = controller
+    runtime.supervisor = supervisor
+    runtime.stop_event = asyncio.Event()
+
+    task = asyncio.create_task(runtime._watch_tunnel(interval=0.05))
+    try:
+        await asyncio.sleep(0.12)
+        assert provider.start_calls == 0  # 在线时不重开
+
+        provider.online = False  # Funnel 掉了
+        assert await wait_for(lambda: provider.start_calls == 1 and store.tunnel_status == "online")
+        assert supervisor.synced and supervisor.synced[-1] == "online"
+
+        await controller.stop()  # 面板手动关闭后，看门狗不能把它重新打开
+        await asyncio.sleep(0.15)
+        assert provider.start_calls == 1
+        assert store.tunnel_status == "offline"
+    finally:
+        runtime.stop_event.set()
+        await asyncio.wait_for(task, 2)
+
+
 async def test_focus_endpoint_invokes_callback(desktop: DesktopEnv) -> None:
     response = await desktop.admin.post("/api/focus")
     assert response.status_code == 200
