@@ -250,8 +250,8 @@ async def test_write_read_edit_and_overwrite_guard(mcp: McpEnv) -> None:
     assert read["isError"] is False
     payload = json.loads(text_of(read))
     assert payload["total_lines"] == 2
-    assert "1 | alpha" in payload["content"]
-    assert "2 | beta" in payload["content"]
+    assert "1|alpha" in payload["content"]
+    assert "2|beta" in payload["content"]
 
     edited = await call_tool(mcp, "edit_file", {"path": str(target), "old_text": "beta", "new_text": "BETA"})
     assert edited["isError"] is False
@@ -273,9 +273,112 @@ async def test_search_files_and_skip_binary(mcp: McpEnv) -> None:
     (root / "src" / "blob.bin").write_bytes(b"\x00needle\x00")
     result = await call_tool(mcp, "search_files", {"query": "needle", "path": str(root)})
     payload = json.loads(text_of(result))
+    assert payload["root"] == str(root.resolve())
     assert payload["count"] == 1
-    assert payload["matches"][0]["line"] == 1
-    assert "needle" in payload["matches"][0]["snippet"]
+    assert payload["truncated"] is False
+    assert payload["scanned_files"] == 1
+    match = payload["matches"][0]
+    assert "path" not in match
+    assert match["relative"] == "src/a.py"
+    assert match["line"] == 1
+    assert "needle" in match["snippet"]
+
+
+async def test_read_file_streamed_slice_and_edge_cases(mcp: McpEnv, monkeypatch) -> None:
+    from src.mcp_server import tools_fs
+
+    # 1. Multi-chunk file (> 256 KiB): verify only the requested slice is decoded and total_lines is exact
+    big_file = mcp.workspace / "streamed_big.txt"
+    total_lines = 6000
+    line_template = "line_{idx:05d}_" + ("x" * 40)
+    big_file.write_text(
+        "\n".join(line_template.format(idx=i) for i in range(1, total_lines + 1)) + "\n",
+        encoding="utf-8",
+    )
+    decoded_sizes: list[int] = []
+    real_decode = tools_fs._decode_text
+
+    def spy_decode(raw: bytes, encodings: tuple[str, ...] = ("utf-8-sig", "utf-8", "gbk")) -> str:
+        decoded_sizes.append(len(raw))
+        return real_decode(raw, encodings)
+
+    monkeypatch.setattr(tools_fs, "_decode_text", spy_decode)
+
+    early = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 1, "end_line": 5})))
+    assert early["start_line"] == 1
+    assert early["end_line"] == 5
+    assert early["total_lines"] == total_lines
+    assert early["bytes"] == big_file.stat().st_size
+    assert early["truncated"] is False
+    assert early["content"].splitlines()[0].startswith("1|line_00001_")
+    assert early["content"].splitlines()[-1].startswith("5|line_00005_")
+    assert decoded_sizes[-1] < 1024
+
+    mid = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 3000, "end_line": 3002})))
+    assert mid["start_line"] == 3000
+    assert mid["end_line"] == 3002
+    assert mid["total_lines"] == total_lines
+    assert mid["content"].splitlines() == [
+        f"3000|{line_template.format(idx=3000)}",
+        f"3001|{line_template.format(idx=3001)}",
+        f"3002|{line_template.format(idx=3002)}",
+    ]
+    assert decoded_sizes[-1] < 1024
+
+    tail = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 5999, "end_line": 6050})))
+    assert tail["start_line"] == 5999
+    assert tail["end_line"] == 6000
+    assert tail["total_lines"] == total_lines
+    assert len(tail["content"].splitlines()) == 2
+    assert tail["content"].splitlines()[-1].startswith("6000|line_06000_")
+
+    # 2. Cross-chunk CRLF boundary (\r at chunk boundary, \n at start of next chunk)
+    crlf_file = mcp.workspace / "crlf_boundary.txt"
+    chunk_sz = tools_fs._READ_CHUNK_BYTES
+    first_line = "A" * (chunk_sz - 1)
+    crlf_file.write_bytes(first_line.encode("utf-8") + b"\r\nsecond\r\nthird")
+    crlf_res = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(crlf_file), "start_line": 2, "end_line": 3})))
+    assert crlf_res["total_lines"] == 3
+    assert crlf_res["content"] == "2|second\n3|third"
+
+    # 3. UTF-8 BOM & GBK fallback & unsupported encoding
+    bom_file = mcp.workspace / "bom.txt"
+    bom_file.write_bytes(b"\xef\xbb\xbfhello\nworld\n")
+    bom_res = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(bom_file), "start_line": 1, "end_line": 2})))
+    assert bom_res["content"] == "1|hello\n2|world"
+    assert bom_res["total_lines"] == 2
+
+    gbk_file = mcp.workspace / "gbk.txt"
+    gbk_file.write_bytes("你好\n世界\n".encode("gbk"))
+    gbk_res = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(gbk_file), "start_line": 1, "end_line": 2})))
+    assert gbk_res["content"] == "1|你好\n2|世界"
+    assert gbk_res["total_lines"] == 2
+
+    bad_enc = mcp.workspace / "bad_enc.txt"
+    bad_enc.write_bytes(b"\x80\xff\xfe\n")
+    bad_enc_res = await call_tool(mcp, "read_file", {"path": str(bad_enc), "start_line": 1, "end_line": 1})
+    assert bad_enc_res["isError"] is True
+    assert "UTF-8/GBK" in text_of(bad_enc_res)
+
+    # 4. NUL byte after end_line but still within first 1 MiB must still be rejected as binary
+    late_nul = mcp.workspace / "late_nul.bin"
+    late_nul.write_bytes(b"line1\nline2\n" + (b"x" * 100_000) + b"\x00tail\n")
+    late_nul_res = await call_tool(mcp, "read_file", {"path": str(late_nul), "start_line": 1, "end_line": 1})
+    assert late_nul_res["isError"] is True
+    assert "NUL" in text_of(late_nul_res)
+
+    # 5. Error cases: out-of-range start_line, invalid end_line, exceeding MAX_READ_LINES
+    oob = await call_tool(mcp, "read_file", {"path": str(bom_file), "start_line": 5, "end_line": 10})
+    assert oob["isError"] is True
+    assert "超出文件总行数 2" in text_of(oob)
+
+    bad_range = await call_tool(mcp, "read_file", {"path": str(bom_file), "start_line": 2, "end_line": 1})
+    assert bad_range["isError"] is True
+    assert "end_line 必须大于等于 start_line" in text_of(bad_range)
+
+    too_many = await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 1, "end_line": 2500})
+    assert too_many["isError"] is True
+    assert "单次最多读取 2000 行" in text_of(too_many)
 
 
 async def test_search_files_case_insensitive_literal_and_truncation(mcp: McpEnv) -> None:

@@ -43,6 +43,8 @@ MAX_SEARCH_FILES = 5000
 MAX_SEARCH_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_SEARCH_SECONDS = 10.0
 DEFAULT_TAIL_CHARS = 200
+_READ_CHUNK_BYTES = 64 * 1024
+_NUL_CHECK_BYTES = 1024 * 1024
 
 _is_reparse_or_symlink = is_reparse_or_symlink
 
@@ -177,13 +179,141 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
     }
 
 
-def _decode_text(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "gbk"):
+def _decode_text(raw: bytes, encodings: tuple[str, ...] = ("utf-8-sig", "utf-8", "gbk")) -> str:
+    for encoding in encodings:
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
             continue
     raise ToolError("文件不是可识别的文本编码（UTF-8/GBK），请改用 read_binary_file")
+
+
+def _count_chunk_line_breaks(chunk: bytes, prev_ended_cr: bool) -> tuple[int, bool]:
+    if not chunk:
+        return 0, prev_ended_cr
+    breaks = chunk.count(b"\n")
+    if b"\r" in chunk:
+        breaks += chunk.count(b"\r") - chunk.count(b"\r\n")
+    if prev_ended_cr and chunk[0] == 0x0A:
+        breaks -= 1
+    return breaks, chunk[-1] == 0x0D
+
+
+def _next_line_break_end(chunk: bytes, pos: int, has_cr: bool) -> int:
+    """Return index immediately after the next line break at/after pos, or -1 if none."""
+    if not has_cr:
+        idx = chunk.find(b"\n", pos)
+        return -1 if idx == -1 else idx + 1
+    idx_n = chunk.find(b"\n", pos)
+    idx_r = chunk.find(b"\r", pos)
+    if idx_r != -1 and (idx_n == -1 or idx_r < idx_n):
+        if idx_r + 1 < len(chunk) and chunk[idx_r + 1] == 0x0A:
+            return idx_r + 2
+        return idx_r + 1
+    return -1 if idx_n == -1 else idx_n + 1
+
+
+def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[list[str], int]:
+    """Stream raw bytes to check NULs in the first 1 MiB, decode only start_line..end_line, and count total lines."""
+    bytes_seen = 0
+    line_breaks_seen = 0
+    prev_ended_cr = False
+    last_byte: int | None = None
+    slice_chunks: list[bytes] = []
+    collecting = start_line == 1
+    done_collecting = False
+
+    with target.open("rb") as handle:
+        while True:
+            chunk = handle.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if bytes_seen < _NUL_CHECK_BYTES:
+                if b"\x00" in chunk[: _NUL_CHECK_BYTES - bytes_seen]:
+                    raise ToolError("检测到 NUL 字节，文件是二进制格式，请改用 read_binary_file")
+            bytes_seen += len(chunk)
+            last_byte = chunk[-1]
+
+            if done_collecting:
+                chunk_breaks, prev_ended_cr = _count_chunk_line_breaks(chunk, prev_ended_cr)
+                line_breaks_seen += chunk_breaks
+                continue
+
+            if not collecting:
+                chunk_breaks, next_ended_cr = _count_chunk_line_breaks(chunk, prev_ended_cr)
+                if line_breaks_seen + chunk_breaks < start_line - 1:
+                    line_breaks_seen += chunk_breaks
+                    prev_ended_cr = next_ended_cr
+                    continue
+
+            has_cr = b"\r" in chunk
+            chunk_len = len(chunk)
+            pos = 1 if (prev_ended_cr and chunk[0] == 0x0A) else 0
+
+            while not collecting and pos < chunk_len:
+                next_pos = _next_line_break_end(chunk, pos, has_cr)
+                if next_pos == -1:
+                    pos = chunk_len
+                    break
+                line_breaks_seen += 1
+                pos = next_pos
+                if line_breaks_seen == start_line - 1:
+                    collecting = True
+
+            if not collecting:
+                prev_ended_cr = chunk[-1] == 0x0D
+                continue
+
+            slice_start = pos
+            while pos < chunk_len and line_breaks_seen < end_line:
+                next_pos = _next_line_break_end(chunk, pos, has_cr)
+                if next_pos == -1:
+                    pos = chunk_len
+                    break
+                line_breaks_seen += 1
+                pos = next_pos
+
+            if pos > slice_start:
+                slice_chunks.append(chunk[slice_start:pos])
+
+            if line_breaks_seen == end_line:
+                done_collecting = True
+                collecting = False
+                if pos < chunk_len:
+                    rem_breaks, prev_ended_cr = _count_chunk_line_breaks(chunk[pos:], False)
+                    line_breaks_seen += rem_breaks
+                else:
+                    prev_ended_cr = chunk[-1] == 0x0D
+            else:
+                prev_ended_cr = chunk[-1] == 0x0D
+
+    if last_byte is None:
+        total = 0
+    elif last_byte in (0x0A, 0x0D):
+        total = line_breaks_seen
+    else:
+        total = line_breaks_seen + 1
+
+    slice_bytes = b"".join(slice_chunks)
+    if total == 1 and bytes_seen == 3 and slice_bytes == b"\xef\xbb\xbf":
+        total = 0
+        slice_bytes = b""
+
+    if start_line > total:
+        raise ToolError("起始行 " + str(start_line) + " 超出文件总行数 " + str(total))
+
+    if slice_bytes.endswith(b"\r\n"):
+        slice_bytes = slice_bytes[:-2]
+    elif slice_bytes.endswith((b"\n", b"\r")):
+        slice_bytes = slice_bytes[:-1]
+
+    encodings = ("utf-8-sig", "utf-8", "gbk") if start_line == 1 else ("utf-8", "gbk")
+    slice_text = _decode_text(slice_bytes, encodings)
+    if "\r" in slice_text:
+        slice_lines = slice_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    else:
+        slice_lines = slice_text.split("\n")
+    return slice_lines, total
 
 
 def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
@@ -195,27 +325,20 @@ def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 20
     size = target.stat().st_size
     if size > MAX_READ_BYTES:
         raise ToolError("文件过大（" + str(size) + " 字节），请改用 read_binary_file 分片读取")
-    raw = target.read_bytes()
-    if b"\x00" in raw[:1_000_000]:
-        raise ToolError("检测到 NUL 字节，文件是二进制格式，请改用 read_binary_file")
-    text = _decode_text(raw)
-    lines = text.splitlines()
-    total = len(lines)
     start_line = max(1, int(start_line))
     end_line = int(end_line)
-    if start_line > total:
-        raise ToolError("起始行 " + str(start_line) + " 超出文件总行数 " + str(total))
     if end_line < start_line:
         raise ToolError("end_line 必须大于等于 start_line")
     if end_line - start_line + 1 > MAX_READ_LINES:
         raise ToolError("单次最多读取 " + str(MAX_READ_LINES) + " 行，请缩小范围")
+    slice_lines, total = _read_sliced_lines(target, start_line, end_line)
     end_line = min(end_line, total)
     out_lines: list[str] = []
     char_budget = MAX_READ_OUTPUT_CHARS
     truncated = False
     actual_end = start_line - 1
     for number in range(start_line, end_line + 1):
-        formatted = f"{number:>6} | {lines[number - 1]}"
+        formatted = f"{number}|{slice_lines[number - start_line]}"
         if len(formatted) > char_budget and out_lines:
             truncated = True
             break
@@ -435,6 +558,7 @@ def search_files(
                     and prefilter_pattern.search(text) is None
                 ):
                     continue
+                relative: str | None = None
                 for number, line in enumerate(text.splitlines(), 1):
                     matched = (
                         needle_lower in line.lower()
@@ -445,9 +569,10 @@ def search_files(
                         snippet = line.strip()
                         if len(snippet) > DEFAULT_TAIL_CHARS:
                             snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
+                        if relative is None:
+                            relative = os.path.relpath(file_path, root).replace(os.sep, "/")
                         matches.append({
-                            "path": str(file_path),
-                            "relative": os.path.relpath(file_path, root).replace(os.sep, "/"),
+                            "relative": relative,
                             "line": number,
                             "snippet": snippet,
                         })
