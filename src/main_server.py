@@ -425,7 +425,7 @@ button:hover {{ background:#0891b2; }}
 </html>"""
     headers = {
         "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "same-origin",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": (
@@ -503,7 +503,7 @@ async def _ui(request: Request) -> Response:
     html = template.replace("<script>", f'<script nonce="{nonce}">', 1)
     return HTMLResponse(html, headers={
         "Cache-Control": "no-store",
-        "Referrer-Policy": "no-referrer",
+        "Referrer-Policy": "same-origin",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": (

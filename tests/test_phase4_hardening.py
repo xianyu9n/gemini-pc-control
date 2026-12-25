@@ -79,7 +79,7 @@ async def test_unauthenticated_ui_never_mints_admin_cookie(settings: Settings, s
         assert "admin_token" not in client.cookies
         assert "set-cookie" not in r_ui.headers
         assert r_ui.headers.get("cache-control") == "no-store"
-        assert r_ui.headers.get("referrer-policy") == "no-referrer"
+        assert r_ui.headers.get("referrer-policy") == "same-origin"
         assert 'action="/api/session"' in r_ui.text
 
         assert (await client.get("/api/state")).status_code == 401
@@ -103,7 +103,7 @@ async def test_ui_bootstrap_single_use_and_expiry(settings: Settings, store: Sta
             assert bad.status_code == 401
             assert "admin_token" not in bad.cookies
             assert bad.headers.get("cache-control") == "no-store"
-            assert bad.headers.get("referrer-policy") == "no-referrer"
+            assert bad.headers.get("referrer-policy") == "same-origin"
 
         # Valid code exchanges once for HttpOnly SameSite=Strict admin_token cookie
         ok = await client.get(f"/ui/bootstrap?code={code}", follow_redirects=False)
@@ -120,6 +120,7 @@ async def test_ui_bootstrap_single_use_and_expiry(settings: Settings, store: Sta
         # Authenticated session can now view /ui and query /api/state
         ui_resp = await client.get("/ui")
         assert ui_resp.status_code == 200
+        assert ui_resp.headers.get("referrer-policy") == "same-origin"
         assert "set-cookie" not in ui_resp.headers
         assert (await client.get("/api/state")).status_code == 200
 
@@ -145,9 +146,20 @@ async def test_api_session_login_with_password_and_admin_token(settings: Setting
         assert bad_form.status_code == 401
         assert "admin_token" not in client.cookies
 
-        # Form login with OWNER_APPROVAL_PASSWORD succeeds and redirects to /ui
+        # Origin: null (e.g. sandboxed iframe or no-referrer form POST) must stay rejected
+        null_origin = await client.post(
+            "/api/session",
+            headers={"Origin": "null"},
+            data={"password": settings.approval_password},
+            follow_redirects=False,
+        )
+        assert null_origin.status_code == 403
+        assert "admin_token" not in client.cookies
+
+        # Form login with same-origin header and OWNER_APPROVAL_PASSWORD succeeds and redirects to /ui
         ok_form = await client.post(
             "/api/session",
+            headers={"Origin": base_url},
             data={"password": settings.approval_password},
             follow_redirects=False,
         )
