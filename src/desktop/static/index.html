@@ -13,13 +13,14 @@ header { display:flex; align-items:center; gap:14px; margin-bottom:16px; flex-wr
 .logo { width:42px; height:42px; border-radius:12px; border:1px solid #1f3b35; background:linear-gradient(135deg,#123b2f,#0b1220); display:grid; place-items:center; color:#5eead4; font-family:Consolas,monospace; font-weight:700; font-size:16px; }
 .title h1 { font-size:19px; margin:0; letter-spacing:.01em; }
 .title .sub { font-size:12px; color:var(--muted); margin-top:2px; }
-.head-actions { margin-left:auto; display:flex; gap:10px; align-items:center; }
+.head-actions { margin-left:auto; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
 .pill { padding:7px 13px; border-radius:999px; border:1px solid var(--line); font-size:12px; color:var(--muted); background:#0b1422; }
 .pill.ok { color:var(--ok); border-color:#14532d; background:#052e16; }
 .pill.bad { color:var(--bad); border-color:#7f1d1d; background:#2a0f0f; }
 .pill.warn { color:var(--warn); border-color:#78350f; background:#2a1a05; }
 button { cursor:pointer; border-radius:10px; border:1px solid var(--line); background:#16233a; color:var(--text); padding:9px 14px; font-size:13px; }
 button:hover { background:#1d2d49; }
+button:focus-visible, h2[tabindex="-1"]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 button.small { padding:5px 10px; font-size:12px; border-radius:8px; }
 button.danger { background:#7f1d1d; border-color:#991b1b; font-weight:700; }
 button.danger:hover { background:#991b1b; }
@@ -27,6 +28,8 @@ button.danger.armed { background:#2a0f0f; color:#fca5a5; border-color:#7f1d1d; }
 button.primary { background:#0e7490; border-color:#0e7490; color:#e0f2fe; }
 button.primary:hover { background:#0891b2; }
 button.ghost { background:transparent; }
+button.log-toggle[aria-expanded="true"] { color:#7dd3fc; border-color:#0284c7; background:#0c2238; }
+#btn-auto-refresh[aria-pressed="true"] { color:#fde68a; border-color:#b45309; background:#2a1a05; }
 button:disabled { opacity:.45; cursor:not-allowed; }
 main { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 16px 14px; min-width:0; }
@@ -119,7 +122,8 @@ td.right { text-align:right; }
     <div class="head-actions">
       <span id="pill-app" class="pill">连接中…</span>
       <span id="pill-tunnel" class="pill">隧道：未知</span>
-        <button id="btn-estop" class="danger">急停</button>
+      <button type="button" id="btn-auto-refresh" class="small" aria-pressed="false">暂停刷新</button>
+      <button type="button" id="btn-estop" class="danger">急停</button>
     </div>
   </header>
   <main>
@@ -194,12 +198,12 @@ td.right { text-align:right; }
     </section>
 
     <section class="card span2">
-      <h2><span class="dot"></span>后台任务 <span class="opt-note" id="task-running" style="margin-left:auto"></span></h2>
+      <h2 id="tasks-heading" tabindex="-1"><span class="dot"></span>后台任务 <span class="opt-note" id="task-running" style="margin-left:auto"></span></h2>
       <div id="task-list" class="list"><div class="empty">暂无后台任务</div></div>
     </section>
 
     <section class="card span2">
-      <h2><span class="dot"></span>活跃作用域租约与一键撤销快照</h2>
+      <h2 id="leases-heading" tabindex="-1"><span class="dot"></span>活跃作用域租约与一键撤销快照</h2>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
         <div>
           <div class="opt-note" style="margin-bottom:6px">生效中的免确认租约（急停可一键清空）</div>
@@ -356,8 +360,11 @@ td.right { text-align:right; }
   var inflight = {};
   var pollers = {};
   var visibilityTimer = null;
+  var clockTimer = null;
+  var autoRefreshPaused = false;
   var hasRunningTasks = false;
   var hasActiveLeases = false;
+  var expandedTaskLogs = new Set();
 
   function runGuarded(key, taskFn) {
     if (inflight[key]) return inflight[key];
@@ -381,7 +388,7 @@ td.right { text-align:right; }
 
     function schedule() {
       clear();
-      if (stopped || document.hidden) return;
+      if (stopped || document.hidden || autoRefreshPaused) return;
       var delay = getDelayMs();
       if (!(delay > 0)) return;
       timer = setTimeout(function () {
@@ -392,7 +399,7 @@ td.right { text-align:right; }
 
     function run(force) {
       clear();
-      if (stopped || (!force && document.hidden)) return Promise.resolve();
+      if (stopped || (!force && (document.hidden || autoRefreshPaused))) return Promise.resolve();
       return Promise.resolve(taskFn()).finally(function () {
         schedule();
       });
@@ -414,9 +421,192 @@ td.right { text-align:right; }
     });
   }
 
+  function stopClock() {
+    if (clockTimer !== null) {
+      clearTimeout(clockTimer);
+      clockTimer = null;
+    }
+  }
+
   function scheduleClock() {
+    stopClock();
+    if (autoRefreshPaused) return;
     if (!document.hidden) text('footer-clock', new Date().toLocaleTimeString());
-    setTimeout(scheduleClock, 1000);
+    clockTimer = setTimeout(scheduleClock, 1000);
+  }
+
+  function setAutoRefreshPaused(paused) {
+    autoRefreshPaused = Boolean(paused);
+    var btn = el('btn-auto-refresh');
+    if (btn) {
+      btn.setAttribute('aria-pressed', autoRefreshPaused ? 'true' : 'false');
+      btn.textContent = autoRefreshPaused ? '恢复刷新' : '暂停刷新';
+    }
+    if (autoRefreshPaused) {
+      if (visibilityTimer !== null) {
+        clearTimeout(visibilityTimer);
+        visibilityTimer = null;
+      }
+      if (tokenStatsTimer !== null) {
+        clearTimeout(tokenStatsTimer);
+        tokenStatsTimer = null;
+      }
+      clearAllPollers();
+      stopClock();
+      toast('已暂停自动刷新');
+      return;
+    }
+    text('footer-clock', new Date().toLocaleTimeString());
+    scheduleClock();
+    if (!document.hidden) {
+      if (pollers.system) pollers.system.run(false);
+      if (pollers.tasks) pollers.tasks.run(false);
+      if (pollers.leases) pollers.leases.run(false);
+      if (pollers.undo) pollers.undo.run(false);
+      if (pollers.tunnel) pollers.tunnel.run(false);
+      if (!reloadUnsupported && pollers.reload) pollers.reload.run(false);
+      refreshAudit();
+      refreshTokenStats();
+    }
+    toast('已恢复自动刷新');
+  }
+
+  function toSafeDomId(value) {
+    return String(value == null ? '' : value).replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  function getPrimaryRowButton(row) {
+    if (!row) return null;
+    return row.querySelector('button[data-primary-action]:not(:disabled)') || row.querySelector('button:not(:disabled)');
+  }
+
+  function focusFallbackHeading(heading) {
+    if (!heading) return;
+    if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
+    heading.focus();
+  }
+
+  function reconcileKeyedList(container, items, options) {
+    var getKey = options.getKey;
+    var createRow = options.createRow;
+    var updateRow = options.updateRow;
+    var emptyText = options.emptyText;
+    var fallbackHeading = options.fallbackHeading;
+    var onRemove = options.onRemove;
+
+    var existingRows = [];
+    var existingByKey = Object.create(null);
+    Array.prototype.slice.call(container.children).forEach(function (child) {
+      var key = child.dataset && child.dataset.rowKey;
+      if (key) {
+        existingRows.push(child);
+        existingByKey[key] = child;
+      }
+    });
+
+    var nextKeys = items.map(function (item) { return String(getKey(item)); });
+    var nextKeySet = Object.create(null);
+    nextKeys.forEach(function (key) { nextKeySet[key] = true; });
+
+    var activeEl = document.activeElement;
+    var removedFocusedIndex = -1;
+    if (activeEl && container.contains(activeEl)) {
+      for (var r = 0; r < existingRows.length; r++) {
+        if (existingRows[r].contains(activeEl)) {
+          if (!nextKeySet[existingRows[r].dataset.rowKey]) {
+            removedFocusedIndex = r;
+          }
+          break;
+        }
+      }
+    }
+
+    var focusTarget = null;
+    if (removedFocusedIndex >= 0) {
+      for (var nextIdx = removedFocusedIndex + 1; nextIdx < existingRows.length; nextIdx++) {
+        var nextKey = existingRows[nextIdx].dataset.rowKey;
+        if (nextKeySet[nextKey]) {
+          var nextBtn = getPrimaryRowButton(existingRows[nextIdx]);
+          if (nextBtn) {
+            focusTarget = nextBtn;
+            break;
+          }
+        }
+      }
+      if (!focusTarget) {
+        for (var prevIdx = removedFocusedIndex - 1; prevIdx >= 0; prevIdx--) {
+          var prevKey = existingRows[prevIdx].dataset.rowKey;
+          if (nextKeySet[prevKey]) {
+            var prevBtn = getPrimaryRowButton(existingRows[prevIdx]);
+            if (prevBtn) {
+              focusTarget = prevBtn;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    existingRows.forEach(function (row) {
+      var key = row.dataset.rowKey;
+      if (!nextKeySet[key]) {
+        if (onRemove) onRemove(key);
+        container.removeChild(row);
+      }
+    });
+
+    if (!items.length) {
+      Array.prototype.slice.call(container.children).forEach(function (child) {
+        if (!child.classList.contains('empty')) container.removeChild(child);
+      });
+      var emptyNode = container.querySelector('.empty');
+      if (!emptyNode) {
+        emptyNode = document.createElement('div');
+        emptyNode.className = 'empty';
+        container.appendChild(emptyNode);
+      }
+      if (emptyNode.textContent !== emptyText) emptyNode.textContent = emptyText;
+      if (removedFocusedIndex >= 0) focusFallbackHeading(fallbackHeading);
+      return;
+    }
+
+    Array.prototype.slice.call(container.children).forEach(function (child) {
+      if (!(child.dataset && child.dataset.rowKey)) container.removeChild(child);
+    });
+
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var key = nextKeys[i];
+      var row = existingByKey[key];
+      if (!row) {
+        row = createRow(item, key);
+        row.dataset.rowKey = key;
+      }
+      updateRow(row, item, key);
+      if (container.children[i] !== row) {
+        container.insertBefore(row, container.children[i] || null);
+      }
+    }
+
+    if (removedFocusedIndex >= 0) {
+      if (focusTarget && container.contains(focusTarget) && !focusTarget.disabled) {
+        focusTarget.focus();
+      } else {
+        var anyBtn = null;
+        for (var j = 0; j < container.children.length; j++) {
+          anyBtn = getPrimaryRowButton(container.children[j]);
+          if (anyBtn) break;
+        }
+        if (anyBtn) anyBtn.focus();
+        else focusFallbackHeading(fallbackHeading);
+      }
+    }
+  }
+
+  function setTaskLogDisclosure(viewBtn, tailEl, expanded) {
+    var isOpen = Boolean(expanded);
+    viewBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    tailEl.style.display = isOpen ? 'block' : 'none';
   }
 
   function boot() {
@@ -449,10 +639,10 @@ td.right { text-align:right; }
         tokenStatsTimer = null;
       }
       clearAllPollers();
-      if (document.hidden) return;
+      if (document.hidden || autoRefreshPaused) return;
       visibilityTimer = setTimeout(function () {
         visibilityTimer = null;
-        if (document.hidden) return;
+        if (document.hidden || autoRefreshPaused) return;
         pollers.system.run(false);
         pollers.tasks.run(false);
         pollers.leases.run(false);
@@ -463,7 +653,7 @@ td.right { text-align:right; }
       }, VISIBILITY_DEBOUNCE_MS);
     });
     text('footer-clock', new Date().toLocaleTimeString());
-    setTimeout(scheduleClock, 1000);
+    clockTimer = setTimeout(scheduleClock, 1000);
   }
 
   function refreshState() {
@@ -606,6 +796,9 @@ td.right { text-align:right; }
         gemini_decision_timeout_ms: el('decision-timeout').valueAsNumber,
         gemini_decision_threshold: el('decision-threshold').valueAsNumber
       }, '本地复核参数已保存');
+    });
+    el('btn-auto-refresh').addEventListener('click', function () {
+      setAutoRefreshPaused(!autoRefreshPaused);
     });
     el('btn-estop').addEventListener('click', function () {
       var active = !(state.state && state.state.emergency_stop);
@@ -899,59 +1092,90 @@ td.right { text-align:right; }
         hasRunningTasks = Boolean(data && data.running > 0);
         text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
         var container = el('task-list');
-        container.textContent = '';
-        if (!data.tasks || !data.tasks.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无后台任务';
-          container.appendChild(empty);
-          return;
-        }
-        data.tasks.slice().reverse().forEach(function (task) {
-          var box = document.createElement('div');
-          box.className = 'task';
-          var line = document.createElement('div');
-          line.className = 'line';
-          var badge = document.createElement('span');
-          badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
-          badge.textContent = task.status;
-          var cmd = document.createElement('span');
-          cmd.className = 'cmd';
-          cmd.textContent = task.command;
-          cmd.title = task.command;
-          var meta = document.createElement('span');
-          meta.className = 'k';
-          meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
-          var view = document.createElement('button');
-          view.className = 'small ghost';
-          view.textContent = '日志';
-          var stop = document.createElement('button');
-          stop.className = 'small';
-          stop.textContent = '停止';
-          stop.disabled = task.status !== 'running';
-          stop.addEventListener('click', function () {
-            postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
-              toast('任务已停止');
-              refreshTasks();
-            }).catch(function (err) { toast(err.message); });
-          });
-          var tail = document.createElement('pre');
-          tail.style.display = 'none';
-          view.addEventListener('click', function () {
-            if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
-            fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
-              tail.textContent = detail.tail || '（暂无输出）';
-              tail.style.display = 'block';
-            }).catch(function (err) { toast(err.message); });
-          });
-          line.appendChild(badge);
-          line.appendChild(cmd);
-          line.appendChild(meta);
-          line.appendChild(view);
-          line.appendChild(stop);
-          box.appendChild(line);
-          box.appendChild(tail);
-          container.appendChild(box);
+        var tasks = (data.tasks || []).slice().reverse();
+        reconcileKeyedList(container, tasks, {
+          getKey: function (task) { return task.task_id; },
+          emptyText: '暂无后台任务',
+          fallbackHeading: el('tasks-heading'),
+          onRemove: function (taskId) { expandedTaskLogs.delete(taskId); },
+          createRow: function (task, taskId) {
+            var box = document.createElement('div');
+            box.className = 'task';
+            var line = document.createElement('div');
+            line.className = 'line';
+            var badge = document.createElement('span');
+            var cmd = document.createElement('span');
+            cmd.className = 'cmd';
+            var meta = document.createElement('span');
+            meta.className = 'k';
+            var view = document.createElement('button');
+            view.type = 'button';
+            view.className = 'small ghost log-toggle';
+            view.textContent = '日志';
+            var stop = document.createElement('button');
+            stop.type = 'button';
+            stop.className = 'small';
+            stop.textContent = '停止';
+            stop.dataset.primaryAction = 'true';
+            var tail = document.createElement('pre');
+            var logId = 'task-log-' + toSafeDomId(taskId);
+            tail.id = logId;
+            view.setAttribute('aria-controls', logId);
+            setTaskLogDisclosure(view, tail, expandedTaskLogs.has(taskId));
+
+            stop.addEventListener('click', function () {
+              var currentId = box.dataset.rowKey;
+              if (!currentId) return;
+              postJson(API + '/tasks/' + encodeURIComponent(currentId) + '/stop').then(function () {
+                toast('任务已停止');
+                refreshTasks();
+              }).catch(function (err) { toast(err.message); });
+            });
+            view.addEventListener('click', function () {
+              var currentId = box.dataset.rowKey;
+              if (!currentId) return;
+              if (expandedTaskLogs.has(currentId)) {
+                expandedTaskLogs.delete(currentId);
+                setTaskLogDisclosure(view, tail, false);
+                return;
+              }
+              expandedTaskLogs.add(currentId);
+              if (!tail.textContent) tail.textContent = '加载中…';
+              setTaskLogDisclosure(view, tail, true);
+              fetchJson(API + '/tasks/' + encodeURIComponent(currentId) + '?tail_lines=200').then(function (detail) {
+                tail.textContent = detail.tail || '（暂无输出）';
+                setTaskLogDisclosure(view, tail, expandedTaskLogs.has(currentId));
+              }).catch(function (err) { toast(err.message); });
+            });
+
+            line.appendChild(badge);
+            line.appendChild(cmd);
+            line.appendChild(meta);
+            line.appendChild(view);
+            line.appendChild(stop);
+            box.appendChild(line);
+            box.appendChild(tail);
+            box._refs = { badge: badge, cmd: cmd, meta: meta, view: view, stop: stop, tail: tail };
+            return box;
+          },
+          updateRow: function (box, task, taskId) {
+            var refs = box._refs;
+            var badgeClass = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
+            if (refs.badge.className !== badgeClass) refs.badge.className = badgeClass;
+            if (refs.badge.textContent !== task.status) refs.badge.textContent = task.status;
+            if (refs.cmd.textContent !== task.command) {
+              refs.cmd.textContent = task.command;
+              refs.cmd.title = task.command;
+            }
+            var metaText = task.shell + ' · ' + task.duration_sec + 's';
+            if (refs.meta.textContent !== metaText) refs.meta.textContent = metaText;
+            var shouldDisableStop = task.status !== 'running';
+            if (shouldDisableStop && document.activeElement === refs.stop) {
+              refs.view.focus();
+            }
+            refs.stop.disabled = shouldDisableStop;
+            setTaskLogDisclosure(refs.view, refs.tail, expandedTaskLogs.has(taskId));
+          }
         });
       }).catch(function () {}).finally(function () {
         if (pollers.tasks) pollers.tasks.schedule();
@@ -983,7 +1207,7 @@ td.right { text-align:right; }
   }
 
   function scheduleTokenStatsRefresh() {
-    if (document.hidden) return;
+    if (document.hidden || autoRefreshPaused) return;
     if (tokenStatsTimer !== null) {
       clearTimeout(tokenStatsTimer);
       tokenStatsTimer = null;
@@ -996,6 +1220,7 @@ td.right { text-align:right; }
 
   function refreshTokenStats(force) {
     if (!force && document.hidden) return Promise.resolve();
+    if (!force && autoRefreshPaused) return Promise.resolve();
     return runGuarded('token_stats', function () {
       return fetchJson(API + '/audit/stats?recent=40').then(function (data) {
         tokenStatsData = data;
@@ -1160,34 +1385,39 @@ td.right { text-align:right; }
     return runGuarded('leases', function () {
       return fetchJson(API + '/leases').then(function (data) {
         var container = el('lease-list');
-        container.textContent = '';
         var leases = data.leases || [];
         hasActiveLeases = leases.length > 0;
-        if (!leases.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无生效租约';
-          container.appendChild(empty);
-          return;
-        }
-        leases.forEach(function (lease) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
-          label.title = JSON.stringify(lease);
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.addEventListener('click', function () {
-            postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-              toast('已撤销租约');
-              refreshLeases();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
+        reconcileKeyedList(container, leases, {
+          getKey: function (lease) { return lease.lease_id; },
+          emptyText: '暂无生效租约',
+          fallbackHeading: el('leases-heading'),
+          createRow: function () {
+            var row = document.createElement('div');
+            row.className = 'ws-item';
+            var label = document.createElement('span');
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'small ghost';
+            btn.textContent = '撤销';
+            btn.dataset.primaryAction = 'true';
+            btn.addEventListener('click', function () {
+              var currentId = row.dataset.rowKey;
+              if (!currentId) return;
+              postJson(API + '/leases/' + encodeURIComponent(currentId) + '/revoke').then(function () {
+                toast('已撤销租约');
+                refreshLeases();
+              }).catch(function (err) { toast(err.message); });
+            });
+            row.appendChild(label);
+            row.appendChild(btn);
+            row._refs = { label: label, btn: btn };
+            return row;
+          },
+          updateRow: function (row, lease) {
+            var labelText = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
+            if (row._refs.label.textContent !== labelText) row._refs.label.textContent = labelText;
+            row._refs.label.title = JSON.stringify(lease);
+          }
         });
       }).catch(function () {}).finally(function () {
         if (pollers.leases) {
@@ -1202,34 +1432,43 @@ td.right { text-align:right; }
     return runGuarded('undo', function () {
       return fetchJson(API + '/undo').then(function (data) {
         var container = el('undo-list');
-        container.textContent = '';
         var entries = (data.entries || []).slice(0, 8);
-        if (!entries.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无快照记录';
-          container.appendChild(empty);
-          return;
-        }
-        entries.forEach(function (entry) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
-          label.title = entry.path;
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.disabled = Boolean(entry.restored);
-          btn.addEventListener('click', function () {
-            postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
-              toast('已回滚文件修改');
-              refreshUndo();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
+        reconcileKeyedList(container, entries, {
+          getKey: function (entry) { return entry.id; },
+          emptyText: '暂无快照记录',
+          fallbackHeading: el('leases-heading'),
+          createRow: function () {
+            var row = document.createElement('div');
+            row.className = 'ws-item';
+            var label = document.createElement('span');
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'small ghost';
+            btn.textContent = '撤销';
+            btn.dataset.primaryAction = 'true';
+            btn.addEventListener('click', function () {
+              var currentId = row.dataset.rowKey;
+              if (!currentId) return;
+              postJson(API + '/undo/' + encodeURIComponent(currentId)).then(function () {
+                toast('已回滚文件修改');
+                refreshUndo();
+              }).catch(function (err) { toast(err.message); });
+            });
+            row.appendChild(label);
+            row.appendChild(btn);
+            row._refs = { label: label, btn: btn };
+            return row;
+          },
+          updateRow: function (row, entry) {
+            var labelText = entry.path + (entry.restored ? '（已撤销）' : '');
+            if (row._refs.label.textContent !== labelText) row._refs.label.textContent = labelText;
+            if (row._refs.label.title !== entry.path) row._refs.label.title = entry.path;
+            var shouldDisable = Boolean(entry.restored);
+            if (shouldDisable && document.activeElement === row._refs.btn) {
+              focusFallbackHeading(el('leases-heading'));
+            }
+            row._refs.btn.disabled = shouldDisable;
+          }
         });
       }).catch(function () {});
     });
@@ -1246,12 +1485,13 @@ td.right { text-align:right; }
         return;
       }
       refreshState();
-      if (!reloadUnsupported) refreshReload();
+      if (!autoRefreshPaused && !reloadUnsupported) refreshReload();
     });
     source.addEventListener('state', function (event) {
       try { applyState(JSON.parse(event.data)); } catch (err) {}
     });
     source.addEventListener('audit', function (event) {
+      if (autoRefreshPaused) return;
       try {
         var entry = JSON.parse(event.data);
         var container = el('audit-list');
@@ -1262,6 +1502,7 @@ td.right { text-align:right; }
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {
+      if (autoRefreshPaused) return;
       try {
         var payload = JSON.parse(event.data);
         if (payload && payload.type === 'lease_updated' && !document.hidden) refreshLeases();

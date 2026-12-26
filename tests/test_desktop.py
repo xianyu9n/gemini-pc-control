@@ -146,6 +146,12 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "当前 TUNNEL_PROVIDER=none（本地模式）" in html
     assert "token-stats-card" in html
     assert "/audit/stats" in html
+    assert 'id="btn-auto-refresh"' in html
+    assert 'aria-pressed="false"' in html
+    assert "reconcileKeyedList" in html
+    assert "expandedTaskLogs" in html
+    assert "aria-expanded" in html
+    assert "aria-controls" in html
 
 
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
