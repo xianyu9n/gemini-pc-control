@@ -571,6 +571,8 @@ class WorkspaceBridge:
             "-c",
             "core.pager=cat",
             "-c",
+            "core.sshCommand=",
+            "-c",
             f"core.hooksPath={os.devnull}",
             "-c",
             "protocol.ext.allow=never",

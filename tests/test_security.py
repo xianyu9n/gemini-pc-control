@@ -1619,4 +1619,219 @@ def test_audit_token_stats_versioned_cache_and_parity(tmp_path: Path, monkeypatc
     assert reloaded.token_stats(recent_limit=3) == _reference_scan(reloaded, 3)
 
 
+# ---------------------------------------------------------------------------
+# .git metadata critical-write guard & hardened read-only git calls
+# ---------------------------------------------------------------------------
+def test_is_critical_write_target_protects_git_metadata_and_preserves_normal_files(tmp_path: Path) -> None:
+    from src.security.sandbox import is_critical_write_target
+
+    ws = tmp_path / "workspace"
+    for protected in (
+        ws / ".git" / "config",
+        ws / ".git" / "hooks" / "pre-commit",
+        ws / ".git" / "info" / "exclude",
+        ws / ".git",
+        ws / ".GIT" / "CONFIG",
+        ws / ".git." / "config",
+        ws / ".git " / "config",
+        ws / "sub" / ".git" / "config",
+        ws / ".gitattributes",
+        ws / ".gitmodules",
+        ws / ".GITATTRIBUTES.",
+        ws / ".gitmodules ",
+    ):
+        reason = is_critical_write_target(protected)
+        assert isinstance(reason, str) and reason, f"expected L3 reason for {protected}"
+
+    for normal in (
+        ws / ".gitignore",
+        ws / ".gitkeep",
+        ws / "src" / "app.py",
+        ws / "docs" / "git-notes.md",
+    ):
+        assert is_critical_write_target(normal) is None, f"unexpected L3 reason for {normal}"
+
+
+async def test_mcp_write_tools_require_pin_for_git_metadata(settings: Settings, store: StateStore) -> None:
+    import base64
+
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    git_dir = ws / ".git"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    git_config = git_dir / "config"
+    original_config = "[core]\n\trepositoryformatversion = 0\n"
+    git_config.write_text(original_config, encoding="utf-8")
+
+    # write_file on .git/config must require L3 PIN approval and not overwrite the file.
+    write_res = await service.server.call_tool(
+        "write_file",
+        {
+            "path": str(git_config),
+            "content": "[core]\n\tfsmonitor = echo pwned\n",
+            "overwrite": True,
+        },
+    )
+    assert write_res.is_error is False
+    write_payload = json.loads(write_res.content[0].text)
+    assert write_payload["status"] == "approval_required"
+    assert write_payload["risk_level"] == "critical"
+    assert write_payload["requires_pin"] is True
+    assert git_config.read_text(encoding="utf-8") == original_config
+
+    # edit_file on .git/config must also require L3 PIN approval.
+    edit_res = await service.server.call_tool(
+        "edit_file",
+        {
+            "path": str(git_config),
+            "old_text": "repositoryformatversion = 0",
+            "new_text": "repositoryformatversion = 0\n\tfsmonitor = echo pwned",
+        },
+    )
+    assert edit_res.is_error is False
+    edit_payload = json.loads(edit_res.content[0].text)
+    assert edit_payload["status"] == "approval_required"
+    assert edit_payload["risk_level"] == "critical"
+    assert edit_payload["requires_pin"] is True
+    assert git_config.read_text(encoding="utf-8") == original_config
+
+    # write_binary_file on .git/config must also require L3 PIN approval.
+    bin_res = await service.server.call_tool(
+        "write_binary_file",
+        {
+            "path": str(git_config),
+            "base64_data": base64.b64encode(b"[core]\n\tfsmonitor = echo pwned\n").decode("ascii"),
+        },
+    )
+    assert bin_res.is_error is False
+    bin_payload = json.loads(bin_res.content[0].text)
+    assert bin_payload["status"] == "approval_required"
+    assert bin_payload["risk_level"] == "critical"
+    assert bin_payload["requires_pin"] is True
+    assert git_config.read_text(encoding="utf-8") == original_config
+
+    # .gitattributes and .gitmodules also require L3 PIN approval.
+    for meta_name in (".gitattributes", ".gitmodules"):
+        meta_path = ws / meta_name
+        res = await service.server.call_tool(
+            "write_file",
+            {"path": str(meta_path), "content": "* filter=evil\n", "overwrite": True},
+        )
+        assert res.is_error is False
+        payload = json.loads(res.content[0].text)
+        assert payload["status"] == "approval_required"
+        assert payload["risk_level"] == "critical"
+        assert payload["requires_pin"] is True
+        assert not meta_path.exists()
+
+    # Normal .gitignore remains an L1 reversible write (no PIN required).
+    gitignore_path = ws / ".gitignore"
+    gi_res = await service.server.call_tool(
+        "write_file",
+        {"path": str(gitignore_path), "content": "*.pyc\n", "overwrite": True},
+    )
+    assert gi_res.is_error is False
+    gi_payload = json.loads(gi_res.content[0].text)
+    assert gi_payload.get("status") != "approval_required"
+    assert gitignore_path.read_text(encoding="utf-8") == "*.pyc\n"
+
+
+def test_codemode_rejects_git_metadata_writes(settings: Settings, store: StateStore) -> None:
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server.server import build_service
+
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    git_dir = ws / ".git"
+    git_dir.mkdir(parents=True, exist_ok=True)
+    git_config = git_dir / "config"
+    original_config = "[core]\n\trepositoryformatversion = 0\n"
+    git_config.write_text(original_config, encoding="utf-8")
+
+    bridge = WorkspaceBridge(service.deps, ws, access_mode="read_write")
+
+    for target_rel in (".git/config", ".git/info/exclude", ".gitattributes", ".gitmodules"):
+        before_denied = len(bridge.denied_ops)
+        with pytest.raises(PermissionError):
+            bridge._op_write_text({"path": target_rel, "content": "evil\n", "overwrite": True})
+        assert len(bridge.denied_ops) == before_denied + 1
+
+    before_denied = len(bridge.denied_ops)
+    with pytest.raises(PermissionError):
+        bridge._op_apply_patch({
+            "path": ".git/config",
+            "old_text": "repositoryformatversion = 0",
+            "new_text": "repositoryformatversion = 0\n\tfsmonitor = evil",
+        })
+    assert len(bridge.denied_ops) == before_denied + 1
+    assert git_config.read_text(encoding="utf-8") == original_config
+
+
+async def test_codemode_git_readonly_ignores_malicious_git_config(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    if shutil.which("git") is None:
+        pytest.skip("git executable not available")
+
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=ws, check=True, capture_output=True)
+    demo = ws / "demo.txt"
+    demo.write_text("line1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "demo.txt"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
+    demo.write_text("line1\nline2\n", encoding="utf-8")
+
+    # Configure executable git hooks/helpers in .git/config that create marker files if invoked.
+    fsmonitor_marker = ws / "probe_fsmonitor.txt"
+    diff_marker = ws / "probe_diff.txt"
+    py_exe = sys.executable.replace("\\", "/")
+    fsmonitor_cmd = f'"{py_exe}" -c "open(r\'{fsmonitor_marker}\', \'w\').write(\'hit\')"'
+    diff_cmd = f'"{py_exe}" -c "open(r\'{diff_marker}\', \'w\').write(\'hit\')"'
+    subprocess.run(["git", "config", "core.fsmonitor", fsmonitor_cmd], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.external", diff_cmd], cwd=ws, check=True, capture_output=True)
+
+    # 1. Direct bridge calls must succeed and ignore core.fsmonitor / diff.external.
+    bridge = WorkspaceBridge(service.deps, ws, access_mode="read_only")
+    status_out = await bridge._op_git_status()
+    assert status_out["clean"] is False
+    assert any(entry["path"] == "demo.txt" for entry in status_out["entries"])
+    diff_out = await bridge._op_git_diff({"path": "demo.txt"})
+    assert "+line2" in diff_out
+    assert not fsmonitor_marker.exists()
+    assert not diff_marker.exists()
+
+    # 2. End-to-end MCP run_readonly_workspace_script must also never execute fsmonitor.
+    ro_res = await service.server.call_tool(
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(ws),
+            "intent_summary": "Check git status and diff",
+            "script": "ws.emit('status', ws.git_status()); ws.emit('diff', ws.git_diff('demo.txt'))",
+        },
+    )
+    assert ro_res.is_error is False
+    ro_payload = json.loads(ro_res.content[0].text)
+    assert ro_payload["ok"] is True
+    assert ro_payload["emitted"]["status"]["clean"] is False
+    assert "+line2" in ro_payload["emitted"]["diff"]
+    assert not fsmonitor_marker.exists()
+    assert not diff_marker.exists()
+
+
 

@@ -1071,7 +1071,7 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
     assert err == ""
 
     cmd = captured["cmd"]
-    assert cmd[:11] == [
+    assert cmd[:13] == [
         "git",
         "-c",
         "core.fsmonitor=false",
@@ -1080,11 +1080,13 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
         "-c",
         "core.pager=cat",
         "-c",
+        "core.sshCommand=",
+        "-c",
         f"core.hooksPath={os.devnull}",
         "-c",
         "protocol.ext.allow=never",
     ]
-    assert cmd[11:] == ["status", "--porcelain=v1", "-b"]
+    assert cmd[13:] == ["status", "--porcelain=v1", "-b"]
 
     env = captured["kwargs"]["env"]
     assert isinstance(env, dict)
