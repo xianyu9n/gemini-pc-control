@@ -192,13 +192,16 @@ def _approval_body(ticket: ApprovalTicket, *, error: str | None = None) -> str:
         "任何陌生请求都应点「拒绝」——拒绝不会影响本机其它功能。</div>",
     ]
     if error:
-        parts.append('<div class="err">' + _esc(error) + "</div>")
+        parts.append('<div id="password-error" class="err" role="alert">' + _esc(error) + "</div>")
+    password_aria = (
+        ' aria-invalid="true" aria-describedby="password-error"' if error else ""
+    )
     parts.append(
         '<form method="POST" action="/approve">'
         '<input type="hidden" name="ticket" value="' + _esc(ticket.ticket) + '">'
         '<label for="password">主人审批密码（OWNER_APPROVAL_PASSWORD）</label>'
         '<input id="password" name="password" type="password" autocomplete="current-password" '
-        'autofocus required maxlength="128">'
+        'autofocus required maxlength="128"' + password_aria + ">"
         '<div class="actions">'
         '<button class="approve" type="submit" name="action" value="approve">批准授权</button>'
         '<button class="deny" type="submit" name="action" value="deny" formnovalidate>拒绝</button>'

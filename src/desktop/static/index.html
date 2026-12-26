@@ -108,6 +108,7 @@ td.right { text-align:right; }
 .modal .deny { background:#3f1d1d; border-color:#7f1d1d; color:#fecaca; }
 .toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); background:#0f2233; border:1px solid #24405c; color:#dbeafe; padding:10px 16px; border-radius:10px; font-size:12.5px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:60; }
 .toast.show { opacity:1; }
+.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 @media (max-width:860px) { main { grid-template-columns:1fr; } .card.span2 { grid-column:auto; } header .head-actions { margin-left:0; } }
 </style>
 </head>
@@ -119,7 +120,7 @@ td.right { text-align:right; }
     <div class="head-actions">
       <span id="pill-app" class="pill">连接中…</span>
       <span id="pill-tunnel" class="pill">隧道：未知</span>
-        <button id="btn-estop" class="danger">急停</button>
+        <button id="btn-estop" class="danger" aria-pressed="false">急停</button>
     </div>
   </header>
   <main>
@@ -290,6 +291,8 @@ td.right { text-align:right; }
 </div>
 
 <div id="toast" class="toast"></div>
+<div id="sr-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="sr-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
 
 <div id="reload-modal" class="overlay">
   <div class="modal">
@@ -319,12 +322,84 @@ td.right { text-align:right; }
   function el(id) { return document.getElementById(id); }
   function text(id, value) { var node = el(id); if (node) node.textContent = value == null ? '-' : String(value); }
   function setClass(id, cls) { var node = el(id); if (node) node.className = cls; }
-  function toast(message) {
+  var ANNOUNCE_DELAY_MS = 50;
+  var STATUS_THROTTLE_MS = 1500;
+  var announceTimers = { polite: null, assertive: null };
+  var statusChannels = {
+    app: { initialized: false, announcedKey: null, lastAnnouncedAt: 0, pendingTimer: null, pending: null },
+    tunnel: { initialized: false, announcedKey: null, lastAnnouncedAt: 0, pendingTimer: null, pending: null }
+  };
+
+  function announce(message, options) {
+    var textMsg = String(message == null ? '' : message).trim();
+    if (!textMsg) return;
+    var priority = (options && options.priority === 'assertive') ? 'assertive' : 'polite';
+    var node = el(priority === 'assertive' ? 'sr-assertive' : 'sr-polite');
+    if (!node) return;
+    if (announceTimers[priority] !== null) {
+      clearTimeout(announceTimers[priority]);
+      announceTimers[priority] = null;
+    }
+    node.textContent = '';
+    announceTimers[priority] = setTimeout(function () {
+      announceTimers[priority] = null;
+      node.textContent = textMsg;
+    }, ANNOUNCE_DELAY_MS);
+  }
+
+  function reportStatusTransition(channel, normalizedState, message, options) {
+    var ch = statusChannels[channel];
+    if (!ch) return;
+    var key = String(normalizedState == null ? '' : normalizedState);
+    if (!ch.initialized) {
+      ch.initialized = true;
+      ch.announcedKey = key;
+      return;
+    }
+    if (key === ch.announcedKey) {
+      if (ch.pendingTimer !== null) {
+        clearTimeout(ch.pendingTimer);
+        ch.pendingTimer = null;
+      }
+      ch.pending = null;
+      return;
+    }
+    var now = Date.now();
+    var elapsed = now - ch.lastAnnouncedAt;
+    if (ch.pendingTimer === null && elapsed >= STATUS_THROTTLE_MS) {
+      ch.announcedKey = key;
+      ch.lastAnnouncedAt = now;
+      announce(message, options);
+      return;
+    }
+    ch.pending = { key: key, message: message, options: options };
+    if (ch.pendingTimer === null) {
+      var wait = Math.max(0, STATUS_THROTTLE_MS - elapsed);
+      ch.pendingTimer = setTimeout(function () {
+        ch.pendingTimer = null;
+        var next = ch.pending;
+        ch.pending = null;
+        if (!next || next.key === ch.announcedKey) return;
+        ch.announcedKey = next.key;
+        ch.lastAnnouncedAt = Date.now();
+        announce(next.message, next.options);
+      }, wait);
+    }
+  }
+
+  function setAppStatus(normalizedState, pillClass, label, priority) {
+    setClass('pill-app', pillClass);
+    text('pill-app', label);
+    reportStatusTransition('app', normalizedState, '服务状态：' + label, { priority: priority || 'polite' });
+  }
+
+  function toast(message, options) {
     var node = el('toast');
     node.textContent = message;
     node.className = 'toast show';
     clearTimeout(node._timer);
     node._timer = setTimeout(function () { node.className = 'toast'; }, 2400);
+    announce(message, options);
   }
   function fetchJson(path, options) {
     var init = options || {};
@@ -473,11 +548,9 @@ td.right { text-align:right; }
       text('tunnel-provider', state.config.tunnel_provider || '-');
       text('footer-version', (data.config && data.config.version) ? ('Gemini PC Control v' + data.config.version) : 'Gemini PC Control');
       applyState(data.state || {});
-      setClass('pill-app', 'pill ok');
-      text('pill-app', '运行中');
+      setAppStatus('ok', 'pill ok', '运行中', 'polite');
     }).catch(function (err) {
-      setClass('pill-app', 'pill bad');
-      text('pill-app', '服务未响应');
+      setAppStatus('bad', 'pill bad', '服务未响应', 'assertive');
     });
   }
 
@@ -500,7 +573,9 @@ td.right { text-align:right; }
 
   function renderEmergency(active) {
     var button = el('btn-estop');
-    if (active) {
+    var armed = Boolean(active);
+    button.setAttribute('aria-pressed', armed ? 'true' : 'false');
+    if (armed) {
       button.className = 'danger armed';
       button.textContent = '急停已启用 · 点击解除';
     } else {
@@ -587,7 +662,7 @@ td.right { text-align:right; }
     return fetchJson(API + '/state', { method: 'PATCH', body: JSON.stringify(payload) }).then(function (data) {
       applyState(data.state);
       if (message) toast(message);
-    }).catch(function (err) { toast('保存失败: ' + err.message); });
+    }).catch(function (err) { toast('保存失败: ' + err.message, { priority: 'assertive' }); });
   }
 
   function bindControls() {
@@ -610,9 +685,9 @@ td.right { text-align:right; }
     el('btn-estop').addEventListener('click', function () {
       var active = !(state.state && state.state.emergency_stop);
       postJson(API + '/emergency-stop', { active: active }).then(function () {
-        toast(active ? '急停已启用' : '急停已解除');
+        toast(active ? '急停已启用' : '急停已解除', { priority: 'assertive' });
         refreshState();
-      }).catch(function (err) { toast(err.message); });
+      }).catch(function (err) { toast(err.message, { priority: 'assertive' }); });
     });
     el('btn-tok-session').addEventListener('click', function () { setTokenScope('session'); });
     el('btn-tok-ring').addEventListener('click', function () { setTokenScope('ring'); });
@@ -635,8 +710,12 @@ td.right { text-align:right; }
       button.textContent = '启动中…';
       postJson(API + '/tunnel/start').then(function (data) {
         applyTunnel(data.tunnel);
-        toast(data.tunnel.status === 'online' ? '隧道已开启' : ('隧道状态: ' + data.tunnel.status + ' ' + (data.tunnel.message || '')));
-      }).catch(function (err) { toast('启动失败: ' + err.message); })
+        var isErr = data.tunnel.status === 'error';
+        toast(
+          data.tunnel.status === 'online' ? '隧道已开启' : ('隧道状态: ' + data.tunnel.status + ' ' + (data.tunnel.message || '')),
+          isErr ? { priority: 'assertive' } : undefined
+        );
+      }).catch(function (err) { toast('启动失败: ' + err.message, { priority: 'assertive' }); })
         .finally(function () {
           if (state.tunnel && state.tunnel.provider === 'none') { button.disabled = true; }
           else { button.disabled = false; }
@@ -655,7 +734,7 @@ td.right { text-align:right; }
       postJson(API + '/tunnel/stop').then(function (data) {
         applyTunnel(data.tunnel);
         toast('隧道已关闭，公网已断开');
-      }).catch(function (err) { toast('关闭失败: ' + err.message); })
+      }).catch(function (err) { toast('关闭失败: ' + err.message, { priority: 'assertive' }); })
         .finally(function () {
           if (state.tunnel && state.tunnel.provider === 'none') { stopButton.disabled = true; }
           else { stopButton.disabled = false; }
@@ -708,6 +787,12 @@ td.right { text-align:right; }
     text('tunnel-message', tunnel.message || '-');
     setClass('pill-tunnel', 'pill ' + (tunnel.status === 'online' ? 'ok' : tunnel.status === 'error' ? 'bad' : 'warn'));
     text('pill-tunnel', '隧道：' + label);
+    reportStatusTransition(
+      'tunnel',
+      String(tunnel.status || 'unknown'),
+      '隧道：' + label,
+      { priority: tunnel.status === 'error' ? 'assertive' : 'polite' }
+    );
     el('btn-tunnel-start').disabled = localOnly;
     el('btn-tunnel-stop').disabled = localOnly;
     text('tunnel-hint', localOnly
@@ -827,10 +912,10 @@ td.right { text-align:right; }
       } else if (data.ok) {
         toast('热更新完成 · gen ' + data.generation + (data.schema_changed ? ' · 工具集已变更' : ''));
       } else {
-        toast('热更新失败: ' + (data.error || data.detail || ('HTTP ' + result.status)));
+        toast('热更新失败: ' + (data.error || data.detail || ('HTTP ' + result.status)), { priority: 'assertive' });
       }
       refreshReload();
-    }).catch(function (err) { toast('热更新请求失败: ' + err.message); })
+    }).catch(function (err) { toast('热更新请求失败: ' + err.message, { priority: 'assertive' }); })
       .finally(function () {
         reloading = false;
         activeBtn.textContent = original;
@@ -933,7 +1018,7 @@ td.right { text-align:right; }
             postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
               toast('任务已停止');
               refreshTasks();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { priority: 'assertive' }); });
           });
           var tail = document.createElement('pre');
           tail.style.display = 'none';
@@ -942,7 +1027,7 @@ td.right { text-align:right; }
             fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
               tail.textContent = detail.tail || '（暂无输出）';
               tail.style.display = 'block';
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { priority: 'assertive' }); });
           });
           line.appendChild(badge);
           line.appendChild(cmd);
@@ -1183,7 +1268,7 @@ td.right { text-align:right; }
             postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
               toast('已撤销租约');
               refreshLeases();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { priority: 'assertive' }); });
           });
           row.appendChild(label);
           row.appendChild(btn);
@@ -1225,7 +1310,7 @@ td.right { text-align:right; }
             postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
               toast('已回滚文件修改');
               refreshUndo();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { priority: 'assertive' }); });
           });
           row.appendChild(label);
           row.appendChild(btn);
@@ -1267,7 +1352,7 @@ td.right { text-align:right; }
         if (payload && payload.type === 'lease_updated' && !document.hidden) refreshLeases();
       } catch (err) {}
     });
-    source.onerror = function () { setClass('pill-app', 'pill warn'); text('pill-app', '事件流重连中…'); };
+    source.onerror = function () { setAppStatus('warn', 'pill warn', '事件流重连中…', 'polite'); };
   }
 
   document.addEventListener('DOMContentLoaded', boot);

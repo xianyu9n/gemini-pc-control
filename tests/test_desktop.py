@@ -657,4 +657,30 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_panel_live_regions_announcer_and_estop_aria(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    # Visually hidden permanent live regions separate from visual #toast.
+    assert ".sr-only {" in html
+    assert '<div id="toast" class="toast"></div>' in html
+    assert '<div id="sr-polite" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>' in html
+    assert '<div id="sr-assertive" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>' in html
+
+    # Emergency stop toggle exposes aria-pressed initially and updates in renderEmergency.
+    assert '<button id="btn-estop" class="danger" aria-pressed="false">急停</button>' in html
+    assert "button.setAttribute('aria-pressed', armed ? 'true' : 'false');" in html
+
+    # Centralized announcer and throttled/deduplicated status transition helpers.
+    assert "function announce(message, options)" in html
+    assert "function reportStatusTransition(channel, normalizedState, message, options)" in html
+    assert "function setAppStatus(" in html
+    assert "announce(message, options);" in html
+    assert "STATUS_THROTTLE_MS = 1500" in html
+    assert "ANNOUNCE_DELAY_MS = 50" in html
+    assert "toast(active ? '急停已启用' : '急停已解除', { priority: 'assertive' });" in html
+
+
+
 

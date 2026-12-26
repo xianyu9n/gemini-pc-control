@@ -905,3 +905,32 @@ async def test_concurrent_async_oauth_writes_and_non_blocking_event_loop(
     for idx in range(10):
         assert f"concurrent-{idx}" in persisted["clients"]
 
+
+async def test_approval_page_aria_error_linkage_and_clean_get(oauth: LiveOAuth) -> None:
+    """GET /approve omits error ARIA attributes; invalid password POST 401 links #password to #password-error."""
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+
+    clean = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert clean.status_code == 200
+    assert 'id="password-error"' not in clean.text
+    assert 'role="alert"' not in clean.text
+    assert "aria-invalid" not in clean.text
+    assert "aria-describedby" not in clean.text
+    assert "<script" not in clean.text.lower()
+    assert "default-src 'none'" in clean.headers.get("content-security-policy", "")
+
+    failed = await approve(oauth, ticket, password="wrong-password")
+    assert failed.status_code == 401
+    assert '<div id="password-error" class="err" role="alert">密码不正确，请重新输入。</div>' in failed.text
+    password_match = re.search(r'<input\s+id="password"[^>]*>', failed.text)
+    assert password_match is not None, failed.text
+    password_tag = password_match.group(0)
+    assert 'aria-invalid="true"' in password_tag
+    assert 'aria-describedby="password-error"' in password_tag
+    assert "autofocus" in password_tag
+    assert "<script" not in failed.text.lower()
+    assert "default-src 'none'" in failed.headers.get("content-security-policy", "")
+
+
