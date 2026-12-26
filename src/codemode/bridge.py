@@ -31,6 +31,7 @@ from ..mcp_server.proc import (
 )
 from ..mcp_server.tools_fs import (
     _READ_CHUNK_BYTES,
+    _REGEX_PREFILTER_BYPASS_RE,
     _SEARCH_DEADLINE_LINE_STRIDE,
     MAX_SEARCH_FILE_BYTES,
     MAX_SEARCH_FILES,
@@ -180,21 +181,48 @@ def _normalize_rel(target: Path, root: Path) -> str:
         return target.as_posix()
 
 
-def _matches_glob(rel_posix: str, pattern: str) -> bool:
-    pat = pattern.replace("\\", "/").strip()
+def _normalize_glob_pattern(pattern: str) -> str:
+    return pattern.replace("\\", "/").strip()
+
+
+def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> bool:
+    pat = pattern if normalized else _normalize_glob_pattern(pattern)
     if not pat:
         return True
+    if "/" not in pat:
+        if pat.startswith("*"):
+            return fnmatch.fnmatch(rel_posix, pat)
+        slash = rel_posix.rfind("/")
+        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
+        if fnmatch.fnmatch(name, pat):
+            return True
+        return fnmatch.fnmatch(rel_posix, pat) if "*" in pat else False
+    if pat.startswith("**/"):
+        rest = pat[3:]
+        if "/" not in rest:
+            if rest.startswith("*"):
+                return fnmatch.fnmatch(rel_posix, rest)
+            slash = rel_posix.rfind("/")
+            name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
+            if fnmatch.fnmatch(name, rest):
+                return True
+            return fnmatch.fnmatch(rel_posix, pat) if "*" in rest else False
     if fnmatch.fnmatch(rel_posix, pat):
         return True
-    # Also support PurePosixPath.match for patterns like "**/*.py" or "*.py"
+    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
+        return True
+    last_pat = pat[pat.rfind("/") + 1 :]
+    if last_pat and last_pat != "**":
+        slash = rel_posix.rfind("/")
+        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
+        if not fnmatch.fnmatch(name, last_pat):
+            return False
+    # Also support PurePosixPath.match for multi-segment relative patterns like "sub/*.py"
     try:
         if PurePosixPath(rel_posix).match(pat):
             return True
     except ValueError:
         pass
-    # Handle leading "**/" matching root-level files (e.g. "**/*.py" -> "app.py")
-    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-        return True
     return False
 
 
@@ -499,7 +527,7 @@ class WorkspaceBridge:
         return list_directory(self.deps, str(target), max_depth=max_depth, max_entries=max_entries)
 
     def _op_glob(self, params: dict[str, Any]) -> list[str]:
-        pattern = str(params.get("pattern") or "").strip()
+        pattern = _normalize_glob_pattern(str(params.get("pattern") or ""))
         if not pattern:
             raise ValueError("glob pattern 不能为空")
         raw_root = str(params.get("root", "."))
@@ -533,7 +561,7 @@ class WorkspaceBridge:
                         continue
                     scanned += 1
                     rel = os.path.relpath(item.path, root).replace(os.sep, "/")
-                    if _matches_glob(rel, pattern):
+                    if _matches_glob(rel, pattern, normalized=True):
                         ws_rel = os.path.relpath(item.path, self.workspace_root).replace(os.sep, "/")
                         matches.append(ws_rel)
                 except OSError:
@@ -585,13 +613,19 @@ class WorkspaceBridge:
 
         is_regex = bool(params.get("is_regex", False))
         max_results = max(1, min(int(params.get("max_results", 200)), 500))
-        file_glob = str(params["file_glob"]).strip() if params.get("file_glob") else None
+        raw_glob = params.get("file_glob")
+        file_glob = (_normalize_glob_pattern(str(raw_glob)) or None) if raw_glob else None
 
-        regex: SafeRegexPattern | None
+        needle = ""
+        regex: SafeRegexPattern | None = None
+        prefilter_regex: SafeRegexPattern | None = None
+        has_dollar_anchor = False
         if is_regex:
             regex = compile_safe_regex(pattern)
+            if not _REGEX_PREFILTER_BYPASS_RE.search(pattern):
+                prefilter_regex = compile_safe_regex(pattern, multiline=True)
+            has_dollar_anchor = "$" in pattern
         else:
-            regex = None
             needle = pattern.lower()
 
         matches: list[dict[str, Any]] = []
@@ -599,20 +633,28 @@ class WorkspaceBridge:
         scanned_files = 0
         scanned_bytes = 0
 
-        def _scan_file(file_path: Path) -> None:
+        def _scan_file(
+            file_path: Path,
+            *,
+            st: os.stat_result | None = None,
+            ws_rel: str | None = None,
+            glob_checked: bool = False,
+        ) -> None:
             nonlocal scanned_files, scanned_bytes
             if len(matches) >= max_results or time.monotonic() >= deadline:
                 return
-            try:
-                st = file_path.stat()
-            except OSError:
+            if ws_rel is None:
+                ws_rel = _normalize_rel(file_path, self.workspace_root)
+            if not glob_checked and file_glob and not _matches_glob(ws_rel, file_glob, normalized=True):
                 return
+            if st is None:
+                try:
+                    st = file_path.stat()
+                except OSError:
+                    return
             if st.st_size > MAX_SEARCH_FILE_BYTES:
                 return
             if scanned_bytes + st.st_size > MAX_SEARCH_TOTAL_BYTES:
-                return
-            ws_rel = _normalize_rel(file_path, self.workspace_root)
-            if file_glob and not _matches_glob(ws_rel, file_glob):
                 return
             scanned_files += 1
             scanned_bytes += st.st_size
@@ -626,6 +668,15 @@ class WorkspaceBridge:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 text = raw.decode("gbk", errors="ignore")
+            if regex is None:
+                if needle not in text.lower():
+                    return
+            elif (
+                prefilter_regex is not None
+                and not (has_dollar_anchor and "\r" in text)
+                and prefilter_regex.search(text) is None
+            ):
+                return
             for idx, line in enumerate(text.splitlines(), start=1):
                 if (idx & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
                     return
@@ -643,11 +694,13 @@ class WorkspaceBridge:
             _scan_file(root)
             return matches
 
-        queue: deque[Path] = deque([root])
+        root_rel = _normalize_rel(root, self.workspace_root)
+        root_prefix = "" if root_rel == "." else f"{root_rel}/"
+        queue: deque[tuple[Path, str]] = deque([(root, root_prefix)])
         while queue and len(matches) < max_results and scanned_files < MAX_SEARCH_FILES:
             if time.monotonic() >= deadline:
                 break
-            current = queue.popleft()
+            current, rel_prefix = queue.popleft()
             try:
                 with os.scandir(current) as it:
                     items = sorted(it, key=lambda entry: entry.name.lower())
@@ -657,14 +710,25 @@ class WorkspaceBridge:
                 if len(matches) >= max_results or scanned_files >= MAX_SEARCH_FILES or time.monotonic() >= deadline:
                     break
                 try:
-                    st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                    if item.is_symlink():
                         continue
-                    if stat_mod.S_ISDIR(st.st_mode):
-                        if item.name not in SKIP_DIRS:
-                            queue.append(Path(item.path))
+                    ws_rel = f"{rel_prefix}{item.name}"
+                    if item.is_dir(follow_symlinks=False):
+                        if item.name in SKIP_DIRS:
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                            continue
+                        queue.append((Path(item.path), f"{ws_rel}/"))
                     else:
-                        _scan_file(Path(item.path))
+                        if file_glob and not _matches_glob(ws_rel, file_glob, normalized=True):
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                            continue
+                        if not stat_mod.S_ISREG(st.st_mode):
+                            continue
+                        _scan_file(Path(item.path), st=st, ws_rel=ws_rel, glob_checked=True)
                 except OSError:
                     continue
         return matches
