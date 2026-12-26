@@ -597,10 +597,17 @@ def search_files(
                     continue
                 if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
                     continue
-                raw = file_path.read_bytes()
-                total_read_bytes += len(raw)
-                if b"\x00" in raw[:65536]:
-                    continue
+                with file_path.open("rb") as handle:
+                    head = handle.read(_READ_CHUNK_BYTES)
+                    total_read_bytes += len(head)
+                    if b"\x00" in head:
+                        continue
+                    if len(head) == _READ_CHUNK_BYTES:
+                        tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
+                        total_read_bytes += len(tail)
+                        raw = head + tail
+                    else:
+                        raw = head
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:

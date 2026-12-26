@@ -1358,3 +1358,87 @@ async def test_bridge_read_text_sliced_early_stop_read_count(mcp: McpEnv, monkey
     assert decoded_sizes[-1] < 512
 
 
+async def test_bridge_grep_probes_64kib_and_defers_budget_accounting(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    root = mcp.workspace / "mixed_grep"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 35 binary files * 1.9 MiB = 66.5 MiB (> 64 MiB MAX_SEARCH_TOTAL_BYTES), sorted before text files.
+    bin_size = 1900 * 1024
+    bin_payload = b"\x00" + (b"B" * (bin_size - 32)) + b"GREP_TOKEN_BIN" + (b"B" * 17)
+    bin_paths: set[Path] = set()
+    for idx in range(35):
+        p = root / f"a_bin_{idx:02d}.bin"
+        p.write_bytes(bin_payload)
+        bin_paths.add(p)
+
+    empty_file = root / "z_empty.txt"
+    empty_file.write_bytes(b"")
+    small_files: list[Path] = []
+    for idx in range(5):
+        p = root / f"z_small_{idx:02d}.txt"
+        p.write_text(f"header\nGREP_TOKEN_{idx}\n", encoding="utf-8")
+        small_files.append(p)
+    large_text = root / "z_large.txt"
+    large_text.write_text(("y" * 70_000) + "\nGREP_TOKEN_LARGE\n", encoding="utf-8")
+
+    bytes_read_by_path: dict[Path, int] = {}
+    read_calls_by_path: dict[Path, int] = {}
+    real_open = Path.open
+
+    class CountingReader:
+        def __init__(self, path: Path, inner: Any) -> None:
+            self._path = path
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            read_calls_by_path[self._path] = read_calls_by_path.get(self._path, 0) + 1
+            bytes_read_by_path[self._path] = bytes_read_by_path.get(self._path, 0) + len(data)
+            return data
+
+        def __enter__(self) -> CountingReader:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._inner.__exit__(*exc)
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, mode, *args, **kwargs)
+        if "b" in mode and self.parent == root:
+            return CountingReader(self, handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    matched_paths = sorted(h["path"] for h in hits)
+    assert matched_paths == [
+        "mixed_grep/z_large.txt",
+        "mixed_grep/z_small_00.txt",
+        "mixed_grep/z_small_01.txt",
+        "mixed_grep/z_small_02.txt",
+        "mixed_grep/z_small_03.txt",
+        "mixed_grep/z_small_04.txt",
+    ]
+    for bp in bin_paths:
+        assert read_calls_by_path[bp] == 1
+        assert bytes_read_by_path[bp] == bridge_mod._READ_CHUNK_BYTES
+    assert read_calls_by_path[empty_file] == 1
+    for sp in small_files:
+        assert read_calls_by_path[sp] == 1
+    assert read_calls_by_path[large_text] == 2
+
+    # Deferred scanned_files accounting: binaries must not consume MAX_SEARCH_FILES budget.
+    monkeypatch.setattr(bridge_mod, "MAX_SEARCH_FILES", 2)
+    capped_hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    # z_empty.txt (1st non-binary) + z_large.txt (2nd non-binary in alphabetical order)
+    assert [h["path"] for h in capped_hits] == ["mixed_grep/z_large.txt"]
+
+
+

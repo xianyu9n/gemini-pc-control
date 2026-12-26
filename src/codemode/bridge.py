@@ -665,16 +665,26 @@ class WorkspaceBridge:
                     return
             if st.st_size > MAX_SEARCH_FILE_BYTES:
                 return
-            if scanned_bytes + st.st_size > MAX_SEARCH_TOTAL_BYTES:
+            if scanned_bytes >= MAX_SEARCH_TOTAL_BYTES:
                 return
-            scanned_files += 1
-            scanned_bytes += st.st_size
             try:
-                raw = file_path.read_bytes()
+                with file_path.open("rb") as handle:
+                    head = handle.read(_READ_CHUNK_BYTES)
+                    scanned_bytes += len(head)
+                    if b"\x00" in head:
+                        return
+                    if len(head) == _READ_CHUNK_BYTES:
+                        remaining_est = max(0, st.st_size - len(head))
+                        if scanned_bytes + remaining_est > MAX_SEARCH_TOTAL_BYTES:
+                            return
+                        tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
+                        scanned_bytes += len(tail)
+                        raw = head + tail
+                    else:
+                        raw = head
             except OSError:
                 return
-            if b"\x00" in raw[:65536]:
-                return
+            scanned_files += 1
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -708,7 +718,12 @@ class WorkspaceBridge:
         root_rel = _normalize_rel(root, self.workspace_root)
         root_prefix = "" if root_rel == "." else f"{root_rel}/"
         queue: deque[tuple[Path, str]] = deque([(root, root_prefix)])
-        while queue and len(matches) < max_results and scanned_files < MAX_SEARCH_FILES:
+        while (
+            queue
+            and len(matches) < max_results
+            and scanned_files < MAX_SEARCH_FILES
+            and scanned_bytes < MAX_SEARCH_TOTAL_BYTES
+        ):
             if time.monotonic() >= deadline:
                 break
             current, rel_prefix = queue.popleft()
@@ -718,7 +733,12 @@ class WorkspaceBridge:
             except OSError:
                 continue
             for item in items:
-                if len(matches) >= max_results or scanned_files >= MAX_SEARCH_FILES or time.monotonic() >= deadline:
+                if (
+                    len(matches) >= max_results
+                    or scanned_files >= MAX_SEARCH_FILES
+                    or scanned_bytes >= MAX_SEARCH_TOTAL_BYTES
+                    or time.monotonic() >= deadline
+                ):
                     break
                 try:
                     if item.is_symlink():
