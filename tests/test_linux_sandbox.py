@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import stat as stat_mod
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -642,3 +644,200 @@ async def test_run_linux_sandbox_distinguishes_normal_exit_vs_wasm_trap(
     assert r_trap["infra_error"] is True
     infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
     assert infra_events and infra_events[-1]["error"] == "guest_infra_error"
+
+
+def test_find_node24_executable_caches_path_probe_and_invalidates_on_env_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin1 = tmp_path / "bin1"
+    bin1.mkdir()
+    node1 = bin1 / ("node.exe" if os.name == "nt" else "node")
+    node1.write_text("", encoding="utf-8")
+
+    bin2 = tmp_path / "bin2"
+    bin2.mkdir()
+    node2 = bin2 / ("node.exe" if os.name == "nt" else "node")
+    node2.write_text("", encoding="utf-8")
+
+    override_node = tmp_path / "override_node"
+    override_node.write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("UNKERNEL_NODE_PATH", raising=False)
+    monkeypatch.delenv("NVM_HOME", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setenv("PATH", str(bin1))
+
+    probe_calls: list[Path] = []
+
+    def _fake_which(_name: str) -> str | None:
+        current_path = os.environ.get("PATH", "")
+        if current_path == str(bin1):
+            return str(node1)
+        if current_path == str(bin2):
+            return str(node2)
+        return None
+
+    def _fake_probe(path: Path) -> tuple[int, int, int] | None:
+        probe_calls.append(path)
+        return (24, 24, 0)
+
+    monkeypatch.setattr(tools_sandbox.shutil, "which", _fake_which)
+    monkeypatch.setattr(tools_sandbox, "_probe_node_version", _fake_probe)
+
+    assert tools_sandbox.find_node24_executable() == node1
+    assert tools_sandbox.find_node24_executable() == node1
+    assert probe_calls == [node1]
+
+    # Changing PATH invalidates cache and triggers a fresh probe.
+    monkeypatch.setenv("PATH", str(bin2))
+    assert tools_sandbox.find_node24_executable() == node2
+    assert tools_sandbox.find_node24_executable() == node2
+    assert probe_calls == [node1, node2]
+
+    # Setting UNKERNEL_NODE_PATH invalidates cache and uses the override without probing.
+    monkeypatch.setenv("UNKERNEL_NODE_PATH", str(override_node))
+    assert tools_sandbox.find_node24_executable() == override_node
+    assert probe_calls == [node1, node2]
+
+
+def test_find_node24_executable_reprobes_on_deleted_file_and_skips_caching_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nvm_dir = tmp_path / "nvm"
+    node_bin = "node.exe" if os.name == "nt" else "node"
+    v24_24 = nvm_dir / "v24.24.0" / node_bin
+    v24_20 = nvm_dir / "v24.20.0" / node_bin
+    v24_24.parent.mkdir(parents=True)
+    v24_20.parent.mkdir(parents=True)
+    v24_24.write_text("", encoding="utf-8")
+    v24_20.write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("UNKERNEL_NODE_PATH", raising=False)
+    monkeypatch.setenv("NVM_HOME", str(nvm_dir))
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setattr(tools_sandbox.shutil, "which", lambda _name: None)
+
+    assert tools_sandbox.find_node24_executable() == v24_24
+
+    # Deleting the cached binary forces re-probing and falls back to v24.20.0.
+    v24_24.unlink()
+    assert tools_sandbox.find_node24_executable() == v24_20
+
+    # Deleting the remaining binary raises ToolError and must NOT cache the failure.
+    v24_20.unlink()
+    with pytest.raises(ToolError, match="Node.js >= 24.20"):
+        tools_sandbox.find_node24_executable()
+
+    # Restoring the binary under the same environment succeeds immediately.
+    v24_20.write_text("", encoding="utf-8")
+    assert tools_sandbox.find_node24_executable() == v24_20
+
+
+def test_find_unkernel_package_dir_caches_invalidates_and_skips_caching_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pkg1 = tmp_path / "pkg1"
+    pkg2 = tmp_path / "pkg2"
+    (pkg2 / "dist").mkdir(parents=True)
+    (pkg2 / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.setenv("UNKERNEL_PACKAGE_DIR", str(pkg1))
+    with pytest.raises(ToolError, match="UNKERNEL_PACKAGE_DIR 缺少 dist/node.mjs"):
+        tools_sandbox.find_unkernel_package_dir()
+
+    # Creating dist/node.mjs after a failure succeeds (errors are not cached).
+    (pkg1 / "dist").mkdir(parents=True)
+    (pkg1 / "dist" / "node.mjs").write_text("", encoding="utf-8")
+    assert tools_sandbox.find_unkernel_package_dir() == pkg1
+    assert tools_sandbox.find_unkernel_package_dir() == pkg1
+
+    # Changing UNKERNEL_PACKAGE_DIR invalidates the cache.
+    monkeypatch.setenv("UNKERNEL_PACKAGE_DIR", str(pkg2))
+    assert tools_sandbox.find_unkernel_package_dir() == pkg2
+
+    # Removing dist/node.mjs invalidates the cached path and raises ToolError.
+    (pkg2 / "dist" / "node.mjs").unlink()
+    with pytest.raises(ToolError, match="UNKERNEL_PACKAGE_DIR 缺少 dist/node.mjs"):
+        tools_sandbox.find_unkernel_package_dir()
+
+    # Changing project_root() invalidates the cache when UNKERNEL_PACKAGE_DIR is unset.
+    monkeypatch.delenv("UNKERNEL_PACKAGE_DIR", raising=False)
+    root1 = tmp_path / "root1"
+    root2 = tmp_path / "root2"
+    rel_pkg = Path(".runtime") / "unkernel" / "node_modules" / "unkernel"
+    for r in (root1, root2):
+        (r / rel_pkg / "dist").mkdir(parents=True)
+        (r / rel_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    current_root = {"val": root1}
+    monkeypatch.setattr(tools_sandbox, "project_root", lambda: current_root["val"])
+    assert tools_sandbox.find_unkernel_package_dir() == root1 / rel_pkg
+    current_root["val"] = root2
+    assert tools_sandbox.find_unkernel_package_dir() == root2 / rel_pkg
+
+
+@pytest.mark.asyncio
+async def test_run_linux_sandbox_offloads_discovery_without_blocking_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _ws = _make_deps(tmp_path)
+    bin_dir = tmp_path / "slow_bin"
+    bin_dir.mkdir()
+    fake_node = bin_dir / ("node.exe" if os.name == "nt" else "node")
+    fake_node.write_text("", encoding="utf-8")
+
+    fake_pkg = tmp_path / "unkernel_pkg"
+    (fake_pkg / "dist").mkdir(parents=True)
+    (fake_pkg / "dist" / "node.mjs").write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("UNKERNEL_NODE_PATH", raising=False)
+    monkeypatch.delenv("NVM_HOME", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("UNKERNEL_PACKAGE_DIR", str(fake_pkg))
+    monkeypatch.setattr(tools_sandbox.shutil, "which", lambda _name: str(fake_node))
+
+    probe_count = 0
+
+    def _slow_probe(_path: Path) -> tuple[int, int, int]:
+        nonlocal probe_count
+        probe_count += 1
+        time.sleep(0.15)
+        return (24, 24, 0)
+
+    monkeypatch.setattr(tools_sandbox, "_probe_node_version", _slow_probe)
+
+    async def _fake_run_process(argv: list[str], cwd: Path, timeout: int) -> ProcessResult:
+        out = {"ok": True, "exit_code": 0, "signal": None, "stdout": "ok\n", "stderr": ""}
+        return ProcessResult(0, f"__UNKERNEL_RESULT__:{json.dumps(out)}\n", "", 1.0)
+
+    monkeypatch.setattr(tools_sandbox, "run_process", _fake_run_process)
+
+    stop_heartbeat = asyncio.Event()
+    gaps: list[float] = []
+
+    async def _heartbeat() -> None:
+        prev = time.perf_counter()
+        while not stop_heartbeat.is_set():
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            gaps.append(now - prev)
+            prev = now
+
+    hb_task = asyncio.create_task(_heartbeat())
+    try:
+        res1 = await tools_sandbox.run_linux_sandbox(service.deps, command="echo 1")
+        res2 = await tools_sandbox.run_linux_sandbox(service.deps, command="echo 2")
+    finally:
+        stop_heartbeat.set()
+        await hb_task
+
+    assert res1["ok"] is True
+    assert res2["ok"] is True
+    assert probe_count == 1
+    assert len(gaps) >= 5
+    assert max(gaps) < 0.08
