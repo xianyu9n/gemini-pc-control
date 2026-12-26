@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+from mcp.server.mcpserver import Audio, Image
+from mcp.types import AudioContent, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
 from ..config import Settings, StateStore
 from ..security.approval import ApprovalQueue
@@ -46,6 +50,8 @@ __all__ = [
     "ToolDeps",
     "bash_executable",
     "clamp_timeout",
+    "compact_json_text",
+    "compact_tool_result",
     "decode_console",
     "hidden_subprocess_kwargs",
     "pwsh_executable",
@@ -58,6 +64,33 @@ __all__ = [
 
 
 StatSignature = tuple[int, int, int, int]
+
+_CONTENT_BLOCK_TYPES = (
+    TextContent,
+    ImageContent,
+    AudioContent,
+    ResourceLink,
+    EmbeddedResource,
+    Image,
+    Audio,
+)
+
+
+def compact_json_text(payload: Any) -> TextContent:
+    """Serialize *payload* as compact UTF-8 JSON inside a single MCP TextContent block."""
+    return TextContent(
+        type="text",
+        text=json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
+    )
+
+
+def compact_tool_result(result: Any) -> Any:
+    """Pass content blocks/lists through unchanged and serialize JSON payloads compactly."""
+    if isinstance(result, _CONTENT_BLOCK_TYPES):
+        return result
+    if isinstance(result, (list, tuple)) and result and all(isinstance(item, _CONTENT_BLOCK_TYPES) for item in result):
+        return result
+    return compact_json_text(result)
 
 
 def stat_signature(st: os.stat_result) -> StatSignature:

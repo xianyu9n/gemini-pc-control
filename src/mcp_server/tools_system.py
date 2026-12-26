@@ -9,7 +9,6 @@ import asyncio
 import base64
 import hashlib
 import io
-import json
 import platform
 import socket
 import time
@@ -21,7 +20,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 
 from ..security.gate import Risk, _current_client
-from .common import ToolDeps
+from .common import ToolDeps, compact_json_text, compact_tool_result
 
 _cpu_primed = False
 MAX_SCREENSHOT_INLINE_BASE64_BYTES = 2 * 1024 * 1024
@@ -149,7 +148,7 @@ def take_screenshot(
         meta["truncated"] = False
     return [
         Image(data=jpeg_bytes, format="jpeg"),
-        TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+        compact_json_text(meta),
     ]
 
 
@@ -167,12 +166,12 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_get_system_status() -> dict:
+    async def tool_get_system_status() -> TextContent:
         """返回 OS、CPU、内存、各磁盘余量、Top 10 内存进程，以及只读工作区白名单与放行策略摘要。"""
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "get_system_status", {}, "read_only",
             lambda: asyncio.to_thread(get_system_status, deps),
-        )
+        ))
 
     @server.tool(
         name="take_screenshot",
@@ -213,11 +212,11 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=True)
             return await asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality, include_base64)
 
-        return await deps.guard.run(
+        return compact_tool_result(await deps.guard.run(
             "take_screenshot",
             arguments,
             "critical",
             _capture,
             dynamic_risk_fn=_risk_fn,
-        )
+        ))
 

@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..codemode.bridge import AccessMode, WorkspaceBridge
 from ..codemode.output_guard import (
@@ -30,7 +30,7 @@ from ..codemode.output_guard import (
 )
 from ..codemode.runner import IsolatedRunner, RunnerConfig
 from ..security.gate import Risk, _current_client
-from .common import ToolDeps
+from .common import ToolDeps, compact_json_text
 
 MIN_SCRIPT_TIMEOUT_SEC = 1
 MAX_SCRIPT_TIMEOUT_SEC = 60
@@ -371,16 +371,16 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         script: str,
         timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
-    ) -> dict[str, Any]:
+    ) -> TextContent:
         """在受限 Python 沙箱通过 `ws` 编排纯只读工作区分析（readOnlyHint 免确认，服务端锁定只读）。用 ws.help() 查接口与沙箱规则。"""
-        return await run_readonly_workspace_script(
+        return compact_json_text(await run_readonly_workspace_script(
             deps,
             workspace_root=workspace_root,
             intent_summary=intent_summary,
             script=script,
             timeout_sec=timeout_sec,
             max_output_chars=max_output_chars,
-        )
+        ))
 
     @server.tool(
         name="run_workspace_script",
@@ -402,9 +402,9 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         atomic: bool = False,
-    ) -> dict[str, Any]:
+    ) -> TextContent:
         """在受限 Python 沙箱通过 `ws` 编排批量可逆修改（支持 dry_run/atomic；只读优先 run_readonly_workspace_script）。read_write 需 workspace_script 租约或 PIN；用 ws.help() 查写入、校验与沙箱规则。"""
-        return await run_workspace_script(
+        return compact_json_text(await run_workspace_script(
             deps,
             workspace_root=workspace_root,
             access_mode=access_mode,
@@ -415,4 +415,4 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             atomic=atomic,
             timeout_sec=timeout_sec,
             max_output_chars=max_output_chars,
-        )
+        ))

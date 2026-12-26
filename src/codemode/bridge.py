@@ -24,8 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..mcp_server.proc import (
+    attach_cleanup_job,
+    close_subprocess_transport,
     decode_console,
     hidden_subprocess_kwargs,
+    read_stream_head_bounded,
     sanitized_subprocess_env,
     terminate_process_tree,
 )
@@ -72,6 +75,9 @@ DEFAULT_MAX_WRITE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
+MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
+MAX_GIT_STATUS_BYTES = 512 * 1024
+MAX_GIT_STDERR_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1_000_000
 _UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -538,10 +544,12 @@ class WorkspaceBridge:
         max_results = max(1, min(int(params.get("max_results", 500)), 1000))
 
         matches: list[str] = []
-        queue: deque[Path] = deque([root])
+        root_rel = _normalize_rel(root, self.workspace_root)
+        ws_root_prefix = "" if root_rel == "." else f"{root_rel}/"
+        queue: deque[tuple[Path, str, str]] = deque([(root, "", ws_root_prefix)])
         scanned = 0
         while queue and len(matches) < max_results and scanned < MAX_SEARCH_FILES:
-            current = queue.popleft()
+            current, root_prefix, ws_prefix = queue.popleft()
             try:
                 with os.scandir(current) as it:
                     items = sorted(it, key=lambda entry: entry.name.lower())
@@ -551,19 +559,28 @@ class WorkspaceBridge:
                 if len(matches) >= max_results or scanned >= MAX_SEARCH_FILES:
                     break
                 try:
-                    st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                    if item.is_symlink():
                         continue
-                    is_dir = stat_mod.S_ISDIR(st.st_mode)
-                    if is_dir:
-                        if item.name not in SKIP_DIRS:
-                            queue.append(Path(item.path))
-                        continue
-                    scanned += 1
-                    rel = os.path.relpath(item.path, root).replace(os.sep, "/")
-                    if _matches_glob(rel, pattern, normalized=True):
-                        ws_rel = os.path.relpath(item.path, self.workspace_root).replace(os.sep, "/")
-                        matches.append(ws_rel)
+                    if item.is_dir(follow_symlinks=False):
+                        if item.name in SKIP_DIRS:
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                            continue
+                        queue.append((Path(item.path), f"{root_prefix}{item.name}/", f"{ws_prefix}{item.name}/"))
+                    else:
+                        scanned += 1
+                        rel = f"{root_prefix}{item.name}"
+                        if not _matches_glob(rel, pattern, normalized=True):
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if (
+                            _is_reparse_or_symlink(item.path, st=st)
+                            or self.deps.sandbox.is_protected_resolved(item.path)
+                            or stat_mod.S_ISDIR(st.st_mode)
+                        ):
+                            continue
+                        matches.append(f"{ws_prefix}{item.name}")
                 except OSError:
                     continue
         return matches
@@ -654,16 +671,26 @@ class WorkspaceBridge:
                     return
             if st.st_size > MAX_SEARCH_FILE_BYTES:
                 return
-            if scanned_bytes + st.st_size > MAX_SEARCH_TOTAL_BYTES:
+            if scanned_bytes >= MAX_SEARCH_TOTAL_BYTES:
                 return
-            scanned_files += 1
-            scanned_bytes += st.st_size
             try:
-                raw = file_path.read_bytes()
+                with file_path.open("rb") as handle:
+                    head = handle.read(_READ_CHUNK_BYTES)
+                    scanned_bytes += len(head)
+                    if b"\x00" in head:
+                        return
+                    if len(head) == _READ_CHUNK_BYTES:
+                        remaining_est = max(0, st.st_size - len(head))
+                        if scanned_bytes + remaining_est > MAX_SEARCH_TOTAL_BYTES:
+                            return
+                        tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
+                        scanned_bytes += len(tail)
+                        raw = head + tail
+                    else:
+                        raw = head
             except OSError:
                 return
-            if b"\x00" in raw[:65536]:
-                return
+            scanned_files += 1
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
@@ -697,7 +724,12 @@ class WorkspaceBridge:
         root_rel = _normalize_rel(root, self.workspace_root)
         root_prefix = "" if root_rel == "." else f"{root_rel}/"
         queue: deque[tuple[Path, str]] = deque([(root, root_prefix)])
-        while queue and len(matches) < max_results and scanned_files < MAX_SEARCH_FILES:
+        while (
+            queue
+            and len(matches) < max_results
+            and scanned_files < MAX_SEARCH_FILES
+            and scanned_bytes < MAX_SEARCH_TOTAL_BYTES
+        ):
             if time.monotonic() >= deadline:
                 break
             current, rel_prefix = queue.popleft()
@@ -707,7 +739,12 @@ class WorkspaceBridge:
             except OSError:
                 continue
             for item in items:
-                if len(matches) >= max_results or scanned_files >= MAX_SEARCH_FILES or time.monotonic() >= deadline:
+                if (
+                    len(matches) >= max_results
+                    or scanned_files >= MAX_SEARCH_FILES
+                    or scanned_bytes >= MAX_SEARCH_TOTAL_BYTES
+                    or time.monotonic() >= deadline
+                ):
                     break
                 try:
                     if item.is_symlink():
@@ -755,6 +792,8 @@ class WorkspaceBridge:
         except asyncio.TimeoutError:
             await terminate_process_tree(proc)
             raise TimeoutError("git config 枚举超时") from None
+        finally:
+            close_subprocess_transport(proc)
 
         rc = proc.returncode or 0
         if rc == 1:
@@ -801,7 +840,13 @@ class WorkspaceBridge:
             overrides.extend(["-c", f"filter.{driver}.required=false"])
         return overrides
 
-    async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+    async def _run_git_readonly(
+        self,
+        args: list[str],
+        *,
+        max_stdout_bytes: int = MAX_GIT_STATUS_BYTES,
+        max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
+    ) -> tuple[int, str, str, bool]:
         env = sanitized_subprocess_env()
         for var in list(env):
             if var.upper() in {
@@ -843,18 +888,51 @@ class WorkspaceBridge:
             env=env,
             **hidden_subprocess_kwargs(),
         )
+        job = attach_cleanup_job(proc.pid)
+
+        async def _collect() -> tuple[bytes, bool, bytes, bool]:
+            (out_b, out_t), (err_b, err_t) = await asyncio.gather(
+                read_stream_head_bounded(proc.stdout, max_stdout_bytes),
+                read_stream_head_bounded(proc.stderr, max_stderr_bytes),
+            )
+            await proc.wait()
+            return out_b, out_t, err_b, err_t
+
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SEC)
+            stdout_b, stdout_truncated, stderr_b, stderr_truncated = await asyncio.wait_for(
+                _collect(),
+                timeout=DEFAULT_GIT_TIMEOUT_SEC,
+            )
         except asyncio.TimeoutError:
+            if job is not None:
+                job.terminate(1)
+                job.close()
+                job = None
             await terminate_process_tree(proc)
             raise TimeoutError("git 只读命令执行超时") from None
-        return proc.returncode or 0, decode_console(stdout_b), decode_console(stderr_b)
+        finally:
+            if job is not None:
+                job.close()
+            close_subprocess_transport(proc)
+        return (
+            proc.returncode or 0,
+            decode_console(stdout_b, truncated=stdout_truncated),
+            decode_console(stderr_b, truncated=stderr_truncated),
+            stdout_truncated,
+        )
 
     async def _op_git_status(self) -> dict[str, Any]:
         self._consume_read_quota("ws.git_status", ".")
-        rc, out, err = await self._run_git_readonly(["status", "--porcelain=v1", "-b"])
+        rc, out, err, truncated = await self._run_git_readonly(
+            ["status", "--porcelain=v1", "-b"],
+            max_stdout_bytes=MAX_GIT_STATUS_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+        )
         if rc != 0:
             raise RuntimeError(err.strip() or f"git status 失败 (exit={rc})")
+        if truncated:
+            last_nl = out.rfind("\n")
+            out = out[: last_nl + 1] if last_nl != -1 else ""
         lines = out.splitlines()
         branch = ""
         entries: list[dict[str, str]] = []
@@ -865,9 +943,10 @@ class WorkspaceBridge:
                 entries.append({"status": line[:2], "path": line[3:]})
         return {
             "branch": branch,
-            "clean": len(entries) == 0,
+            "clean": len(entries) == 0 and not truncated,
             "entries": entries,
             "raw": out,
+            "truncated": truncated,
         }
 
     async def _op_git_diff(self, params: dict[str, Any]) -> str:
@@ -879,10 +958,14 @@ class WorkspaceBridge:
         if raw_path:
             target = self._resolve_in_workspace("ws.git_diff", str(raw_path), for_write=False)
             args.extend(["--", _normalize_rel(target, self.workspace_root)])
-        rc, out, err = await self._run_git_readonly(args)
+        rc, out, err, truncated = await self._run_git_readonly(
+            args,
+            max_stdout_bytes=MAX_GIT_DIFF_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+        )
         if rc != 0:
             raise RuntimeError(err.strip() or f"git diff 失败 (exit={rc})")
-        if len(out) > MAX_GIT_DIFF_CHARS:
+        if truncated or len(out) > MAX_GIT_DIFF_CHARS:
             return out[:MAX_GIT_DIFF_CHARS] + "\n... [git diff 已截断]"
         return out
 

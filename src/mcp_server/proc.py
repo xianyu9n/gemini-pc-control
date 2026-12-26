@@ -92,14 +92,15 @@ def pwsh_executable() -> str:
     raise ToolError("未找到 PowerShell 7 (pwsh.exe)，请先安装")
 
 
-def decode_console(data: bytes) -> str:
+def decode_console(data: bytes, *, truncated: bool = False) -> str:
     """Decode console output: prefer UTF-8, fall back to GBK for legacy tools."""
     if not data:
         return ""
     try:
         return data.decode("utf-8")
-    except UnicodeDecodeError:
-        pass
+    except UnicodeDecodeError as exc:
+        if truncated and exc.end == len(data) and exc.reason == "unexpected end of data":
+            return data[: exc.start].decode("utf-8")
     try:
         return data.decode("gbk")
     except UnicodeDecodeError:
@@ -232,6 +233,31 @@ async def _read_stream_bounded(stream: asyncio.StreamReader | None, max_bytes: i
     if not truncated:
         return bytes(head), False
     return bytes(head) + b"\n...[\xe8\xbe\x93\xe5\x87\xba\xe5\xb7\xb2\xe6\x88\xaa\xe6\x96\xad]...\n" + b"".join(tail), True
+
+
+async def read_stream_head_bounded(stream: asyncio.StreamReader | None, max_bytes: int) -> tuple[bytes, bool]:
+    """Drain *stream* completely while keeping only the first *max_bytes* in RAM."""
+    if stream is None:
+        return b"", False
+    limit = max(0, max_bytes)
+    head = bytearray()
+    truncated = False
+
+    while True:
+        chunk = await stream.read(_STREAM_READ_CHUNK)
+        if not chunk:
+            break
+        if truncated:
+            continue
+        remaining = limit - len(head)
+        if remaining >= len(chunk):
+            head.extend(chunk)
+        else:
+            if remaining > 0:
+                head.extend(chunk[:remaining])
+            truncated = True
+
+    return bytes(head), truncated
 
 
 def attach_cleanup_job(pid: int) -> WindowsJobObject | None:

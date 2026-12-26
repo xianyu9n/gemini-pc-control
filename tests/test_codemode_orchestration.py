@@ -94,6 +94,103 @@ ws.emit("alpha_head", snippet)
     assert audits[0]["detail"]["ops_count"]["read"] == 4
 
 
+def test_op_glob_output_parity_root_and_nested_zero_relpath(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    ws = mcp.workspace
+    (ws / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "root.txt").write_text("ignore\n", encoding="utf-8")
+
+    pkg = ws / "pkg"
+    pkg.mkdir()
+    (pkg / "alpha.py").write_text("a = 1\n", encoding="utf-8")
+    (pkg / "notes.md").write_text("# notes\n", encoding="utf-8")
+
+    sub = pkg / "sub"
+    sub.mkdir()
+    (sub / "beta.py").write_text("b = 2\n", encoding="utf-8")
+    (sub / "data.json").write_text("{}\n", encoding="utf-8")
+
+    pycache = pkg / "__pycache__"
+    pycache.mkdir()
+    (pycache / "cached.py").write_text("c = 3\n", encoding="utf-8")
+
+    other = ws / "other"
+    other.mkdir()
+    (other / "gamma.py").write_text("g = 4\n", encoding="utf-8")
+
+    bridge = WorkspaceBridge(mcp.deps, ws, access_mode="read_only")
+
+    counts = {"stat": 0, "relpath": 0}
+    orig_scandir = os.scandir
+    orig_relpath = os.path.relpath
+
+    class _EntryProxy:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            counts["stat"] += 1
+            return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    class _ScandirProxy:
+        def __init__(self, path: os.PathLike[str] | str) -> None:
+            self._cm = orig_scandir(path)
+
+        def __enter__(self) -> list[_EntryProxy]:
+            return [_EntryProxy(e) for e in self._cm.__enter__()]
+
+        def __exit__(self, *args: object) -> None:
+            self._cm.__exit__(*args)
+
+    def spy_relpath(*args: object, **kwargs: object) -> str:
+        counts["relpath"] += 1
+        return orig_relpath(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _ScandirProxy)
+    monkeypatch.setattr(os.path, "relpath", spy_relpath)
+
+    # root="." returns POSIX paths relative to workspace root in BFS + case-insensitive order
+    root_matches = bridge._op_glob({"pattern": "**/*.py", "root": "."})
+    assert root_matches == ["root.py", "other/gamma.py", "pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 3 non-skipped dirs (other, pkg, pkg/sub) + 4 matching .py files = 7 stat() calls
+    assert counts["stat"] == 7
+
+    # Nested root="pkg" matches against root_prefix while returning workspace-relative paths
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    pkg_matches = bridge._op_glob({"pattern": "**/*.py", "root": "pkg"})
+    assert pkg_matches == ["pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 1 non-skipped dir (pkg/sub) + 2 matching .py files = 3 stat() calls
+    assert counts["stat"] == 3
+
+    # Relative pattern under nested root="pkg" matches against root_prefix ("sub/*.py"), not "pkg/sub/*.py"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    sub_matches = bridge._op_glob({"pattern": "sub/*.py", "root": "pkg"})
+    assert sub_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 2  # 1 dir (pkg/sub) + 1 matching file (pkg/sub/beta.py)
+
+    # Deeper nested root="pkg/sub"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    deep_matches = bridge._op_glob({"pattern": "*.py", "root": "pkg/sub"})
+    assert deep_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 1
+
+
 async def test_git_status_and_git_diff_readonly(mcp: McpEnv) -> None:  # noqa: F811
     subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
@@ -1046,6 +1143,7 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
 ) -> None:
     import asyncio
 
+    from src.codemode import bridge as bridge_mod
     from src.mcp_server.proc import _SENSITIVE_ENV_KEYS
 
     for key in _SENSITIVE_ENV_KEYS:
@@ -1053,28 +1151,53 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
 
     captured_calls: list[tuple[list[str], dict[str, Any]]] = []
 
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
     class _FakeProc:
+        pid = 12345
+
         def __init__(self, stdout: bytes, returncode: int = 0) -> None:
             self._stdout = stdout
             self.returncode = returncode
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
 
         async def communicate(self) -> tuple[bytes, bytes]:
             return self._stdout, b""
 
+        async def wait(self) -> int:
+            return self.returncode
+
+    cfg_proc = _FakeProc(b"filter.probe.clean\ndiff.probe.textconv\n", returncode=0)
+    status_proc = _FakeProc(b"## master\n", returncode=0)
+
     async def _fake_create_subprocess_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
         captured_calls.append((list(cmd), kwargs))
         if len(captured_calls) == 1:
-            return _FakeProc(b"filter.probe.clean\ndiff.probe.textconv\n", returncode=0)
-        return _FakeProc(b"## master\n", returncode=0)
+            return cfg_proc
+        return status_proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
 
     bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
-    rc, out, err = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
+    rc, out, err, truncated = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
     assert rc == 0
     assert out == "## master\n"
     assert err == ""
+    assert truncated is False
     assert len(captured_calls) == 2
+    assert cfg_proc._transport.closed is True
+    assert status_proc._transport.closed is True
 
     cfg_cmd, cfg_kwargs = captured_calls[0]
     assert cfg_cmd == [
@@ -1287,5 +1410,357 @@ async def test_bridge_read_text_sliced_early_stop_read_count(mcp: McpEnv, monkey
     assert read_calls == 2
     assert bytes_read < big_file.stat().st_size
     assert decoded_sizes[-1] < 512
+
+
+async def test_bridge_grep_probes_64kib_and_defers_budget_accounting(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    root = mcp.workspace / "mixed_grep"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 35 binary files * 1.9 MiB = 66.5 MiB (> 64 MiB MAX_SEARCH_TOTAL_BYTES), sorted before text files.
+    bin_size = 1900 * 1024
+    bin_payload = b"\x00" + (b"B" * (bin_size - 32)) + b"GREP_TOKEN_BIN" + (b"B" * 17)
+    bin_paths: set[Path] = set()
+    for idx in range(35):
+        p = root / f"a_bin_{idx:02d}.bin"
+        p.write_bytes(bin_payload)
+        bin_paths.add(p)
+
+    empty_file = root / "z_empty.txt"
+    empty_file.write_bytes(b"")
+    small_files: list[Path] = []
+    for idx in range(5):
+        p = root / f"z_small_{idx:02d}.txt"
+        p.write_text(f"header\nGREP_TOKEN_{idx}\n", encoding="utf-8")
+        small_files.append(p)
+    large_text = root / "z_large.txt"
+    large_text.write_text(("y" * 70_000) + "\nGREP_TOKEN_LARGE\n", encoding="utf-8")
+
+    bytes_read_by_path: dict[Path, int] = {}
+    read_calls_by_path: dict[Path, int] = {}
+    real_open = Path.open
+
+    class CountingReader:
+        def __init__(self, path: Path, inner: Any) -> None:
+            self._path = path
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            read_calls_by_path[self._path] = read_calls_by_path.get(self._path, 0) + 1
+            bytes_read_by_path[self._path] = bytes_read_by_path.get(self._path, 0) + len(data)
+            return data
+
+        def __enter__(self) -> CountingReader:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._inner.__exit__(*exc)
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, mode, *args, **kwargs)
+        if "b" in mode and self.parent == root:
+            return CountingReader(self, handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    matched_paths = sorted(h["path"] for h in hits)
+    assert matched_paths == [
+        "mixed_grep/z_large.txt",
+        "mixed_grep/z_small_00.txt",
+        "mixed_grep/z_small_01.txt",
+        "mixed_grep/z_small_02.txt",
+        "mixed_grep/z_small_03.txt",
+        "mixed_grep/z_small_04.txt",
+    ]
+    for bp in bin_paths:
+        assert read_calls_by_path[bp] == 1
+        assert bytes_read_by_path[bp] == bridge_mod._READ_CHUNK_BYTES
+    assert read_calls_by_path[empty_file] == 1
+    for sp in small_files:
+        assert read_calls_by_path[sp] == 1
+    assert read_calls_by_path[large_text] == 2
+
+    # Deferred scanned_files accounting: binaries must not consume MAX_SEARCH_FILES budget.
+    monkeypatch.setattr(bridge_mod, "MAX_SEARCH_FILES", 2)
+    capped_hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    # z_empty.txt (1st non-binary) + z_large.txt (2nd non-binary in alphabetical order)
+    assert [h["path"] for h in capped_hits] == ["mixed_grep/z_large.txt"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Head-bounded git stream helper, large diff/status truncation, and cleanup
+# ---------------------------------------------------------------------------
+
+
+async def test_read_stream_head_bounded_drains_and_handles_utf8_boundaries() -> None:
+    import asyncio
+
+    from src.mcp_server.proc import decode_console, read_stream_head_bounded
+
+    # None stream
+    assert await read_stream_head_bounded(None, 64) == (b"", False)
+
+    # Under limit
+    r_under = asyncio.StreamReader()
+    r_under.feed_data(b"hello")
+    r_under.feed_eof()
+    assert await read_stream_head_bounded(r_under, 10) == (b"hello", False)
+
+    # Exact limit
+    r_exact = asyncio.StreamReader()
+    r_exact.feed_data(b"0123456789")
+    r_exact.feed_eof()
+    assert await read_stream_head_bounded(r_exact, 10) == (b"0123456789", False)
+
+    # Over limit across multiple chunks: drains all data while keeping only head
+    r_over = asyncio.StreamReader()
+    for _ in range(16):
+        r_over.feed_data(b"A" * 4096)
+    r_over.feed_eof()
+    data, truncated = await read_stream_head_bounded(r_over, 1024)
+    assert truncated is True
+    assert data == b"A" * 1024
+    assert r_over.at_eof()
+
+    # Zero cap still drains stream and marks truncated if any byte was present
+    r_zero = asyncio.StreamReader()
+    r_zero.feed_data(b"xyz")
+    r_zero.feed_eof()
+    assert await read_stream_head_bounded(r_zero, 0) == (b"", True)
+    assert r_zero.at_eof()
+
+    # Truncated multi-byte UTF-8 sequence at buffer tail decodes cleanly without mojibake
+    utf8_raw = "你好世界".encode("utf-8")
+    assert decode_console(utf8_raw[:-1], truncated=True) == "你好世"
+    assert decode_console(utf8_raw[:-2], truncated=True) == "你好世"
+
+
+async def test_op_git_diff_large_diff_truncation_parity_and_bounded_memory(mcp: McpEnv) -> None:  # noqa: F811
+    import tracemalloc
+
+    from src.codemode.bridge import MAX_GIT_DIFF_CHARS
+
+    subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(mcp.workspace), check=True)
+
+    target = mcp.workspace / "large.txt"
+    target.write_text("seed\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "large.txt"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+
+    # Generate a ~4 MiB working-tree diff (> 16x MAX_GIT_DIFF_CHARS)
+    payload_line = ("0123456789abcdef" * 8) + "\n"
+    target.write_text(payload_line * 32_768, encoding="utf-8", newline="\n")
+
+    raw_env = dict(os.environ)
+    raw_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    raw_env["GIT_TERMINAL_PROMPT"] = "0"
+    raw_git = subprocess.run(
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--", "large.txt"],
+        cwd=str(mcp.workspace),
+        env=raw_env,
+        check=True,
+        capture_output=True,
+    )
+    expected = raw_git.stdout.decode("utf-8")[:MAX_GIT_DIFF_CHARS] + "\n... [git diff 已截断]"
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    tracemalloc.start()
+    try:
+        diff_out = await bridge._op_git_diff({"path": "large.txt"})
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert diff_out == expected
+    assert peak < 3 * 1024 * 1024, f"Peak Python memory {peak / (1024 * 1024):.2f} MiB exceeded 3 MiB"
+
+
+async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeJob:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated: list[int] = []
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated.append(exit_code)
+
+        def close(self) -> None:
+            self.closed = True
+
+    jobs: list[_FakeJob] = []
+
+    def _fake_attach_job(pid: int) -> _FakeJob:
+        job = _FakeJob(pid)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", _fake_attach_job)
+
+    # 1. Non-zero exit with over-cap stdout must drain to completion, preserve rc/stderr, and close transport.
+    class _NonZeroProc:
+        pid = 22222
+        returncode = 128
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"X" * 4096)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(b"fatal: bad revision\n")
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+            self.waited = False
+
+        async def wait(self) -> int:
+            self.waited = True
+            return self.returncode
+
+    class _EmptyConfigProc:
+        returncode = 1
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    nz_proc = _NonZeroProc()
+
+    async def _spawn_nz(*cmd: str, **_kwargs: Any) -> Any:
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            return _EmptyConfigProc()
+        return nz_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_nz)
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    rc, out, err, truncated = await bridge._run_git_readonly(["diff"], max_stdout_bytes=128)
+    assert rc == 128
+    assert out == "X" * 128
+    assert err == "fatal: bad revision\n"
+    assert truncated is True
+    assert nz_proc.waited is True
+    assert nz_proc._transport.closed is True
+    assert len(jobs) == 1
+    assert jobs[0].pid == 22222
+    assert jobs[0].terminated == []
+    assert jobs[0].closed is True
+
+    # 2. Timeout must terminate process tree, raise TimeoutError, and close transport in finally.
+    terminated: list[Any] = []
+
+    class _HangingProc:
+        pid = 33333
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()  # never receives EOF
+            self.stderr = asyncio.StreamReader()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            await asyncio.sleep(60)
+            return 0
+
+    hang_proc = _HangingProc()
+
+    async def _spawn_hang(*cmd: str, **_kwargs: Any) -> Any:
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            return _EmptyConfigProc()
+        return hang_proc
+
+    async def _fake_terminate(proc: Any) -> None:
+        terminated.append(proc)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_hang)
+    monkeypatch.setattr(bridge_mod, "terminate_process_tree", _fake_terminate)
+    monkeypatch.setattr(bridge_mod, "DEFAULT_GIT_TIMEOUT_SEC", 0.05)
+
+    with pytest.raises(TimeoutError, match="git 只读命令执行超时"):
+        await bridge._run_git_readonly(["status"])
+
+    assert terminated == [hang_proc]
+    assert hang_proc._transport.closed is True
+    assert len(jobs) == 2
+    assert jobs[1].pid == 33333
+    assert jobs[1].terminated == [1]
+    assert jobs[1].closed is True
+
+
+async def test_op_git_status_truncation_drops_partial_trailing_line(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    raw_status = b"## master\n M alpha.py\n M beta.py\n?? gamma_very_long_name.py\n"
+
+    class _TruncStatusProc:
+        pid = 44444
+        returncode = 0
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(raw_status)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    class _EmptyConfigProc:
+        returncode = 1
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def _spawn_status(*cmd: str, **_kwargs: Any) -> Any:
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            return _EmptyConfigProc()
+        return _TruncStatusProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_status)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+    # Cut mid-way through "?? gamma_very_long_name.py\n"
+    monkeypatch.setattr(bridge_mod, "MAX_GIT_STATUS_BYTES", len(b"## master\n M alpha.py\n M beta.py\n?? gam"))
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    result = await bridge._op_git_status()
+    assert result["branch"] == "master"
+    assert result["clean"] is False
+    assert result["truncated"] is True
+    assert result["entries"] == [
+        {"status": " M", "path": "alpha.py"},
+        {"status": " M", "path": "beta.py"},
+    ]
+    assert "gam" not in result["raw"]
+
 
 

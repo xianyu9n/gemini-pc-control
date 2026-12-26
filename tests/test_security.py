@@ -1250,6 +1250,130 @@ def test_walk_5000_files_zero_per_entry_realpath_calls_and_speedup(
     assert realpath_calls <= 2, f"_op_grep called realpath {realpath_calls} times"
 
 
+def test_op_glob_prefilters_before_stat_zero_relpath_and_enforces_security(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server.server import build_service
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+
+    # Non-matching files and matching .py files across multiple directories
+    for d in range(3):
+        sub = ws / f"pkg_{d}"
+        sub.mkdir()
+        (sub / f"mod_{d}.py").write_text("x = 1\n", encoding="utf-8")
+        for f in range(30):
+            (sub / f"ignore_{f:02d}.txt").write_text("txt\n", encoding="utf-8")
+
+    # SKIP_DIRS directories containing .py files must be skipped before stat()
+    for skipped_name in ("node_modules", "__pycache__", ".git"):
+        skipped = ws / skipped_name
+        skipped.mkdir()
+        (skipped / "skipped.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Protected .env vs allowed .env.example
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / ".env.example").write_text("SECRET=example\n", encoding="utf-8")
+
+    # Simulated Windows reparse point file and directory
+    (ws / "reparse_file.py").write_text("x = 1\n", encoding="utf-8")
+    reparse_dir = ws / "reparse_dir"
+    reparse_dir.mkdir()
+    (reparse_dir / "inside.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Symlinks to outside files/dirs (best-effort on platforms supporting symlinks)
+    outside_file = tmp_path / "outside.py"
+    outside_file.write_text("x = 1\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "escaped.py").write_text("x = 1\n", encoding="utf-8")
+    try:
+        os.symlink(outside_file, ws / "sym_outside.py")
+        os.symlink(outside_dir, ws / "sym_outside_dir")
+    except OSError:
+        pass
+
+    real_is_reparse = bridge_mod._is_reparse_or_symlink
+
+    def spy_reparse(path: Path | str, *, st: os.stat_result | None = None) -> bool:
+        if os.path.basename(str(path)) in {"reparse_file.py", "reparse_dir"}:
+            return True
+        return real_is_reparse(path, st=st)
+
+    monkeypatch.setattr(bridge_mod, "_is_reparse_or_symlink", spy_reparse)
+
+    service = build_service(settings, store)
+    bridge = WorkspaceBridge(service.deps, ws, access_mode="read_only")
+
+    counts = {"stat": 0, "relpath": 0}
+    orig_scandir = os.scandir
+    orig_relpath = os.path.relpath
+
+    class _EntryProxy:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            counts["stat"] += 1
+            return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    class _ScandirProxy:
+        def __init__(self, path: os.PathLike[str] | str) -> None:
+            self._cm = orig_scandir(path)
+
+        def __enter__(self) -> list[_EntryProxy]:
+            return [_EntryProxy(e) for e in self._cm.__enter__()]
+
+        def __exit__(self, *args: object) -> None:
+            self._cm.__exit__(*args)
+
+    def spy_relpath(*args: object, **kwargs: object) -> str:
+        counts["relpath"] += 1
+        return orig_relpath(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _ScandirProxy)
+    monkeypatch.setattr(os.path, "relpath", spy_relpath)
+
+    # 1. Globbing **/*.py: only non-skipped dirs (3 pkg + 1 reparse_dir) + matching .py candidates (3 + 1 reparse)
+    py_matches = bridge._op_glob({"pattern": "**/*.py", "root": "."})
+    assert py_matches == ["pkg_0/mod_0.py", "pkg_1/mod_1.py", "pkg_2/mod_2.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 8, f"expected 8 stat() calls (4 dirs + 4 matching files), got {counts['stat']}"
+
+    # 2. Protected .env is excluded while .env.example is included
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    env_matches = bridge._op_glob({"pattern": ".env*", "root": "."})
+    assert env_matches == [".env.example"]
+    assert counts["relpath"] == 0
+
+    # 3. MAX_SEARCH_FILES caps scanning even when files do not match the glob
+    cap_dir = ws / "cap_test"
+    cap_dir.mkdir()
+    for i in range(15):
+        (cap_dir / f"a_{i:02d}.txt").write_text("x\n", encoding="utf-8")
+    (cap_dir / "z_target.py").write_text("x = 1\n", encoding="utf-8")
+
+    monkeypatch.setattr(bridge_mod, "MAX_SEARCH_FILES", 10)
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    capped = bridge._op_glob({"pattern": "*.py", "root": "cap_test"})
+    assert capped == []
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 0
+
+
 # ---------------------------------------------------------------------------
 # Unified shell tokenization & wrapper unwrapping regression tests
 # ---------------------------------------------------------------------------
