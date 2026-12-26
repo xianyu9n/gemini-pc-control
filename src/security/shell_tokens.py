@@ -7,6 +7,8 @@ reaches policy checks with its true executable and normalized flags.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 import shlex
 from collections.abc import Sequence
@@ -33,6 +35,7 @@ _CMD_PRE_FLAGS = frozenset({
     "/q", "/d", "/a", "/u", "/s",
     "/e:on", "/e:off", "/v:on", "/v:off", "/f:on", "/f:off",
 })
+_CMD_EXEC_FLAGS = frozenset({"/c", "/k", "/r"})
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash"})
 _PWSH_SHELLS = frozenset({"pwsh", "powershell"})
 _LEADING_GROUPING_TOKENS = frozenset({"{", "}", "(", ")", "!"})
@@ -67,6 +70,7 @@ class UnwrapResult:
     nested_commands: tuple[str, ...] = ()
     ambiguous: bool = False
     reason: str = ""
+    unverifiable_encoded: bool = False
 
 
 @dataclass(frozen=True)
@@ -384,24 +388,69 @@ def _extract_posix_shell_nested(tokens: list[str]) -> str | None:
     return None
 
 
-def _extract_pwsh_nested(tokens: list[str]) -> str | None:
-    """Extract the inner command string from ``pwsh -Command '...'`` / ``powershell -c '...'``."""
+def _is_cmd_pre_flag(token: str) -> bool:
+    low = token.lower()
+    return low in _CMD_PRE_FLAGS or (low.startswith("/t:") and len(low) > 3)
+
+
+def _is_pwsh_command_flag(low: str) -> bool:
+    return len(low) >= 2 and "-command".startswith(low)
+
+
+def _is_pwsh_encoded_command_flag(low: str) -> bool:
+    return low == "-ec" or (len(low) >= 2 and "-encodedcommand".startswith(low))
+
+
+def _decode_pwsh_encoded_command(payload: str) -> str | None:
+    text = payload.strip()
+    if not text:
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw or len(raw) % 2 != 0:
+        return None
+    try:
+        decoded = raw.decode("utf-16le")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in decoded:
+        return None
+    cleaned = decoded.lstrip("\ufeff").strip()
+    return cleaned or None
+
+
+def _extract_pwsh_nested(tokens: list[str]) -> tuple[str | None, bool]:
+    """Extract inner command text from PowerShell ``-Command`` / ``-EncodedCommand``.
+
+    Returns ``(nested_command, unverifiable_encoded)``. When ``-EncodedCommand``
+    (or any valid abbreviation) is present with a missing or undecodable payload,
+    ``unverifiable_encoded`` is ``True`` so callers can fail closed.
+    """
     idx = 1
     n = len(tokens)
     while idx < n:
         low = tokens[idx].lower()
-        if low in {"-c", "-command"}:
+        if _is_pwsh_command_flag(low):
             if idx + 1 >= n:
-                return None
-            return " ".join(tokens[idx + 1 :])
+                return None, False
+            return " ".join(tokens[idx + 1 :]), False
+        if _is_pwsh_encoded_command_flag(low):
+            if idx + 1 >= n:
+                return None, True
+            decoded = _decode_pwsh_encoded_command(tokens[idx + 1])
+            if decoded is None:
+                return None, True
+            return decoded, False
         if low in {"-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory", "-wd"}:
             idx += 2
             continue
         if low.startswith("-"):
             idx += 1
             continue
-        return None
-    return None
+        return None, False
+    return None, False
 
 
 def _consume_wrapper_options(
@@ -608,12 +657,12 @@ def unwrap_command_tokens(
 
         cmd = strip_exe_name(tok)
 
-        # Handle Windows `cmd [/q /d ...] /c|/k ...`
+        # Handle Windows `cmd [/q /d /t:xx ...] /c|/k|/r ...`
         if cmd == "cmd":
             scan = idx + 1
-            while scan < n and work[scan].lower() in _CMD_PRE_FLAGS:
+            while scan < n and _is_cmd_pre_flag(work[scan]):
                 scan += 1
-            if scan < n and work[scan].lower() in {"/c", "/k"}:
+            if scan < n and work[scan].lower() in _CMD_EXEC_FLAGS:
                 saw_wrappers.append("cmd")
                 idx = scan + 1
                 if idx < n:
@@ -653,7 +702,16 @@ def unwrap_command_tokens(
             if nested:
                 nested_commands.append(nested)
         elif cmd in _PWSH_SHELLS:
-            nested = _extract_pwsh_nested(work[idx:])
+            nested, unverifiable_encoded = _extract_pwsh_nested(work[idx:])
+            if unverifiable_encoded:
+                return UnwrapResult(
+                    tokens=work[idx:],
+                    saw_wrappers=tuple(saw_wrappers),
+                    nested_commands=tuple(nested_commands),
+                    ambiguous=True,
+                    reason="invalid PowerShell -EncodedCommand payload",
+                    unverifiable_encoded=True,
+                )
             if nested:
                 nested_commands.append(nested)
         break
