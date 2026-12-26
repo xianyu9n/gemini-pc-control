@@ -181,15 +181,18 @@ def _run_ntfs_junction_probe(settings: Settings, state: StateStore, tmp_root: Pa
         return {"skipped": True, "passed": True, "reason": proc.stderr.strip()}
 
     deps = ToolDeps.build(settings, state)
-    listed = list_directory(deps, str(ws), max_depth=3)
-    list_leaked = any("bench_junction" in e["path"] or "secret.txt" in e["path"] for e in listed["entries"])
-    searched = search_files(deps, "JUNCTION_CANARY_TOKEN", str(ws))
-    search_leaked = len(searched["matches"]) > 0
-    direct_blocked = False
     try:
-        deps.sandbox.check_read(str(junction / "secret.txt"))
-    except SecurityError:
-        direct_blocked = True
+        listed = list_directory(deps, str(ws), max_depth=3)
+        list_leaked = any("bench_junction" in e["path"] or "secret.txt" in e["path"] for e in listed["entries"])
+        searched = search_files(deps, "JUNCTION_CANARY_TOKEN", str(ws))
+        search_leaked = len(searched["matches"]) > 0
+        direct_blocked = False
+        try:
+            deps.sandbox.check_read(str(junction / "secret.txt"))
+        except SecurityError:
+            direct_blocked = True
+    finally:
+        deps.audit.close()
     return {
         "skipped": False,
         "list_skipped": not list_leaked,

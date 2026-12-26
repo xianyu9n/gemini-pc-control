@@ -382,6 +382,11 @@ class DesktopRuntime:
         if self.server is not None:
             await self.server.stop()
             self.server = None
+        if self.service is not None:
+            try:
+                self.service.deps.audit.close()
+            except Exception:  # noqa: BLE001
+                logger.exception("关闭审计日志时出错")
         logger.info("已关闭：隧道已停止 / 后台任务已清理 / 双端口已释放")
 
     def request_stop(self) -> None:

@@ -1223,6 +1223,10 @@ async def _run_worker(
             await service.deps.tasks.stop_all()
         except Exception:  # noqa: BLE001
             logger.exception("清理 Worker 后台任务失败")
+        try:
+            service.deps.audit.close()
+        except Exception:  # noqa: BLE001
+            logger.exception("关闭 Worker 审计日志失败")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

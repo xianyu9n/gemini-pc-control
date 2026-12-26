@@ -87,4 +87,8 @@ def fixture() -> Iterator[tuple[Path, ToolDeps]]:
             default_workspaces=[str(ws)], data_dir=root / "data", log_dir=root / "log",
         )
         state = StateStore.create(settings.data_dir / "state.json", [str(ws)])
-        yield ws, ToolDeps.build(settings, state)
+        deps = ToolDeps.build(settings, state)
+        try:
+            yield ws, deps
+        finally:
+            deps.audit.close()

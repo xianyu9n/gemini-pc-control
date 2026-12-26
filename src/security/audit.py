@@ -3,23 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import json
 import logging
 import math
 import os
+import queue
 import re
 import threading
 import time
+import weakref
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, BinaryIO, Callable, Mapping
 
 logger = logging.getLogger("src.security.audit")
 
 DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB
 DEFAULT_BACKUP_COUNT = 5
+DEFAULT_QUEUE_SIZE = 4096
+DEFAULT_IDLE_CLOSE_SECONDS = 1.0
+_MAX_WRITE_BATCH = 256
+_QUEUE_PUT_TIMEOUT = 0.5
 _TAIL_READ_CHUNK = 65536
+
+
+class _FlushRequest:
+    __slots__ = ("done",)
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+
+
+_WAKEUP = object()
+_WriteItem = bytes | _FlushRequest | object
 
 ESTIMATOR_VERSION = "cjk_json_heuristic_v1"
 CODEMODE_TOOLS = frozenset({"run_workspace_script", "run_readonly_workspace_script"})
@@ -484,7 +502,7 @@ def _read_tail_lines(path: Path, max_lines: int) -> list[str]:
 
 
 class AuditLog:
-    """Append-only JSONL writer with size rotation and O(1) in-memory tail cache."""
+    """Append-only JSONL writer with background disk I/O, size rotation, and O(1) in-memory tail cache."""
 
     def __init__(
         self,
@@ -493,13 +511,17 @@ class AuditLog:
         max_tail: int = 500,
         max_bytes: int = DEFAULT_MAX_LOG_BYTES,
         backup_count: int = DEFAULT_BACKUP_COUNT,
+        queue_size: int = DEFAULT_QUEUE_SIZE,
+        idle_close_seconds: float = DEFAULT_IDLE_CLOSE_SECONDS,
     ) -> None:
         self._path = Path(path).resolve(strict=False)
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._max_tail = max(1, int(max_tail))
         self._max_bytes = max(4096, int(max_bytes))
         self._backup_count = max(1, int(backup_count))
+        self._idle_close_seconds = max(0.05, float(idle_close_seconds))
         self._ring: deque[dict[str, Any]] = deque(maxlen=self._max_tail)
         self._session_started_at = _now_iso()
         self._session_tools: dict[str, dict[str, int]] = {}
@@ -508,6 +530,31 @@ class AuditLog:
         self._path.touch(exist_ok=True)
         self._seed_ring()
         self._tool_call_version = 0
+
+        self._handle: BinaryIO | None = None
+        self._current_size: int | None = None
+        self._closed = False
+        self._stop_event = threading.Event()
+        self._write_queue: queue.Queue[_WriteItem] = queue.Queue(maxsize=max(1, int(queue_size)))
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name=f"AuditLog-writer-{self._path.name}",
+            daemon=True,
+        )
+        self._writer_thread.start()
+
+        self_ref = weakref.ref(self)
+
+        def _atexit_close() -> None:
+            inst = self_ref()
+            if inst is not None:
+                try:
+                    inst.close(timeout=2.0)
+                except Exception:  # noqa: BLE001, S110  # pragma: no cover - best effort at interpreter exit
+                    pass
+
+        self._atexit_cb: Callable[[], None] = _atexit_close
+        atexit.register(_atexit_close)
 
     def _seed_ring(self) -> None:
         for line in _read_tail_lines(self._path, self._max_tail):
@@ -525,13 +572,35 @@ class AuditLog:
     def path(self) -> Path:
         return self._path
 
-    def _rotate_if_needed_locked(self, incoming_bytes: int) -> None:
-        try:
-            current_size = self._path.stat().st_size
-        except OSError:
-            return
-        if current_size + incoming_bytes <= self._max_bytes:
-            return
+    # -- background I/O (must hold self._io_lock) --------------------------
+    def _close_handle_io(self) -> None:
+        handle = self._handle
+        self._handle = None
+        self._current_size = None
+        if handle is not None:
+            try:
+                handle.flush()
+            except OSError:
+                pass
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _ensure_open_io(self) -> BinaryIO:
+        if self._handle is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self._path, "ab")
+            self._handle = handle
+            if self._current_size is None:
+                try:
+                    self._current_size = os.fstat(handle.fileno()).st_size
+                except OSError:
+                    self._current_size = 0
+        return self._handle
+
+    def _rotate_io(self) -> None:
+        self._close_handle_io()
         for idx in range(self._backup_count, 0, -1):
             src = self._path if idx == 1 else self._path.with_name(f"{self._path.name}.{idx - 1}")
             dst = self._path.with_name(f"{self._path.name}.{idx}")
@@ -540,6 +609,189 @@ class AuditLog:
                     os.replace(src, dst)
                 except OSError:
                     pass
+        self._current_size = 0
+
+    def _write_lines_io(self, lines: list[bytes]) -> None:
+        if not lines:
+            return
+        try:
+            if self._handle is None:
+                try:
+                    self._current_size = self._path.stat().st_size
+                except OSError:
+                    self._current_size = 0
+            elif self._current_size is None:
+                try:
+                    self._current_size = os.fstat(self._handle.fileno()).st_size
+                except OSError:
+                    self._current_size = 0
+
+            current_size = self._current_size or 0
+            pending: list[bytes] = []
+            pending_bytes = 0
+
+            def _flush_pending() -> None:
+                nonlocal current_size, pending_bytes
+                if not pending:
+                    return
+                handle = self._ensure_open_io()
+                handle.write(b"".join(pending))
+                current_size += pending_bytes
+                self._current_size = current_size
+                pending.clear()
+                pending_bytes = 0
+
+            for line in lines:
+                line_len = len(line)
+                if current_size + pending_bytes + line_len > self._max_bytes:
+                    _flush_pending()
+                    if current_size > 0 and current_size + line_len > self._max_bytes:
+                        self._rotate_io()
+                        current_size = 0
+                pending.append(line)
+                pending_bytes += line_len
+
+            _flush_pending()
+            if self._handle is not None:
+                self._handle.flush()
+        except OSError:
+            logger.exception("写入审计日志失败")
+            self._close_handle_io()
+
+    def _drain_queue_io(
+        self,
+        extra_lines: list[bytes] | None = None,
+        *,
+        close_handle: bool = False,
+    ) -> None:
+        lines: list[bytes] = []
+        flushes: list[threading.Event] = []
+        with self._io_lock:
+            while True:
+                try:
+                    item = self._write_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if isinstance(item, bytes):
+                    lines.append(item)
+                elif isinstance(item, _FlushRequest):
+                    flushes.append(item.done)
+            if extra_lines:
+                lines.extend(extra_lines)
+            if lines:
+                self._write_lines_io(lines)
+            elif self._handle is not None:
+                try:
+                    self._handle.flush()
+                except OSError:
+                    logger.exception("刷新审计日志句柄失败")
+                    self._close_handle_io()
+            if close_handle:
+                self._close_handle_io()
+        for done in flushes:
+            done.set()
+
+    def _writer_loop(self) -> None:
+        while True:
+            try:
+                first = self._write_queue.get(timeout=self._idle_close_seconds)
+            except queue.Empty:
+                with self._io_lock:
+                    self._close_handle_io()
+                if self._stop_event.is_set() and self._write_queue.empty():
+                    break
+                continue
+
+            lines: list[bytes] = []
+            flushes: list[threading.Event] = []
+            stop_after = False
+
+            item: _WriteItem | None = first
+            while item is not None:
+                if isinstance(item, bytes):
+                    lines.append(item)
+                elif isinstance(item, _FlushRequest):
+                    flushes.append(item.done)
+                elif item is _WAKEUP and self._stop_event.is_set():
+                    stop_after = True
+                if len(lines) >= _MAX_WRITE_BATCH:
+                    break
+                try:
+                    item = self._write_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+            if lines or flushes:
+                with self._io_lock:
+                    if lines:
+                        self._write_lines_io(lines)
+                    elif self._handle is not None:
+                        try:
+                            self._handle.flush()
+                        except OSError:
+                            logger.exception("刷新审计日志句柄失败")
+                            self._close_handle_io()
+                for done in flushes:
+                    done.set()
+
+            if (stop_after or self._stop_event.is_set()) and self._write_queue.empty():
+                with self._io_lock:
+                    self._close_handle_io()
+                break
+
+    def _enqueue_with_backpressure(self, encoded: bytes) -> None:
+        if not self._stop_event.is_set() and self._writer_thread.is_alive():
+            try:
+                self._write_queue.put(encoded, timeout=_QUEUE_PUT_TIMEOUT)
+                return
+            except queue.Full:
+                pass
+        self._drain_queue_io([encoded], close_handle=self._closed)
+
+    # -- lifecycle ---------------------------------------------------------
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until all previously recorded entries and rotations are flushed to disk."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._lock:
+            closed = self._closed
+        if closed or not self._writer_thread.is_alive():
+            if self._writer_thread.is_alive() and threading.current_thread() is not self._writer_thread:
+                remaining = max(0.0, deadline - time.monotonic())
+                self._writer_thread.join(timeout=remaining)
+            self._drain_queue_io(close_handle=closed)
+            return (not self._writer_thread.is_alive()) if closed else True
+
+        req = _FlushRequest()
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            self._write_queue.put(req, timeout=remaining)
+        except queue.Full:
+            return False
+        remaining = max(0.0, deadline - time.monotonic())
+        if req.done.wait(timeout=remaining):
+            return True
+        if not self._writer_thread.is_alive():
+            self._drain_queue_io(close_handle=self._closed)
+            return True
+        return False
+
+    def close(self, timeout: float = 5.0) -> bool:
+        """Flush all queued entries, stop the writer thread, and close the file handle."""
+        with self._lock:
+            self._closed = True
+        try:
+            atexit.unregister(self._atexit_cb)
+        except Exception:  # noqa: BLE001, S110  # pragma: no cover - defensive
+            pass
+        self._stop_event.set()
+        try:
+            self._write_queue.put_nowait(_WAKEUP)
+        except queue.Full:
+            pass
+        if self._writer_thread.is_alive() and threading.current_thread() is not self._writer_thread:
+            self._writer_thread.join(timeout=max(0.0, float(timeout)))
+        self._drain_queue_io(close_handle=True)
+        return not self._writer_thread.is_alive()
 
     # -- writes ------------------------------------------------------------
     def record(
@@ -575,10 +827,9 @@ class AuditLog:
         }
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
         encoded = line.encode("utf-8")
+        needs_fallback = False
+        was_closed = False
         with self._lock:
-            self._rotate_if_needed_locked(len(encoded))
-            with open(self._path, "ab") as handle:
-                handle.write(encoded)
             evicted = self._ring[0] if len(self._ring) == self._ring.maxlen else None
             self._ring.append(entry)
             _accumulate_tool_entry(self._session_tools, entry)
@@ -586,6 +837,17 @@ class AuditLog:
                 self._tool_call_version += 1
                 self._token_stats_cache.clear()
             listeners = list(self._listeners)
+            if self._closed:
+                was_closed = True
+            else:
+                try:
+                    self._write_queue.put_nowait(encoded)
+                except queue.Full:
+                    needs_fallback = True
+        if was_closed:
+            self._drain_queue_io([encoded], close_handle=True)
+        elif needs_fallback:
+            self._enqueue_with_backpressure(encoded)
         for listener in listeners:
             try:
                 listener(entry)

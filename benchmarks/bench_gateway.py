@@ -95,7 +95,10 @@ async def gateway() -> AsyncIterator[Gateway]:
         (ws / "example.txt").write_bytes(b"synthetic\n" * 20)
         (ws / "example.bin").write_bytes(b"0123456789ABCDEF" * 4096)
         service = build_service(settings, store)
-        token = _mint_access_token(service, settings)
+        try:
+            token = _mint_access_token(service, settings)
+        finally:
+            service.deps.audit.close()
         paths: list[Path] = []
 
         def command(path: Path) -> list[str]:

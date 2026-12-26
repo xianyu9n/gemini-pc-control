@@ -27,18 +27,25 @@ from src.tunnel.tailscale import TailscaleTunnel
 def test_audit_log_ring_buffer_and_rotation(tmp_path: Path) -> None:
     path = tmp_path / "audit.jsonl"
     log = AuditLog(path, max_tail=10, max_bytes=4096, backup_count=2)
-    for idx in range(60):
-        log.tool_call(tool="read_file", ok=True, arguments={"idx": idx, "pad": "x" * 120})
-    # Rotation occurred
-    assert path.with_name("audit.jsonl.1").exists()
-    # Ring tail returns last 10 entries in O(1) without reading whole file
-    tail = log.tail(10)
-    assert len(tail) == 10
-    assert tail[-1]["arguments"]["idx"] == 59
+    try:
+        for idx in range(60):
+            log.tool_call(tool="read_file", ok=True, arguments={"idx": idx, "pad": "x" * 120})
+        assert log.flush() is True
+        # Rotation occurred
+        assert path.with_name("audit.jsonl.1").exists()
+        # Ring tail returns last 10 entries in O(1) without reading whole file
+        tail = log.tail(10)
+        assert len(tail) == 10
+        assert tail[-1]["arguments"]["idx"] == 59
 
-    # Reloading a fresh AuditLog seeds ring from file tail
-    reloaded = AuditLog(path, max_tail=10)
-    assert reloaded.tail(5)[-1]["arguments"]["idx"] == 59
+        # Reloading a fresh AuditLog seeds ring from file tail
+        reloaded = AuditLog(path, max_tail=10)
+        try:
+            assert reloaded.tail(5)[-1]["arguments"]["idx"] == 59
+        finally:
+            reloaded.close()
+    finally:
+        log.close()
 
 
 async def test_ui_csp_uses_nonce_without_unsafe_inline(settings: Settings, store: StateStore) -> None:

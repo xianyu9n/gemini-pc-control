@@ -581,26 +581,29 @@ async def run_agent_protocol_suite_async() -> dict[str, Any]:
         store = StateStore.create(settings.data_dir / "state.json", [str(ws)])
         store.set(approval_mode="gemini_chat")
         service = build_service(settings, store)
-        server = DualPortServer.from_settings(
-            settings,
-            store,
-            mcp_app=service.mcp_app,
-            extra_public_routes=service.extra_routes,
-            public_middleware=service.middleware,
-        )
-        await server.start()
         try:
-            token = _mint_access_token(service, settings)
-            async with httpx.AsyncClient(base_url=settings.public_base_url, timeout=30.0, trust_env=False) as client:
-                rpc = _McpRpcClient(client, token)
-                schema = await _eval_schema(rpc)
-                payload = await _eval_payload_efficiency(rpc, ws, files)
-                summarizer = _eval_summarizer(ws)
-                errors = await _eval_error_ergonomics(rpc, ws, outside_file)
-                workflows = await _eval_workflows(rpc, ws, files)
+            server = DualPortServer.from_settings(
+                settings,
+                store,
+                mcp_app=service.mcp_app,
+                extra_public_routes=service.extra_routes,
+                public_middleware=service.middleware,
+            )
+            await server.start()
+            try:
+                token = _mint_access_token(service, settings)
+                async with httpx.AsyncClient(base_url=settings.public_base_url, timeout=30.0, trust_env=False) as client:
+                    rpc = _McpRpcClient(client, token)
+                    schema = await _eval_schema(rpc)
+                    payload = await _eval_payload_efficiency(rpc, ws, files)
+                    summarizer = _eval_summarizer(ws)
+                    errors = await _eval_error_ergonomics(rpc, ws, outside_file)
+                    workflows = await _eval_workflows(rpc, ws, files)
+            finally:
+                await service.deps.tasks.stop_all()
+                await server.stop()
         finally:
-            await service.deps.tasks.stop_all()
-            await server.stop()
+            service.deps.audit.close()
 
         return {
             "schema": schema,

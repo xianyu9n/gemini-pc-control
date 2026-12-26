@@ -40,12 +40,16 @@ def _slope(points: list[tuple[int, float]]) -> float:
 def _rotation(g: Gateway) -> dict[str, int]:
     directory = g.deps.settings.data_dir
     audit = AuditLog(directory / "rotation.jsonl", max_bytes=4096, backup_count=2)
-    for i in range(64):
-        audit.record("synthetic", ok=True, detail={"sequence": i, "pad": "x" * 512})
+    try:
+        for i in range(64):
+            audit.record("synthetic", ok=True, detail={"sequence": i, "pad": "x" * 512})
+    finally:
+        audit.close()
     files = list(directory.glob("rotation.jsonl*"))
     if len(files) < 2:
         raise RuntimeError("synthetic rotation never occurred")
     size = sum(p.stat().st_size for p in files)
+    g.deps.audit.flush()
     actual = sum(p.stat().st_size for p in directory.glob("audit.jsonl*"))
     if not actual:
         raise RuntimeError("expected a real audit log in the isolated fixture")
