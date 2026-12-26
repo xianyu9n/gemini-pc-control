@@ -1819,7 +1819,8 @@ async def test_codemode_git_readonly_ignores_malicious_git_config(
     py_exe = sys.executable.replace("\\", "/")
 
     def _marker_cmd(marker: Path) -> str:
-        return f'"{py_exe}" -c "open(r\'{marker}\', \'w\').write(\'hit\')"'
+        marker_posix = str(marker).replace("\\", "/")
+        return f'"{py_exe}" -c "open(\'{marker_posix}\', \'w\').write(\'hit\')"'
 
     subprocess.run(["git", "config", "core.fsmonitor", _marker_cmd(fsmonitor_marker)], cwd=ws, check=True, capture_output=True)
     subprocess.run(["git", "config", "diff.external", _marker_cmd(diff_marker)], cwd=ws, check=True, capture_output=True)
@@ -1832,13 +1833,19 @@ async def test_codemode_git_readonly_ignores_malicious_git_config(
 
     # Also test an [include] directive with a dotted filter driver name.
     extra_cfg = ws / "extra_git_cfg"
-    extra_cfg.write_text(
-        f'[filter "inc.driver"]\n'
-        f"\tclean = {_marker_cmd(included_filter_marker)}\n"
-        f"\trequired = true\n",
-        encoding="utf-8",
+    subprocess.run(
+        ["git", "config", "--file", str(extra_cfg), "filter.inc.driver.clean", _marker_cmd(included_filter_marker)],
+        cwd=ws,
+        check=True,
+        capture_output=True,
     )
-    subprocess.run(["git", "config", "include.path", str(extra_cfg)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "--file", str(extra_cfg), "filter.inc.driver.required", "true"],
+        cwd=ws,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "config", "include.path", extra_cfg.as_posix()], cwd=ws, check=True, capture_output=True)
     (ws / ".gitattributes").write_text("* filter=probe diff=probe\n*.inc filter=inc.driver\n", encoding="utf-8")
 
     markers = [
