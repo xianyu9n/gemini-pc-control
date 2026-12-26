@@ -688,3 +688,157 @@ ws.emit("json_ok", json.loads('{"ok": true}')["ok"])
         "json_ok": True,
     }
 
+
+async def test_readonly_git_blocks_repo_hooks_and_sanitizes_env(
+    mcp: McpEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import sys
+
+    from src.mcp_server.proc import _SENSITIVE_ENV_KEYS
+
+    for key in _SENSITIVE_ENV_KEYS:
+        monkeypatch.setenv(key, f"dummy-{key.lower()}")
+
+    subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(mcp.workspace), check=True)
+
+    (mcp.workspace / ".gitattributes").write_text("demo.txt diff=canary\n", encoding="utf-8")
+    tracked = mcp.workspace / "demo.txt"
+    tracked.write_text("line1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitattributes", "demo.txt"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+    tracked.write_text("line1\nline2\n", encoding="utf-8")
+
+    canary_dir = tmp_path / "canaries"
+    canary_dir.mkdir()
+    hook_script = canary_dir / "record_hook.py"
+    hook_script.write_text(
+        "import os, pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[1])\n"
+        "leaked = [k for k in sys.argv[2:] if k in os.environ]\n"
+        "out.write_text('ran:' + ','.join(leaked), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    fsmonitor_canary = canary_dir / "fsmonitor.txt"
+    diff_canary = canary_dir / "diff_external.txt"
+    textconv_canary = canary_dir / "textconv.txt"
+    py_exe = Path(sys.executable).as_posix()
+    hook_posix = hook_script.as_posix()
+    secret_args = " ".join(sorted(_SENSITIVE_ENV_KEYS))
+
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "core.fsmonitor",
+            f'"{py_exe}" "{hook_posix}" "{fsmonitor_canary.as_posix()}" {secret_args}',
+        ],
+        cwd=str(mcp.workspace),
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "diff.external",
+            f'"{py_exe}" "{hook_posix}" "{diff_canary.as_posix()}" {secret_args}',
+        ],
+        cwd=str(mcp.workspace),
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "config",
+            "diff.canary.textconv",
+            f'"{py_exe}" "{hook_posix}" "{textconv_canary.as_posix()}" {secret_args}',
+        ],
+        cwd=str(mcp.workspace),
+        check=True,
+    )
+
+    script = """
+st = ws.git_status()
+diff = ws.git_diff("demo.txt")
+ws.emit("clean", st["clean"])
+ws.emit("entries", st["entries"])
+ws.emit("has_line2", "+line2" in diff)
+"""
+    res = await call_tool(
+        mcp,
+        "run_readonly_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "intent_summary": "验证只读 Git 命令禁用仓库本地钩子并隔离环境变量",
+            "script": script,
+        },
+    )
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True, payload
+    assert payload["emitted"]["clean"] is False
+    assert any(entry["path"] == "demo.txt" for entry in payload["emitted"]["entries"])
+    assert payload["emitted"]["has_line2"] is True
+    assert not fsmonitor_canary.exists(), "core.fsmonitor must not execute"
+    assert not diff_canary.exists(), "diff.external must not execute"
+    assert not textconv_canary.exists(), "diff.<driver>.textconv must not execute"
+
+
+async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.mcp_server.proc import _SENSITIVE_ENV_KEYS
+
+    for key in _SENSITIVE_ENV_KEYS:
+        monkeypatch.setenv(key, f"dummy-{key.lower()}")
+
+    captured: dict[str, Any] = {}
+
+    class _FakeProc:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"## master\n", b""
+
+    async def _fake_create_subprocess_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = kwargs
+        return _FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    rc, out, err = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
+    assert rc == 0
+    assert out == "## master\n"
+    assert err == ""
+
+    cmd = captured["cmd"]
+    assert cmd[:11] == [
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "protocol.ext.allow=never",
+    ]
+    assert cmd[11:] == ["status", "--porcelain=v1", "-b"]
+
+    env = captured["kwargs"]["env"]
+    assert isinstance(env, dict)
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    upper_keys = {k.upper() for k in env}
+    for key in _SENSITIVE_ENV_KEYS:
+        assert key not in upper_keys, f"{key} leaked into git subprocess env"
+
+
