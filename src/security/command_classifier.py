@@ -973,12 +973,19 @@ def _is_critical_segment(
         return None
     if _depth > _MAX_CRITICAL_NESTED_DEPTH:
         return "嵌套命令层级过深，需要 PIN 确认"
-    # Skip PowerShell variable / hashtable key assignments only (e.g. "$body = ..." or "Cmd = $p.CommandLine")
-    if is_pwsh and len(tokens) >= 2 and tokens[1] == "=":
-        if tokens[0].startswith("$") or (_PWSH_IDENT_RE.fullmatch(tokens[0]) and len(tokens) <= 3):
-            return None
+    # For PowerShell hashtable key assignments (e.g. "Cmd = $p.CommandLine" or "Cmd = Stop-Process"),
+    # strip the "<key> =" prefix and recursively inspect the right-hand side.
+    if is_pwsh and len(tokens) >= 2 and tokens[1] == "=" and _PWSH_IDENT_RE.fullmatch(tokens[0]):
+        return _is_critical_segment(
+            tokens[2:],
+            is_pwsh=is_pwsh,
+            sandbox=sandbox,
+            cwd=cwd,
+            _depth=_depth + 1,
+            raw_tokens=raw_tokens[2:] if raw_tokens is not None else None,
+        )
 
-    unwrapped = unwrap_command_tokens(tokens, raw_tokens=raw_tokens)
+    unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh, raw_tokens=raw_tokens)
     if unwrapped.ambiguous:
         return f"命令包装器参数无法安全解析 ({unwrapped.reason})，需要 PIN 确认"
     for wrapper in unwrapped.saw_wrappers:

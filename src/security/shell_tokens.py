@@ -13,6 +13,17 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
+_PWSH_ASSIGN_OPS = frozenset({"=", "+=", "-=", "*=", "/=", "%=", "??="})
+_PWSH_ASSIGN_OP_PATTERN = r"(?:\+=|-=|\*=|/=|%=|\?\?=|=)"
+_PWSH_TYPE_PREFIX_PATTERN = r"(?:\[(?:[^\[\]]|\[[^\]]*\])+\])"
+_PWSH_VAR_PATTERN = r"\$(?:\{[^}]+\}|[A-Za-z0-9_]+(?::[A-Za-z0-9_]+)?)(?:\.[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\])*"
+_PWSH_TYPE_CONSTRAINT_RE = re.compile(rf"^{_PWSH_TYPE_PREFIX_PATTERN}+$")
+_PWSH_VAR_LHS_RE = re.compile(rf"^{_PWSH_TYPE_PREFIX_PATTERN}*{_PWSH_VAR_PATTERN}$")
+_PWSH_COMPACT_ASSIGN_RE = re.compile(
+    rf"^{_PWSH_TYPE_PREFIX_PATTERN}*{_PWSH_VAR_PATTERN}{_PWSH_ASSIGN_OP_PATTERN}((?:(?!=).*)?)$",
+    re.DOTALL,
+)
+_PWSH_ATTACHED_OP_RE = re.compile(rf"^{_PWSH_ASSIGN_OP_PATTERN}((?!=).+)$", re.DOTALL)
 _NUMERIC_FLAG_RE = re.compile(r"^(?:[+-]\d+|--\d+)$")
 _PWSH_HERESTRING_RE = re.compile(
     r"""@'[ \t]*\r?\n.*?\r?\n'@|@"[ \t]*\r?\n.*?\r?\n"@""",
@@ -484,22 +495,67 @@ def _consume_wrapper_options(
     return idx, False, ""
 
 
+def _consume_pwsh_var_assignment(work: list[str], idx: int) -> int | None:
+    """Strip one leading PowerShell variable assignment at ``work[idx]``.
+
+    Handles spaced (``$x = cmd``, ``$x += cmd``), compact (``$x=cmd``, ``$x= cmd``,
+    ``$x =cmd``), and type-constrained (``[string]$x = cmd``, ``[string] $x = cmd``)
+    assignments. Mutates ``work`` in place when a compact right-hand token is split
+    out and returns the next index to inspect, or ``None`` if ``work[idx]`` does not
+    start a PowerShell variable assignment.
+    """
+    n = len(work)
+    scan = idx
+    while scan < n and _PWSH_TYPE_CONSTRAINT_RE.fullmatch(work[scan]):
+        scan += 1
+    if scan >= n:
+        return None
+
+    tok = work[scan]
+    compact = _PWSH_COMPACT_ASSIGN_RE.fullmatch(tok)
+    if compact is not None:
+        rhs = compact.group(1)
+        if rhs:
+            work[scan] = rhs
+            return scan
+        return scan + 1
+
+    if _PWSH_VAR_LHS_RE.fullmatch(tok) and scan + 1 < n:
+        op_tok = work[scan + 1]
+        if op_tok in _PWSH_ASSIGN_OPS:
+            return scan + 2
+        attached = _PWSH_ATTACHED_OP_RE.fullmatch(op_tok)
+        if attached is not None:
+            work[scan + 1] = attached.group(1)
+            return scan + 1
+
+    return None
+
+
 def unwrap_command_tokens(
     tokens: list[str],
     *,
     allow_env_assignments: bool = True,
     raw_tokens: Sequence[str] | None = None,
+    is_pwsh: bool = False,
 ) -> UnwrapResult:
-    """Strip inline POSIX env assignments, control prefixes, redirections, and wrappers."""
+    """Strip inline env/PowerShell assignments, control prefixes, redirections, and wrappers."""
+    work = list(tokens)
     idx = 0
-    n = len(tokens)
+    n = len(work)
     raw_seq = raw_tokens if raw_tokens is not None and len(raw_tokens) == n else None
     saw_wrappers: list[str] = []
     nested_commands: list[str] = []
 
     while idx < n:
-        tok = tokens[idx]
-        raw_tok = raw_seq[idx] if raw_seq is not None else None
+        if is_pwsh:
+            next_idx = _consume_pwsh_var_assignment(work, idx)
+            if next_idx is not None:
+                idx = next_idx
+                continue
+
+        tok = work[idx]
+        raw_tok = raw_seq[idx] if (raw_seq is not None and tok == tokens[idx]) else None
 
         if tok in _LEADING_GROUPING_TOKENS:
             idx += 1
@@ -522,30 +578,30 @@ def unwrap_command_tokens(
             continue
         if redir_kind == "malformed":
             return UnwrapResult(
-                tokens=tokens[idx:],
+                tokens=work[idx:],
                 saw_wrappers=tuple(saw_wrappers),
                 nested_commands=tuple(nested_commands),
                 ambiguous=True,
                 reason=redir_reason,
             )
         if redir_kind == "separated":
-            if idx + 1 >= n or not tokens[idx + 1]:
+            if idx + 1 >= n or not work[idx + 1]:
                 return UnwrapResult(
-                    tokens=tokens[idx:],
+                    tokens=work[idx:],
                     saw_wrappers=tuple(saw_wrappers),
                     nested_commands=tuple(nested_commands),
                     ambiguous=True,
                     reason=f"missing redirection target for: {tok}",
                 )
-            next_raw = raw_seq[idx + 1] if raw_seq is not None else None
-            next_redir_kind, _ = _classify_leading_redirection(tokens[idx + 1], next_raw)
+            next_raw = raw_seq[idx + 1] if (raw_seq is not None and work[idx + 1] == tokens[idx + 1]) else None
+            next_redir_kind, _ = _classify_leading_redirection(work[idx + 1], next_raw)
             if next_redir_kind != "none":
                 return UnwrapResult(
-                    tokens=tokens[idx:],
+                    tokens=work[idx:],
                     saw_wrappers=tuple(saw_wrappers),
                     nested_commands=tuple(nested_commands),
                     ambiguous=True,
-                    reason=f"malformed redirection target: {tok} {tokens[idx + 1]}",
+                    reason=f"malformed redirection target: {tok} {work[idx + 1]}",
                 )
             idx += 2
             continue
@@ -555,13 +611,13 @@ def unwrap_command_tokens(
         # Handle Windows `cmd [/q /d ...] /c|/k ...`
         if cmd == "cmd":
             scan = idx + 1
-            while scan < n and tokens[scan].lower() in _CMD_PRE_FLAGS:
+            while scan < n and work[scan].lower() in _CMD_PRE_FLAGS:
                 scan += 1
-            if scan < n and tokens[scan].lower() in {"/c", "/k"}:
+            if scan < n and work[scan].lower() in {"/c", "/k"}:
                 saw_wrappers.append("cmd")
                 idx = scan + 1
                 if idx < n:
-                    rest = tokens[idx:]
+                    rest = work[idx:]
                     if len(rest) == 1 and any(ch in rest[0] for ch in (" ", "\t", ";", "&", "|", "\n", "\r")):
                         nested_commands.append(rest[0])
                 continue
@@ -571,11 +627,11 @@ def unwrap_command_tokens(
         if spec is not None:
             saw_wrappers.append(cmd)
             next_idx, ambiguous, reason = _consume_wrapper_options(
-                cmd, spec, tokens, idx + 1, nested_commands
+                cmd, spec, work, idx + 1, nested_commands
             )
             if ambiguous:
                 return UnwrapResult(
-                    tokens=tokens[next_idx:],
+                    tokens=work[next_idx:],
                     saw_wrappers=tuple(saw_wrappers),
                     nested_commands=tuple(nested_commands),
                     ambiguous=True,
@@ -583,27 +639,27 @@ def unwrap_command_tokens(
                 )
             idx = next_idx
             if spec.allow_env_after:
-                while idx < n and is_env_assignment(tokens[idx]):
+                while idx < n and is_env_assignment(work[idx]):
                     idx += 1
             continue
 
         # Capture nested command strings for eval and POSIX/PowerShell subshells without hiding the command itself
         if cmd == "eval":
-            nested = _extract_eval_nested(tokens[idx:])
+            nested = _extract_eval_nested(work[idx:])
             if nested:
                 nested_commands.append(nested)
         elif cmd in _POSIX_SHELLS:
-            nested = _extract_posix_shell_nested(tokens[idx:])
+            nested = _extract_posix_shell_nested(work[idx:])
             if nested:
                 nested_commands.append(nested)
         elif cmd in _PWSH_SHELLS:
-            nested = _extract_pwsh_nested(tokens[idx:])
+            nested = _extract_pwsh_nested(work[idx:])
             if nested:
                 nested_commands.append(nested)
         break
 
     return UnwrapResult(
-        tokens=tokens[idx:],
+        tokens=work[idx:],
         saw_wrappers=tuple(saw_wrappers),
         nested_commands=tuple(nested_commands),
         ambiguous=False,

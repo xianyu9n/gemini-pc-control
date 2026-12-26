@@ -2179,4 +2179,75 @@ async def test_shell_tools_require_pin_and_block_execution_for_prefixed_critical
     assert canary_path.exists() is False, (tool_name, label)
 
 
+@pytest.mark.parametrize("command", [
+    "$x = Stop-Computer",
+    "$x=Stop-Computer",
+    "$x += Stop-Computer",
+    "$x -= Stop-Computer",
+    "$x =Stop-Computer",
+    "$x= Stop-Computer",
+    "[string]$x = Stop-Computer",
+    "[string] $x = Stop-Computer",
+    "[string]$x=Stop-Computer",
+    "$a = $b = Stop-Computer",
+    "$a=$b=Stop-Computer",
+    r"$x = Remove-Item C:\ -Recurse -Force",
+    r"$x=Remove-Item C:\ -Recurse -Force",
+    "$global:x = & Stop-Computer",
+    'pwsh -NoProfile -Command "$x = Stop-Computer"',
+])
+def test_command_guard_blocks_pwsh_assignment_wrapped_destructive(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="pwsh")
+    with pytest.raises(SecurityError):
+        check_command(command)
+
+
+def test_command_guard_blocks_nested_pwsh_assignment_from_bash() -> None:
+    with pytest.raises(SecurityError):
+        check_command('pwsh -NoProfile -Command "$x = Stop-Computer"', shell="git_bash")
+
+
+@pytest.mark.parametrize("command", [
+    "$x = Invoke-WebRequest https://example.com",
+    "$x=Invoke-WebRequest https://example.com",
+    "$x += Invoke-WebRequest https://example.com",
+    "$x -= Start-Process calc",
+    "[string]$x = Invoke-WebRequest https://example.com",
+    "[string] $x = Start-Process calc",
+    "$a = $b = Start-Process calc",
+    "$a=$b=Start-Process calc",
+    "Cmd = Stop-Process",
+    "[PSCustomObject]@{\n    Cmd = Stop-Process -Name notepad\n}",
+    "a = b = c = d = e = f = $p.CommandLine",
+])
+def test_classifier_catches_pwsh_assignment_wrapped_critical(
+    command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, "pwsh", sandbox, cwd=ws)
+    assert risk == "critical", command
+
+
+@pytest.mark.parametrize("command", [
+    '$body = "hello"',
+    "$x = $p.CommandLine",
+    "$x = [string]$y",
+    "$x = Invoke-WebRequest -MaximumRedirection 0 http://127.0.0.1:18766/api/ping",
+    "[PSCustomObject]@{\n    PID = $p.ProcessId\n    Cmd = $p.CommandLine\n}",
+])
+def test_classifier_preserves_benign_pwsh_assignments(
+    command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, "pwsh", sandbox, cwd=ws)
+    assert risk == "high_risk", command
+
+
 
