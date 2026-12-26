@@ -242,6 +242,31 @@ async def test_authorize_redirects_to_chinese_approval_page(oauth: LiveOAuth) ->
     assert page.headers["cache-control"] == "no-store"
 
 
+async def test_oauth_pages_focus_visible_styles(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    approval_page = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert approval_page.status_code == 200
+    redirect_page = await approve(oauth, ticket)
+    assert redirect_page.status_code == 200
+
+    for page_html in (approval_page.text, redirect_page.text):
+        assert "--focus-ring:#38bdf8" in page_html
+        assert "--focus-width:2px" in page_html
+        assert "--focus-offset:2px" in page_html
+        assert "button:focus-visible" in page_html
+        assert "a:focus-visible" in page_html
+        assert "input:focus-visible" in page_html
+        assert "@media (forced-colors: active)" in page_html
+        assert "outline:2px solid Highlight" in page_html
+        assert "outline:none" not in page_html.lower()
+        assert "outline: none" not in page_html.lower()
+        assert "outline:0" not in page_html.lower()
+        assert "outline: 0" not in page_html.lower()
+    assert '<a class="approve"' in redirect_page.text
+
+
 async def test_authorize_rejects_unregistered_redirect(oauth: LiveOAuth) -> None:
     client = await register(oauth)
     _verifier, challenge = pkce_pair()

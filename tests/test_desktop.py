@@ -148,6 +148,25 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "/audit/stats" in html
 
 
+async def test_panel_html_focus_visible_styles(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+    assert "--focus-ring:#38bdf8" in html
+    assert "--focus-width:2px" in html
+    assert "--focus-offset:2px" in html
+    assert "button:focus-visible" in html
+    assert "label.opt:has(input:focus-visible)" in html
+    assert ".chk:has(input:focus-visible)" in html
+    assert ".seg button:focus-visible" in html
+    assert "@media (forced-colors: active)" in html
+    assert "outline:2px solid Highlight" in html
+    assert "outline:none" not in html.lower()
+    assert "outline: none" not in html.lower()
+    assert "outline:0" not in html.lower()
+    assert "outline: 0" not in html.lower()
+
+
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
     response = await desktop.admin.patch("/api/state", json={"sandbox_mode": "full_disk"})
     assert response.status_code == 200

@@ -104,8 +104,9 @@ def _page(title: str, body: str, *, status: int = 200, headers: dict[str, str] |
 """ + extra_head + """
 <title>""" + _esc(title) + """</title>
 <style>
-:root { color-scheme: dark; }
+:root { color-scheme: dark; --focus-ring:#38bdf8; --focus-width:2px; --focus-offset:2px; }
 * { box-sizing: border-box; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline:var(--focus-width) solid var(--focus-ring); outline-offset:var(--focus-offset); }
 body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
   background:radial-gradient(1200px 600px at 50% -10%, #123b2f 0%, #0b1220 55%, #080d16 100%);
   color:#e6edf7; font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; padding:24px; }
@@ -128,7 +129,7 @@ p.lead { color:#a9bad3; font-size:13.5px; line-height:1.7; margin:0 0 16px; }
   color:#fecaca; font-size:12.5px; line-height:1.7; }
 label { display:block; font-size:13px; color:#a9bad3; margin:14px 0 6px; }
 input[type=password] { width:100%; padding:12px 14px; border-radius:10px; border:1px solid #24344f;
-  background:#0a1320; color:#e6edf7; font-size:14px; outline:none; }
+  background:#0a1320; color:#e6edf7; font-size:14px; }
 input[type=password]:focus { border-color:#38bdf8; }
 .err { margin-top:12px; padding:10px 12px; border-radius:9px; background:#2a0f12; border:1px solid #7f1d1d;
   color:#fecaca; font-size:13px; }
@@ -141,6 +142,9 @@ button { flex:1; padding:12px 16px; border-radius:10px; border:1px solid transpa
 .hint { margin-top:16px; font-size:11.5px; color:#6f83a0; line-height:1.6; }
 @media (prefers-reduced-motion: no-preference) { .card { animation:rise .25s ease-out; } }
 @keyframes rise { from { transform:translateY(8px); opacity:.7; } to { transform:none; opacity:1; } }
+@media (forced-colors: active) {
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible { outline:2px solid Highlight; outline-offset:var(--focus-offset); }
+}
 </style></head><body><div class="card">
 <div class="brand"><div class="logo">&gt;_</div><div><h1>Gemini PC Control</h1>
 <div class="sub">本机 MCP 远程控制 · 主人授权页</div></div></div>
