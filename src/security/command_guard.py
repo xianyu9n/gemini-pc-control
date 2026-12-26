@@ -54,9 +54,9 @@ def _tokenize_segment(segment: str, *, posix: bool = True) -> list[str]:
     return tokenize_segment(segment, posix=posix).tokens
 
 
-def _unwrap_tokens(tokens: list[str]) -> list[str]:
+def _unwrap_tokens(tokens: list[str], *, is_pwsh: bool = False) -> list[str]:
     """Strip common shell wrapper prefixes and inline env assignments to inspect the real command."""
-    return unwrap_command_tokens(tokens).tokens
+    return unwrap_command_tokens(tokens, is_pwsh=is_pwsh).tokens
 
 
 def _is_root_target(token: str) -> bool:
@@ -144,8 +144,14 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
                 raise SecurityError("已拦截高危命令: 毁灭性删除（Remove-Item 根目录 -Recurse -Force）")
 
 
-def _check_segment_tokens(tokens: list[str], raw_segment: str, *, depth: int = 0) -> None:
-    unwrapped = unwrap_command_tokens(tokens)
+def _check_segment_tokens(
+    tokens: list[str],
+    raw_segment: str,
+    *,
+    is_pwsh: bool = False,
+    depth: int = 0,
+) -> None:
+    unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh)
     _check_unwrapped_tokens(unwrapped.tokens, raw_segment)
     if unwrapped.ambiguous:
         # Defense in depth: even when a wrapper receives an unrecognized flag,
@@ -154,7 +160,7 @@ def _check_segment_tokens(tokens: list[str], raw_segment: str, *, depth: int = 0
         while scan < len(unwrapped.tokens) and unwrapped.tokens[scan].startswith("-"):
             scan += 1
         if scan < len(unwrapped.tokens):
-            fallback = unwrap_command_tokens(unwrapped.tokens[scan:])
+            fallback = unwrap_command_tokens(unwrapped.tokens[scan:], is_pwsh=is_pwsh)
             _check_unwrapped_tokens(fallback.tokens, raw_segment)
             for nested in fallback.nested_commands:
                 _check_command_recursive(nested, shell=None, depth=depth + 1)
@@ -169,18 +175,19 @@ def _segments(command: str) -> list[str]:
 def _check_command_recursive(command: str, *, shell: str | None = None, depth: int = 0) -> None:
     if depth > _MAX_NESTED_DEPTH:
         raise SecurityError("已拦截高危命令: 嵌套命令层级过深")
-    is_pwsh = (shell or "").strip().lower() == "pwsh"
+    is_pwsh = (shell or "").strip().lower() in {"pwsh", "powershell"}
     for segment in _segments(command):
         if is_pwsh:
-            views = [tokenize_segment(segment, posix=False).tokens]
+            views = [(tokenize_segment(segment, posix=False).tokens, True)]
         else:
-            views = [tokenize_segment(segment, posix=True).tokens]
+            posix_tokens = tokenize_segment(segment, posix=True).tokens
+            views = [(posix_tokens, shell is None)]
             if shell is None or "\\" in segment:
                 win_tokens = tokenize_segment(segment, posix=False).tokens
-                if win_tokens != views[0]:
-                    views.append(win_tokens)
-        for tokens in views:
-            _check_segment_tokens(tokens, segment, depth=depth)
+                if win_tokens != posix_tokens:
+                    views.append((win_tokens, shell is None))
+        for tokens, view_is_pwsh in views:
+            _check_segment_tokens(tokens, segment, is_pwsh=view_is_pwsh, depth=depth)
 
 
 def check_command(command: str, shell: str | None = None) -> None:
