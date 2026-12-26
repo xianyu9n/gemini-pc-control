@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -52,6 +53,11 @@ MAX_SANDBOX_MOUNT_FILES = 5000
 MAX_SANDBOX_MOUNT_DIRS = 2000
 MAX_SANDBOX_MOUNT_TOTAL_BYTES = 64 * 1024 * 1024
 _COPY_CHUNK_BYTES = 64 * 1024
+_HARDLINK_DISABLE_ERRNOS = frozenset(
+    code
+    for name in ("EXDEV", "ENOTSUP", "EOPNOTSUPP", "EPERM", "EMLINK")
+    if (code := getattr(errno, name, None)) is not None
+)
 
 MIN_NODE_VERSION = (24, 20, 0)
 _VALID_DISTROS = frozenset({"none", "alpine"})
@@ -242,6 +248,57 @@ def _copy_regular_file_safe(src_path: str, dst_path: Path, *, max_bytes: int) ->
     return written, False
 
 
+def _stage_regular_file(
+    src_path: str,
+    dst_path: Path,
+    *,
+    src_stat: os.stat_result,
+    max_bytes: int,
+    allow_hardlink: bool,
+) -> tuple[int | None, bool, bool]:
+    """Stage a regular file via hardlink when eligible, falling back to safe copy.
+
+    Returns ``(bytes_staged, exceeded_budget, next_allow_hardlink)``.
+    """
+    if allow_hardlink and (src_stat.st_mode & stat_mod.S_IWRITE) != 0:
+        try:
+            os.link(src_path, dst_path)
+        except OSError as exc:
+            next_allow = False if exc.errno in _HARDLINK_DISABLE_ERRNOS else allow_hardlink
+            copied, exceeded = _copy_regular_file_safe(src_path, dst_path, max_bytes=max_bytes)
+            return copied, exceeded, next_allow
+
+        try:
+            dst_st = os.lstat(dst_path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                dst_path.unlink(missing_ok=True)
+            return None, False, allow_hardlink
+
+        if (
+            is_reparse_or_symlink(dst_path, st=dst_st)
+            or not stat_mod.S_ISREG(dst_st.st_mode)
+            or (
+                src_stat.st_ino
+                and dst_st.st_ino
+                and (dst_st.st_ino != src_stat.st_ino or dst_st.st_dev != src_stat.st_dev)
+            )
+        ):
+            with contextlib.suppress(OSError):
+                dst_path.unlink(missing_ok=True)
+            return None, False, allow_hardlink
+
+        if dst_st.st_size > max_bytes:
+            with contextlib.suppress(OSError):
+                dst_path.unlink(missing_ok=True)
+            return None, True, allow_hardlink
+
+        return dst_st.st_size, False, allow_hardlink
+
+    copied, exceeded = _copy_regular_file_safe(src_path, dst_path, max_bytes=max_bytes)
+    return copied, exceeded, allow_hardlink
+
+
 def _stage_filtered_workspace(
     source_root: Path,
     sandbox: Sandbox,
@@ -251,13 +308,15 @@ def _stage_filtered_workspace(
     max_total_bytes: int = MAX_SANDBOX_MOUNT_TOTAL_BYTES,
 ) -> _StagedWorkspace:
     """Create a temporary directory containing only regular, non-protected files from *source_root*."""
+    canonical_root = Path(os.path.realpath(str(source_root)))
     staged_root = Path(tempfile.mkdtemp(prefix="gpc-linux-sandbox-"))
     file_count = 0
     dir_count = 0
     total_bytes = 0
     truncated = False
+    allow_hardlink = True
     try:
-        queue: deque[tuple[Path, Path]] = deque([(source_root, staged_root)])
+        queue: deque[tuple[Path, Path]] = deque([(canonical_root, staged_root)])
         while queue:
             src_dir, dst_dir = queue.popleft()
             try:
@@ -270,7 +329,7 @@ def _stage_filtered_workspace(
                     st = item.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if is_reparse_or_symlink(item.path, st=st) or sandbox.is_protected(item.path):
+                if is_reparse_or_symlink(item.path, st=st) or sandbox.is_protected_resolved(item.path):
                     continue
                 if stat_mod.S_ISDIR(st.st_mode):
                     if item.name.lower() in SKIP_DIRS:
@@ -293,17 +352,19 @@ def _stage_filtered_workspace(
                     if st.st_size > remaining:
                         truncated = True
                         continue
-                    copied, exceeded_budget = _copy_regular_file_safe(
+                    staged_bytes, exceeded_budget, allow_hardlink = _stage_regular_file(
                         item.path,
                         dst_dir / item.name,
+                        src_stat=st,
                         max_bytes=remaining,
+                        allow_hardlink=allow_hardlink,
                     )
                     if exceeded_budget:
                         truncated = True
-                    if copied is None:
+                    if staged_bytes is None:
                         continue
                     file_count += 1
-                    total_bytes += copied
+                    total_bytes += staged_bytes
     except BaseException:
         _cleanup_staged_workspace(staged_root)
         raise

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -642,3 +643,276 @@ async def test_run_linux_sandbox_distinguishes_normal_exit_vs_wasm_trap(
     assert r_trap["infra_error"] is True
     infra_events = [e for e in service.deps.audit.tail(10) if e["event"] == "linux_sandbox_infra_error"]
     assert infra_events and infra_events[-1]["error"] == "guest_infra_error"
+
+
+def test_stage_filtered_workspace_hardlinks_writable_files_on_same_fs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    src_file = ws / "hello.txt"
+    nested = ws / "sub" / "nested.txt"
+    nested.parent.mkdir()
+    nested.write_text("nested data\n", encoding="utf-8")
+
+    # Force tempfile.mkdtemp onto the same filesystem as tmp_path so hardlinks always apply.
+    stage_parent = tmp_path / "staging"
+    stage_parent.mkdir()
+    orig_mkdtemp = tools_sandbox.tempfile.mkdtemp
+    monkeypatch.setattr(
+        tools_sandbox.tempfile,
+        "mkdtemp",
+        lambda prefix="": orig_mkdtemp(prefix=prefix, dir=stage_parent),
+    )
+
+    staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
+    try:
+        staged_hello = staged.root / "hello.txt"
+        staged_nested = staged.root / "sub" / "nested.txt"
+        assert staged_hello.read_text(encoding="utf-8") == "hello world\n"
+        assert staged_nested.read_text(encoding="utf-8") == "nested data\n"
+
+        src_st = os.lstat(src_file)
+        dst_st = os.lstat(staged_hello)
+        assert dst_st.st_ino == src_st.st_ino
+        assert dst_st.st_dev == src_st.st_dev
+
+        nested_src_st = os.lstat(nested)
+        nested_dst_st = os.lstat(staged_nested)
+        assert nested_dst_st.st_ino == nested_src_st.st_ino
+        assert nested_dst_st.st_dev == nested_src_st.st_dev
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+    assert not staged.root.exists()
+    assert src_file.read_text(encoding="utf-8") == "hello world\n"
+    assert nested.read_text(encoding="utf-8") == "nested data\n"
+
+
+@pytest.mark.parametrize(
+    "err_code",
+    [errno.EXDEV, errno.EPERM, errno.EMLINK]
+    + ([errno.ENOTSUP] if hasattr(errno, "ENOTSUP") else []),
+)
+def test_stage_filtered_workspace_disables_hardlink_and_falls_back_to_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    err_code: int,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (ws / "b.txt").write_text("beta\n", encoding="utf-8")
+    (ws / "c.txt").write_text("gamma\n", encoding="utf-8")
+
+    link_calls: list[tuple[str, Path]] = []
+
+    def _failing_link(src: str, dst: Path) -> None:
+        link_calls.append((src, dst))
+        raise OSError(err_code, "hardlink unsupported")
+
+    monkeypatch.setattr(tools_sandbox.os, "link", _failing_link)
+
+    staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
+    try:
+        assert staged.truncated is False
+        assert len(link_calls) == 1
+        assert (staged.root / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+        assert (staged.root / "b.txt").read_text(encoding="utf-8") == "beta\n"
+        assert (staged.root / "c.txt").read_text(encoding="utf-8") == "gamma\n"
+        assert (staged.root / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+
+def test_stage_filtered_workspace_copies_readonly_source_without_mutating_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    ro_file = ws / "a_readonly.txt"
+    ro_file.write_text("read only content\n", encoding="utf-8")
+    rw_file = ws / "z_writable.txt"
+    rw_file.write_text("writable content\n", encoding="utf-8")
+
+    stage_parent = tmp_path / "staging"
+    stage_parent.mkdir()
+    orig_mkdtemp = tools_sandbox.tempfile.mkdtemp
+    monkeypatch.setattr(
+        tools_sandbox.tempfile,
+        "mkdtemp",
+        lambda prefix="": orig_mkdtemp(prefix=prefix, dir=stage_parent),
+    )
+
+    os.chmod(ro_file, stat_mod.S_IREAD)
+    try:
+        ro_st_before = os.lstat(ro_file)
+        assert (ro_st_before.st_mode & stat_mod.S_IWRITE) == 0
+
+        staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
+        try:
+            staged_ro = staged.root / "a_readonly.txt"
+            staged_rw = staged.root / "z_writable.txt"
+            assert staged_ro.read_text(encoding="utf-8") == "read only content\n"
+            assert staged_rw.read_text(encoding="utf-8") == "writable content\n"
+
+            # Read-only source must be copied (different inode), while subsequent writable file still hardlinks.
+            assert os.lstat(staged_ro).st_ino != ro_st_before.st_ino
+            assert os.lstat(staged_rw).st_ino == os.lstat(rw_file).st_ino
+        finally:
+            tools_sandbox._cleanup_staged_workspace(staged.root)
+
+        assert not staged.root.exists()
+        ro_st_after = os.lstat(ro_file)
+        assert (ro_st_after.st_mode & stat_mod.S_IWRITE) == 0
+    finally:
+        os.chmod(ro_file, stat_mod.S_IREAD | stat_mod.S_IWRITE)
+
+
+def test_stage_filtered_workspace_rejects_symlink_toctou_during_hardlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET\n", encoding="utf-8")
+    target_file = ws / "race.txt"
+    target_file.write_text("benign\n", encoding="utf-8")
+
+    stage_parent = tmp_path / "staging"
+    stage_parent.mkdir()
+    orig_mkdtemp = tools_sandbox.tempfile.mkdtemp
+    monkeypatch.setattr(
+        tools_sandbox.tempfile,
+        "mkdtemp",
+        lambda prefix="": orig_mkdtemp(prefix=prefix, dir=stage_parent),
+    )
+
+    orig_link = os.link
+    symlink_supported = True
+
+    def _toctou_swap_link(src: str, dst: Path) -> None:
+        nonlocal symlink_supported
+        if Path(src).name == "race.txt":
+            Path(src).unlink()
+            try:
+                os.symlink(outside_secret, src)
+            except OSError:
+                symlink_supported = False
+                raise
+        orig_link(src, dst)
+
+    monkeypatch.setattr(tools_sandbox.os, "link", _toctou_swap_link)
+
+    staged = tools_sandbox._stage_filtered_workspace(ws.resolve(), service.deps.sandbox)
+    try:
+        if not symlink_supported:
+            pytest.skip("symlinks not permitted in this environment")
+        assert not (staged.root / "race.txt").exists()
+        assert not (staged.root / "race.txt").is_symlink()
+        assert (staged.root / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+
+def test_stage_filtered_workspace_rejects_oversized_growth_toctou_during_hardlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    grow_file = ws / "grow.txt"
+    grow_file.write_bytes(b"a" * 5)
+
+    stage_parent = tmp_path / "staging"
+    stage_parent.mkdir()
+    orig_mkdtemp = tools_sandbox.tempfile.mkdtemp
+    monkeypatch.setattr(
+        tools_sandbox.tempfile,
+        "mkdtemp",
+        lambda prefix="": orig_mkdtemp(prefix=prefix, dir=stage_parent),
+    )
+
+    orig_link = os.link
+
+    def _grow_before_link(src: str, dst: Path) -> None:
+        if Path(src).name == "grow.txt":
+            Path(src).write_bytes(b"a" * 200)
+        orig_link(src, dst)
+
+    monkeypatch.setattr(tools_sandbox.os, "link", _grow_before_link)
+
+    staged = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_total_bytes=50,
+    )
+    try:
+        assert staged.truncated is True
+        assert not (staged.root / "grow.txt").exists()
+        assert (staged.root / "hello.txt").read_text(encoding="utf-8") == "hello world\n"
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
+
+def test_stage_filtered_workspace_uses_is_protected_resolved_with_identical_exclusions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "hello.txt").write_text("hello\n", encoding="utf-8")
+    (ws / ".env.example").write_text("EXAMPLE=1\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / ".env.local").write_text("LOCAL=1\n", encoding="utf-8")
+    sub = ws / "sub"
+    sub.mkdir()
+    (sub / "ok.txt").write_text("ok\n", encoding="utf-8")
+    (sub / ".env.prod").write_text("PROD=1\n", encoding="utf-8")
+    data_dir = ws / "data"
+    data_dir.mkdir()
+    (data_dir / "oauth_store.json").write_text('{"token":"x"}\n', encoding="utf-8")
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(ws)},
+        data_dir=data_dir,
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "state.json", [str(ws)])
+    service = build_service(settings, store)
+    sandbox = service.deps.sandbox
+
+    resolved_calls: list[str] = []
+    orig_is_protected_resolved = sandbox.is_protected_resolved
+
+    def _fail_is_protected(raw: Path | str) -> bool:
+        raise AssertionError(f"unexpected sandbox.is_protected call for {raw}")
+
+    def _spy_is_protected_resolved(path: Path | str) -> bool:
+        resolved_calls.append(str(path))
+        return orig_is_protected_resolved(path)
+
+    monkeypatch.setattr(sandbox, "is_protected", _fail_is_protected)
+    monkeypatch.setattr(sandbox, "is_protected_resolved", _spy_is_protected_resolved)
+
+    # Also exercise canonicalizing a symlinked source_root when symlinks are supported.
+    entry_root = ws
+    ws_alias = tmp_path / "ws_alias"
+    try:
+        os.symlink(ws, ws_alias)
+        entry_root = ws_alias
+    except OSError:
+        pass
+
+    staged = tools_sandbox._stage_filtered_workspace(entry_root, sandbox)
+    try:
+        assert resolved_calls, "expected is_protected_resolved to be invoked"
+        assert (staged.root / "hello.txt").is_file()
+        assert (staged.root / ".env.example").is_file()
+        assert (staged.root / "sub" / "ok.txt").is_file()
+        assert not (staged.root / ".env").exists()
+        assert not (staged.root / ".env.local").exists()
+        assert not (staged.root / "sub" / ".env.prod").exists()
+        assert not (staged.root / "data").exists()
+        assert not (staged.root / "data" / "oauth_store.json").exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+
