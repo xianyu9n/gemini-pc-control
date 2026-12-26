@@ -25,8 +25,9 @@ from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_token
 # ---------------------------------------------------------------------------
 # Command guard
 # ---------------------------------------------------------------------------
-_SEGMENT_SPLIT = re.compile(r"[;&|\r\n]+")
+_FALLBACK_SEGMENT_SPLIT = re.compile(r"[;&|\r\n(){}]+")
 _MAX_NESTED_DEPTH = 4
+_PARAM_EXPANSION_BREAK_CHARS = frozenset({";", "&", "|", "\r", "\n", "(", ")", "{", "`"})
 
 _DISK_CMD_BLOCKERS = {
     "format-volume": "格式化磁盘（PowerShell 磁盘命令）",
@@ -162,15 +163,421 @@ def _check_segment_tokens(tokens: list[str], raw_segment: str, *, depth: int = 0
         _check_command_recursive(nested, shell=None, depth=depth + 1)
 
 
-def _segments(command: str) -> list[str]:
-    return [segment.strip() for segment in _SEGMENT_SPLIT.split(command) if segment.strip()]
+def _find_simple_param_expansion_end(command: str, brace_idx: int) -> int | None:
+    """Return closing ``}`` index for simple ``${VAR}`` expansions so ``rm -rf ${HOME}`` stays intact."""
+    n = len(command)
+    j = brace_idx + 1
+    while j < n:
+        ch = command[j]
+        if ch == "}":
+            return j
+        if ch in _PARAM_EXPANSION_BREAK_CHARS or ch in ("'", '"'):
+            return None
+        j += 1
+    return None
+
+
+def _split_command_segments(command: str, *, is_pwsh: bool) -> tuple[list[str], int] | None:
+    """Split a command on unquoted separators and grouping delimiters while respecting quotes.
+
+    Returns ``(segments, max_group_depth)`` or ``None`` on unbalanced quotes / unclosed here-strings.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    here_quote: str | None = None
+    group_depth = 0
+    max_group_depth = 0
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if here_quote is not None:
+            if ch in ("\r", "\n"):
+                buf.append(ch)
+                i += 1
+                while i < n and command[i] in ("\r", "\n"):
+                    buf.append(command[i])
+                    i += 1
+                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
+                    buf.append(here_quote)
+                    buf.append("@")
+                    i += 2
+                    here_quote = None
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
+                j = i + 2
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                if j < n and command[j] in ("\r", "\n"):
+                    here_quote = command[i + 1]
+                    buf.append(command[i : j + 1])
+                    i = j + 1
+                    continue
+            if not is_pwsh and ch == "$" and i + 1 < n and command[i + 1] == "'":
+                in_single = True
+                in_ansi_single = True
+                buf.append("$'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                in_ansi_single = False
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                buf.append(ch)
+                i += 1
+                continue
+            if not is_pwsh and ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if is_pwsh and ch == "`" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and command[i + 1] == "{":
+                end_brace = _find_simple_param_expansion_end(command, i + 1)
+                if end_brace is not None:
+                    buf.append(command[i : end_brace + 1])
+                    i = end_brace + 1
+                    continue
+            if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
+                if ch in ("(", "{"):
+                    group_depth += 1
+                    if group_depth > max_group_depth:
+                        max_group_depth = group_depth
+                elif ch in (")", "}"):
+                    group_depth = max(0, group_depth - 1)
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf.clear()
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+
+        if in_single:
+            if in_ansi_single and ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi_single = False
+            buf.append(ch)
+            i += 1
+            continue
+
+        # in_double
+        if not is_pwsh and ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if is_pwsh and ch == "`" and i + 1 < n:
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
+            buf.append('""')
+            i += 2
+            continue
+        if ch == '"':
+            in_double = False
+        buf.append(ch)
+        i += 1
+
+    if in_single or in_double or here_quote is not None:
+        return None
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments, max_group_depth
+
+
+def _scan_balanced_paren(command: str, start: int, *, is_pwsh: bool) -> tuple[str, int]:
+    """Extract inner command text for ``$(...)`` or ``@(...)`` starting after ``(``."""
+    depth = 1
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    here_quote: str | None = None
+    i = start
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if here_quote is not None:
+            if ch in ("\r", "\n"):
+                i += 1
+                while i < n and command[i] in ("\r", "\n"):
+                    i += 1
+                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
+                    i += 2
+                    here_quote = None
+                continue
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
+                j = i + 2
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                if j < n and command[j] in ("\r", "\n"):
+                    here_quote = command[i + 1]
+                    i = j + 1
+                    continue
+            if not is_pwsh and ch == "$" and i + 1 < n and command[i + 1] == "'":
+                in_single = True
+                in_ansi_single = True
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                in_ansi_single = False
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                i += 1
+                continue
+            if not is_pwsh and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if is_pwsh and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return command[start:i], i + 1
+            i += 1
+            continue
+
+        if in_single:
+            if in_ansi_single and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi_single = False
+            i += 1
+            continue
+
+        # in_double
+        if not is_pwsh and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if is_pwsh and ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
+            i += 2
+            continue
+        if ch == '"':
+            in_double = False
+        i += 1
+
+    # Unclosed substitution: return trailing text so blocked tokens still fail closed.
+    return command[start:], n
+
+
+def _scan_backtick_substitution(command: str, start: int, *, inside_double: bool) -> tuple[str, int]:
+    """Extract inner command text for POSIX `` `...` `` command substitutions."""
+    buf: list[str] = []
+    i = start
+    n = len(command)
+    unescape_targets = ("\\", "$", "`", '"') if inside_double else ("\\", "$", "`")
+
+    while i < n:
+        ch = command[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = command[i + 1]
+            if nxt in unescape_targets:
+                buf.append(nxt)
+            else:
+                buf.append(ch)
+                buf.append(nxt)
+            i += 2
+            continue
+        if ch == "`":
+            return "".join(buf), i + 1
+        buf.append(ch)
+        i += 1
+
+    # Unclosed backtick: return trailing text so blocked tokens still fail closed.
+    return "".join(buf), n
+
+
+def _extract_command_substitutions(command: str, *, is_pwsh: bool) -> list[str]:
+    """Extract unescaped ``$(...)``, ``@(...)``, and backtick substitutions outside single quotes."""
+    extracted: list[str] = []
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    here_quote: str | None = None
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if here_quote is not None:
+            if ch in ("\r", "\n"):
+                i += 1
+                while i < n and command[i] in ("\r", "\n"):
+                    i += 1
+                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
+                    i += 2
+                    here_quote = None
+                continue
+            if here_quote == '"':
+                if is_pwsh and ch == "`" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "$" and i + 1 < n and command[i + 1] == "(":
+                    inner, i = _scan_balanced_paren(command, i + 2, is_pwsh=is_pwsh)
+                    if inner.strip():
+                        extracted.append(inner)
+                    continue
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
+                j = i + 2
+                while j < n and command[j] in (" ", "\t"):
+                    j += 1
+                if j < n and command[j] in ("\r", "\n"):
+                    here_quote = command[i + 1]
+                    i = j + 1
+                    continue
+            if not is_pwsh and ch == "$" and i + 1 < n and command[i + 1] == "'":
+                in_single = True
+                in_ansi_single = True
+                i += 2
+                continue
+            if ch == "'":
+                in_single = True
+                in_ansi_single = False
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                i += 1
+                continue
+            if not is_pwsh and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if is_pwsh and ch == "`" and i + 1 < n:
+                i += 2
+                continue
+            if ch in ("$", "@") and i + 1 < n and command[i + 1] == "(":
+                inner, i = _scan_balanced_paren(command, i + 2, is_pwsh=is_pwsh)
+                if inner.strip():
+                    extracted.append(inner)
+                continue
+            if not is_pwsh and ch == "`":
+                inner, i = _scan_backtick_substitution(command, i + 1, inside_double=False)
+                if inner.strip():
+                    extracted.append(inner)
+                continue
+            i += 1
+            continue
+
+        if in_single:
+            if in_ansi_single and ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+                in_ansi_single = False
+            i += 1
+            continue
+
+        # in_double: both bash and pwsh expand $(...) here; bash also expands `...`
+        if not is_pwsh and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if is_pwsh and ch == "`" and i + 1 < n:
+            i += 2
+            continue
+        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
+            i += 2
+            continue
+        if ch == '"':
+            in_double = False
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and command[i + 1] == "(":
+            inner, i = _scan_balanced_paren(command, i + 2, is_pwsh=is_pwsh)
+            if inner.strip():
+                extracted.append(inner)
+            continue
+        if not is_pwsh and ch == "`":
+            inner, i = _scan_backtick_substitution(command, i + 1, inside_double=True)
+            if inner.strip():
+                extracted.append(inner)
+            continue
+        i += 1
+
+    return extracted
+
+
+def _segments(command: str, *, is_pwsh: bool = False) -> list[str]:
+    split_res = _split_command_segments(command, is_pwsh=is_pwsh)
+    if split_res is None:
+        return [segment.strip() for segment in _FALLBACK_SEGMENT_SPLIT.split(command) if segment.strip()]
+    return split_res[0]
 
 
 def _check_command_recursive(command: str, *, shell: str | None = None, depth: int = 0) -> None:
     if depth > _MAX_NESTED_DEPTH:
         raise SecurityError("已拦截高危命令: 嵌套命令层级过深")
     is_pwsh = (shell or "").strip().lower() == "pwsh"
-    for segment in _segments(command):
+
+    for inner in _extract_command_substitutions(command, is_pwsh=is_pwsh):
+        _check_command_recursive(inner, shell=shell, depth=depth + 1)
+
+    split_res = _split_command_segments(command, is_pwsh=is_pwsh)
+    if split_res is None:
+        segments = [segment.strip() for segment in _FALLBACK_SEGMENT_SPLIT.split(command) if segment.strip()]
+    else:
+        segments, max_group_depth = split_res
+        if depth + max_group_depth > _MAX_NESTED_DEPTH:
+            raise SecurityError("已拦截高危命令: 嵌套命令层级过深")
+
+    for segment in segments:
         if is_pwsh:
             views = [tokenize_segment(segment, posix=False).tokens]
         else:
