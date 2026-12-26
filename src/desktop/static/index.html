@@ -43,6 +43,9 @@ label.opt { display:flex; align-items:center; gap:9px; padding:8px 10px; border:
 label.opt:has(input:checked) { border-color:#0ea5a4; background:#08211f; }
 label.opt input { accent-color:#14b8a6; }
 .opt-note { color:var(--muted); font-size:11.5px; margin-top:-2px; }
+label.opt-note { display:block; margin:0 0 6px; }
+fieldset { border:0; margin:0; padding:0; min-width:0; }
+fieldset legend { padding:0; margin:0 0 8px; }
 .toggle-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; }
 .chk { display:flex; align-items:center; gap:9px; background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:8px 10px; font-size:12.5px; cursor:pointer; }
 .chk input { accent-color:#14b8a6; }
@@ -151,14 +154,17 @@ td.right { text-align:right; }
 
     <section class="card">
       <h2><span class="dot"></span>安全模式（热切换）</h2>
-      <label class="opt"><input type="radio" name="sandbox" value="whitelist"><span>白名单沙盒（推荐）</span></label>
-      <label class="opt"><input type="radio" name="sandbox" value="full_disk"><span>全盘访问（仍硬保护凭证与系统目录）</span></label>
+      <fieldset>
+        <legend class="opt-note">沙盒访问模式</legend>
+        <label class="opt"><input type="radio" name="sandbox" value="whitelist"><span>白名单沙盒（推荐）</span></label>
+        <label class="opt"><input type="radio" name="sandbox" value="full_disk"><span>全盘访问（仍硬保护凭证与系统目录）</span></label>
+      </fieldset>
       <div class="opt-note" style="margin:8px 0 10px">审批策略：常规操作由沙盒白名单与写前快照兜底自动放行；极高危操作固定在 Gemini 对话内验证审批 PIN。</div>
       <div class="row"><span class="k">Shell 引擎</span><span class="v">
         <label style="display:inline-flex;gap:6px;margin-right:10px"><input id="chk-git-bash" type="checkbox"> Git Bash</label>
         <label style="display:inline-flex;gap:6px"><input id="chk-pwsh" type="checkbox"> PowerShell 7</label>
       </span></div>
-      <div class="row"><span class="k">默认 Shell</span><span class="v">
+      <div class="row"><label class="k" for="select-shell">默认 Shell</label><span class="v">
         <select id="select-shell" style="background:#0b1524;color:#e6edf7;border:1px solid #1f2c45;border-radius:8px;padding:5px 8px">
           <option value="git_bash">git_bash</option><option value="pwsh">pwsh</option>
         </select>
@@ -168,6 +174,7 @@ td.right { text-align:right; }
     <section class="card">
       <h2><span class="dot"></span>工作区白名单</h2>
       <div id="ws-list" class="ws-list"></div>
+      <label class="opt-note" for="ws-input">新增工作区路径</label>
       <div class="ws-add"><input id="ws-input" placeholder="D:\Projects\demo（绝对路径）"><button id="btn-ws-add" class="small">添加</button></div>
       <div class="opt-note" style="margin-top:8px">白名单模式下，所有工具只能读写这些目录。</div>
     </section>
@@ -231,11 +238,12 @@ td.right { text-align:right; }
         <span class="dot"></span>工具 I/O 估算 Token
         <span class="tok-head">
           <span class="seg" role="tablist" aria-label="统计范围">
-            <button id="btn-tok-session" class="active" type="button">本次运行</button>
-            <button id="btn-tok-ring" type="button">近期日志</button>
+            <button id="btn-tok-session" class="active" type="button" role="tab" aria-selected="true" aria-controls="tok-panel" tabindex="0">本次运行</button>
+            <button id="btn-tok-ring" type="button" role="tab" aria-selected="false" aria-controls="tok-panel" tabindex="-1">近期日志</button>
           </span>
         </span>
       </h2>
+      <div id="tok-panel" role="tabpanel" aria-labelledby="btn-tok-session">
       <div class="kpi-grid">
         <div class="kpi">
           <div class="label">估算总 Token（I/O）</div>
@@ -278,6 +286,7 @@ td.right { text-align:right; }
         </thead>
         <tbody id="tok-tool-body"><tr><td colspan="8" class="empty">暂无统计数据</td></tr></tbody>
       </table>
+      </div>
       <div class="opt-note" style="margin-top:8px">说明：仅基于工具入参/出参 UTF-8 体积的确定性启发式估算（est_*_tokens），不包含模型系统提示词、历史对话或真实计费账单。</div>
     </section>
 
@@ -616,6 +625,32 @@ td.right { text-align:right; }
     });
     el('btn-tok-session').addEventListener('click', function () { setTokenScope('session'); });
     el('btn-tok-ring').addEventListener('click', function () { setTokenScope('ring'); });
+    var tokenTablist = document.querySelector('#token-stats-card .seg[role="tablist"]');
+    if (tokenTablist) {
+      tokenTablist.addEventListener('keydown', function (event) {
+        var tabNodes = [el('btn-tok-session'), el('btn-tok-ring')];
+        var tabScopes = ['session', 'ring'];
+        var currentIndex = tabNodes.indexOf(document.activeElement);
+        if (currentIndex < 0) {
+          currentIndex = tokenStatsScope === 'ring' ? 1 : 0;
+        }
+        var nextIndex = -1;
+        if (event.key === 'ArrowRight') {
+          nextIndex = (currentIndex + 1) % tabNodes.length;
+        } else if (event.key === 'ArrowLeft') {
+          nextIndex = (currentIndex - 1 + tabNodes.length) % tabNodes.length;
+        } else if (event.key === 'Home') {
+          nextIndex = 0;
+        } else if (event.key === 'End') {
+          nextIndex = tabNodes.length - 1;
+        } else {
+          return;
+        }
+        event.preventDefault();
+        setTokenScope(tabScopes[nextIndex]);
+        tabNodes[nextIndex].focus();
+      });
+    }
     el('btn-copy').addEventListener('click', function () {
       var value = el('mcp-url').textContent;
       if (!value || value === '-') return;
@@ -977,8 +1012,19 @@ td.right { text-align:right; }
 
   function setTokenScope(scope) {
     tokenStatsScope = scope === 'ring' ? 'ring' : 'session';
-    el('btn-tok-session').className = tokenStatsScope === 'session' ? 'active' : '';
-    el('btn-tok-ring').className = tokenStatsScope === 'ring' ? 'active' : '';
+    var isSession = tokenStatsScope === 'session';
+    var sessionTab = el('btn-tok-session');
+    var ringTab = el('btn-tok-ring');
+    var panel = el('tok-panel');
+    sessionTab.className = isSession ? 'active' : '';
+    sessionTab.setAttribute('aria-selected', isSession ? 'true' : 'false');
+    sessionTab.setAttribute('tabindex', isSession ? '0' : '-1');
+    ringTab.className = isSession ? '' : 'active';
+    ringTab.setAttribute('aria-selected', isSession ? 'false' : 'true');
+    ringTab.setAttribute('tabindex', isSession ? '-1' : '0');
+    if (panel) {
+      panel.setAttribute('aria-labelledby', isSession ? 'btn-tok-session' : 'btn-tok-ring');
+    }
     renderTokenStats();
   }
 

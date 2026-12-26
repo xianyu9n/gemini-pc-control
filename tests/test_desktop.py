@@ -148,6 +148,18 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "/audit/stats" in html
 
 
+async def test_panel_html_accessibility_semantics(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+    assert '<label class="k" for="select-shell">默认 Shell</label>' in html
+    assert '<label class="opt-note" for="ws-input">' in html
+    assert "<fieldset>" in html and "<legend" in html
+    assert 'id="btn-tok-session" class="active" type="button" role="tab" aria-selected="true" aria-controls="tok-panel" tabindex="0"' in html
+    assert 'id="btn-tok-ring" type="button" role="tab" aria-selected="false" aria-controls="tok-panel" tabindex="-1"' in html
+    assert 'id="tok-panel" role="tabpanel" aria-labelledby="btn-tok-session"' in html
+
+
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
     response = await desktop.admin.patch("/api/state", json={"sandbox_mode": "full_disk"})
     assert response.status_code == 200
