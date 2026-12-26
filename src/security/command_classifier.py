@@ -544,6 +544,7 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
         return False
     urls: list[str] = []
     positional_only = False
+    has_max_redirection_zero = False
     idx = 0
     n = len(rest)
     while idx < n:
@@ -652,6 +653,7 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
             if flag_low == "-maximumredirection":
                 if cleaned_val != "0":
                     return False
+                has_max_redirection_zero = True
                 idx += 1
                 continue
             if flag_low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
@@ -688,6 +690,7 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
                 return False
             if raw_val.strip().strip('"').strip("'") != "0":
                 return False
+            has_max_redirection_zero = True
             idx += 2
             continue
         if low in _PWSH_HTTP_SAFE_VALUE_FLAGS:
@@ -707,6 +710,8 @@ def _is_safe_loopback_http(cmd: str, rest: list[str], *, is_pwsh: bool) -> bool:
         idx += 1
 
     if not urls:
+        return False
+    if cmd != "curl" and not has_max_redirection_zero:
         return False
     return all(_is_loopback_http_url(u) for u in urls)
 

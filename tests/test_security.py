@@ -856,13 +856,13 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         cwd=ws,
     )[0] == "high_risk"
     assert classify_command(
-        "Invoke-RestMethod -TimeoutSec 2 -Uri http://127.0.0.1:8780/status",
+        "Invoke-RestMethod -TimeoutSec 2 -MaximumRedirection 0 -Uri http://127.0.0.1:8780/status",
         "pwsh",
         sandbox,
         cwd=ws,
     )[0] == "high_risk"
     assert classify_command(
-        "Invoke-WebRequest -UseBasicParsing http://localhost:18766/api/ping",
+        "Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 http://localhost:18766/api/ping",
         "pwsh",
         sandbox,
         cwd=ws,
@@ -874,7 +874,7 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         cwd=ws,
     )[0] == "high_risk"
     assert classify_command(
-        "irm -M:HEAD -TimeoutSec:2 http://localhost:8780/status",
+        "irm -M:HEAD -TimeoutSec:2 -MaximumRedirection:0 http://localhost:8780/status",
         "pwsh",
         sandbox,
         cwd=ws,
@@ -918,6 +918,13 @@ def test_classifier_loopback_http_downgrade_and_bypass_blocks(settings: Settings
         "iwr -Headers:@{Authorization='Bearer x'} http://127.0.0.1:18766/api/ping",
         "iwr -MaximumRedirection 1 http://127.0.0.1:18766/api/ping",
         "iwr -MaximumRedirection:2 http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedirection 0 -MaximumRedirection 1 http://127.0.0.1:18766/api/ping",
+        "iwr -Max 0 http://127.0.0.1:18766/api/ping",
+        "iwr -MaximumRedir:0 http://127.0.0.1:18766/api/ping",
+        "Invoke-WebRequest -Uri http://127.0.0.1:18766/",
+        "iwr http://127.0.0.1:18766/",
+        "Invoke-RestMethod -TimeoutSec 2 -Uri http://localhost:18766/",
+        "irm -M:GET http://[::1]:18766/",
         "iwr -- http://example.com/api",
     ):
         assert classify_command(blocked_pwsh, "pwsh", sandbox, cwd=ws)[0] == "critical", blocked_pwsh
