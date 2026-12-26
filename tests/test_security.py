@@ -292,17 +292,21 @@ def test_redact_arguments_truncates() -> None:
 # ---------------------------------------------------------------------------
 def test_audit_log_writes_and_tails(tmp_path: Path) -> None:
     log = AuditLog(tmp_path / "audit.jsonl")
-    seen: list[dict] = []
-    log.subscribe(seen.append)
-    log.tool_call(tool="read_file", ok=True, duration_ms=12.3, arguments={"path": "a.txt"})
-    log.tool_call(tool="run_command", ok=False, error="blocked", approval="rejected")
-    assert len(seen) == 2
-    tail = log.tail(2)
-    assert len(tail) == 2
-    assert tail[0]["tool"] == "read_file"
-    assert tail[1]["ok"] is False
-    assert json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()[1])["event"] == "tool_call"
-    assert log.size_bytes() > 0
+    try:
+        seen: list[dict] = []
+        log.subscribe(seen.append)
+        log.tool_call(tool="read_file", ok=True, duration_ms=12.3, arguments={"path": "a.txt"})
+        log.tool_call(tool="run_command", ok=False, error="blocked", approval="rejected")
+        assert len(seen) == 2
+        tail = log.tail(2)
+        assert len(tail) == 2
+        assert tail[0]["tool"] == "read_file"
+        assert tail[1]["ok"] is False
+        assert log.flush() is True
+        assert json.loads((tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()[1])["event"] == "tool_call"
+        assert log.size_bytes() > 0
+    finally:
+        log.close()
 
 
 # ---------------------------------------------------------------------------
@@ -666,11 +670,16 @@ async def test_audit_io_token_metrics_and_aggregation(
     assert len(stats["recent"]) == 4
 
     # 5. Reloading AuditLog preserves ring stats while resetting session stats
+    assert audit.flush() is True
     reloaded = AuditLog(audit_path)
-    reloaded_stats = reloaded.token_stats(recent_limit=10)
-    assert reloaded_stats["session"]["totals"]["calls"] == 0
-    assert reloaded_stats["ring"]["totals"]["calls"] == 4
-    assert reloaded_stats["ring"]["totals"]["est_total_tokens"] == stats["session"]["totals"]["est_total_tokens"]
+    try:
+        reloaded_stats = reloaded.token_stats(recent_limit=10)
+        assert reloaded_stats["session"]["totals"]["calls"] == 0
+        assert reloaded_stats["ring"]["totals"]["calls"] == 4
+        assert reloaded_stats["ring"]["totals"]["est_total_tokens"] == stats["session"]["totals"]["est_total_tokens"]
+    finally:
+        reloaded.close()
+        audit.close()
 
     # 6. Exact small-payload parity against reference json.dumps + regex formula
     import asyncio
@@ -1622,8 +1631,13 @@ def test_audit_token_stats_versioned_cache_and_parity(tmp_path: Path, monkeypatc
     assert after_evict == _reference_scan(audit, 3)
 
     # Reloaded AuditLog also matches full ring scan.
+    assert audit.flush() is True
     reloaded = AuditLog(audit_path, max_tail=6)
-    assert reloaded.token_stats(recent_limit=3) == _reference_scan(reloaded, 3)
+    try:
+        assert reloaded.token_stats(recent_limit=3) == _reference_scan(reloaded, 3)
+    finally:
+        reloaded.close()
+        audit.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2384,6 +2398,206 @@ def test_per_line_deadline_honored_in_search_and_grep(
     monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: next(ticks_grep, 100.0))
     res_grep = bridge._op_grep({"pattern": "match_me", "path": ".", "is_regex": True, "max_results": 500})
     assert res_grep == []
+
+
+# ---------------------------------------------------------------------------
+# Background AuditLog writer thread regression tests
+# ---------------------------------------------------------------------------
+def test_audit_log_record_nonblocking_when_disk_io_delayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    path = tmp_path / "audit_delayed.jsonl"
+    log = AuditLog(path)
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    orig_write_lines = log._write_lines_io
+
+    def slow_write_lines(lines: list[bytes]) -> None:
+        write_started.set()
+        allow_write.wait(timeout=2.0)
+        orig_write_lines(lines)
+
+    monkeypatch.setattr(log, "_write_lines_io", slow_write_lines)
+    try:
+        # Trigger first write so the background writer blocks inside _io_lock.
+        log.tool_call(tool="read_file", ok=True, arguments={"idx": 0}, detail={"est_total_tokens": 10})
+        assert write_started.wait(timeout=1.0)
+
+        t0 = time.perf_counter()
+        for idx in range(1, 50):
+            log.tool_call(
+                tool="read_file",
+                ok=True,
+                arguments={"idx": idx},
+                detail={"request_bytes": 10, "response_bytes": 20, "est_total_tokens": 10},
+            )
+        tail = log.tail(50)
+        stats = log.token_stats(recent_limit=10)
+        elapsed = time.perf_counter() - t0
+
+        # Calling thread must not block on the stalled disk writer.
+        assert elapsed < 0.2, f"AuditLog.record/tail/token_stats blocked on disk I/O: {elapsed:.3f}s"
+        assert len(tail) == 50
+        assert stats["session"]["totals"]["calls"] == 50
+
+        allow_write.set()
+        assert log.flush(timeout=3.0) is True
+        written = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert [row["arguments"]["idx"] for row in written] == list(range(50))
+    finally:
+        allow_write.set()
+        log.close()
+
+
+def test_audit_log_rotation_closes_handle_before_replace_and_reopens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from src.security import audit as audit_mod
+
+    path = tmp_path / "audit_rotate.jsonl"
+    log = AuditLog(path, max_tail=20, max_bytes=4096, backup_count=2)
+    replace_calls = 0
+    real_replace = os.replace
+
+    def checked_replace(src: object, dst: object) -> None:
+        nonlocal replace_calls
+        # Persistent handle must be closed before os.replace() to avoid WinError 32 on Windows.
+        assert log._handle is None
+        replace_calls += 1
+        real_replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(audit_mod.os, "replace", checked_replace)
+    try:
+        for idx in range(60):
+            log.tool_call(tool="read_file", ok=True, arguments={"idx": idx, "pad": "x" * 140})
+        assert log.flush(timeout=3.0) is True
+        assert replace_calls >= 1
+        assert path.with_name("audit_rotate.jsonl.1").exists()
+
+        # Subsequent writes reopen the handle cleanly after rotation.
+        log.tool_call(tool="write_file", ok=True, arguments={"idx": 999})
+        assert log.close(timeout=3.0) is True
+        assert log._handle is None
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert lines[-1]["arguments"]["idx"] == 999
+    finally:
+        log.close()
+
+
+def test_audit_log_close_flushes_all_queued_lines_and_is_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "audit_close.jsonl"
+    log = AuditLog(path, idle_close_seconds=0.05)
+    for idx in range(200):
+        log.record("burst", ok=True, detail={"idx": idx})
+    assert log.close(timeout=3.0) is True
+    assert log._handle is None
+    assert not log._writer_thread.is_alive()
+    # Calling close() a second time must be a safe no-op.
+    assert log.close(timeout=1.0) is True
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [row["detail"]["idx"] for row in lines] == list(range(200))
+
+    # Even late writes after close() must not silently drop records.
+    log.record("post_close", ok=True, detail={"idx": 200})
+    assert log._handle is None
+    lines_after = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines_after) == 201
+    assert lines_after[-1]["detail"]["idx"] == 200
+
+
+def test_audit_log_queue_full_never_drops_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    path = tmp_path / "audit_backpressure.jsonl"
+    log = AuditLog(path, queue_size=2)
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    orig_write_lines = log._write_lines_io
+
+    def slow_write_lines(lines: list[bytes]) -> None:
+        write_started.set()
+        allow_write.wait(timeout=0.3)
+        orig_write_lines(lines)
+
+    monkeypatch.setattr(log, "_write_lines_io", slow_write_lines)
+    try:
+        log.record("bp", detail={"idx": 0})
+        assert write_started.wait(timeout=1.0)
+        for idx in range(1, 10):
+            log.record("bp", detail={"idx": idx})
+        allow_write.set()
+        assert log.close(timeout=3.0) is True
+        lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 10
+        assert sorted(row["detail"]["idx"] for row in lines) == list(range(10))
+    finally:
+        allow_write.set()
+        log.close()
+
+
+async def test_shutdown_paths_close_audit_log(
+    settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src import main_server
+    from src.main_desktop import DesktopRuntime
+
+    # 1. DesktopRuntime.shutdown() closes service.deps.audit in single-process mode.
+    runtime = DesktopRuntime(settings, store, start_tunnel=False, hot_reload=False)
+    assert runtime.service is not None
+    runtime.service.deps.audit.record("desktop_test", ok=True)
+    await runtime.shutdown()
+    assert runtime.service.deps.audit._closed is True
+    assert runtime.service.deps.audit._handle is None
+
+    # 2. _run_worker() closes service.deps.audit in its finally block.
+    captured_audit: list[AuditLog] = []
+    real_build_service = main_server.DualPortServer.from_settings
+
+    from src.mcp_server import server as mcp_server_mod
+
+    orig_build = mcp_server_mod.build_service
+
+    def capturing_build_service(s: Settings, st: StateStore):
+        svc = orig_build(s, st)
+        captured_audit.append(svc.deps.audit)
+        return svc
+
+    class _FakeServer:
+        actual_public_port = 18765
+        actual_admin_port = 18766
+
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(mcp_server_mod, "build_service", capturing_build_service)
+    monkeypatch.setattr(main_server.DualPortServer, "from_settings", staticmethod(lambda *a, **kw: _FakeServer()))
+    monkeypatch.setattr(main_server, "compute_tools_schema_hash", lambda _svc: "test-hash")
+
+    # Trigger immediate stop via asyncio.Event.wait monkeypatch on the worker's stop_event.
+    orig_wait = main_server.asyncio.Event.wait
+
+    async def immediate_wait(self: main_server.asyncio.Event) -> bool:
+        self.set()
+        return await orig_wait(self)
+
+    monkeypatch.setattr(main_server.asyncio.Event, "wait", immediate_wait)
+    _ = real_build_service
+    await main_server._run_worker(settings, store, public_bind_port=0, admin_bind_port=0)
+    assert len(captured_audit) == 1
+    assert captured_audit[0]._closed is True
+    assert captured_audit[0]._handle is None
+
 
 
 
