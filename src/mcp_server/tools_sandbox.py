@@ -19,6 +19,7 @@ import shutil
 import stat as stat_mod
 import subprocess
 import tempfile
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -58,6 +59,10 @@ _VALID_DISTROS = frozenset({"none", "alpine"})
 _RESULT_PREFIX = "__UNKERNEL_RESULT__:"
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
+_DISCOVERY_CACHE_LOCK = threading.Lock()
+_NODE24_CACHE: dict[tuple[str, str, str, str], Path] = {}
+_UNKERNEL_PACKAGE_CACHE: dict[tuple[str, Path], Path] = {}
+
 
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:
     """Extract a ``(major, minor, patch)`` tuple from a Node version string or folder name."""
@@ -87,77 +92,112 @@ def _probe_node_version(node_path: Path) -> tuple[int, int, int] | None:
 def find_node24_executable() -> Path:
     """Locate a Node.js >= 24.20 binary (env override -> nvm dirs -> PATH)."""
     override = os.environ.get("UNKERNEL_NODE_PATH", "").strip()
+    nvm_home = os.environ.get("NVM_HOME", "").strip()
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    path_env = os.environ.get("PATH", "")
+    cache_key = (override, nvm_home, local_app_data, path_env)
+
+    with _DISCOVERY_CACHE_LOCK:
+        cached = _NODE24_CACHE.get(cache_key)
+    if cached is not None:
+        still_present = cached.exists() if override else cached.is_file()
+        if still_present:
+            return cached
+        with _DISCOVERY_CACHE_LOCK:
+            if _NODE24_CACHE.get(cache_key) == cached:
+                _NODE24_CACHE.pop(cache_key, None)
+
+    resolved: Path | None = None
     if override:
         candidate = Path(override)
         if not candidate.exists():
             raise ToolError(f"UNKERNEL_NODE_PATH 指向的 Node 不存在: {candidate}")
-        return candidate
+        resolved = candidate
+    else:
+        nvm_roots: list[Path] = []
+        if nvm_home:
+            nvm_roots.append(Path(nvm_home))
+        if local_app_data:
+            nvm_roots.append(Path(local_app_data) / "nvm")
 
-    nvm_roots: list[Path] = []
-    for env_key in ("NVM_HOME",):
-        raw = os.environ.get(env_key, "").strip()
-        if raw:
-            nvm_roots.append(Path(raw))
-    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app_data:
-        nvm_roots.append(Path(local_app_data) / "nvm")
-
-    node_bin_name = "node.exe" if os.name == "nt" else "node"
-    best: tuple[tuple[int, int, int], Path] | None = None
-    seen_roots: set[str] = set()
-    for nvm_root in nvm_roots:
-        key = str(nvm_root).lower()
-        if key in seen_roots or not nvm_root.is_dir():
-            continue
-        seen_roots.add(key)
-        try:
-            entries = list(nvm_root.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir():
+        node_bin_name = "node.exe" if os.name == "nt" else "node"
+        best: tuple[tuple[int, int, int], Path] | None = None
+        seen_roots: set[str] = set()
+        for nvm_root in nvm_roots:
+            key = str(nvm_root).lower()
+            if key in seen_roots or not nvm_root.is_dir():
                 continue
-            ver = parse_node_version(entry.name)
-            if ver is None or ver < MIN_NODE_VERSION:
+            seen_roots.add(key)
+            try:
+                entries = list(nvm_root.iterdir())
+            except OSError:
                 continue
-            candidate = entry / node_bin_name
-            if not candidate.is_file():
-                continue
-            if best is None or ver > best[0]:
-                best = (ver, candidate)
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                ver = parse_node_version(entry.name)
+                if ver is None or ver < MIN_NODE_VERSION:
+                    continue
+                candidate = entry / node_bin_name
+                if not candidate.is_file():
+                    continue
+                if best is None or ver > best[0]:
+                    best = (ver, candidate)
 
-    if best is not None:
-        return best[1]
+        if best is not None:
+            resolved = best[1]
+        else:
+            which_node = shutil.which("node")
+            if which_node:
+                candidate = Path(which_node)
+                ver = _probe_node_version(candidate)
+                if ver is not None and ver >= MIN_NODE_VERSION:
+                    resolved = candidate
 
-    which_node = shutil.which("node")
-    if which_node:
-        candidate = Path(which_node)
-        ver = _probe_node_version(candidate)
-        if ver is not None and ver >= MIN_NODE_VERSION:
-            return candidate
+    if resolved is None:
+        raise ToolError(
+            "未找到 Node.js >= 24.20（unkernel 依赖原生 JSPI）。请先运行 `nvm install 24` 或设置 UNKERNEL_NODE_PATH。"
+        )
 
-    raise ToolError(
-        "未找到 Node.js >= 24.20（unkernel 依赖原生 JSPI）。请先运行 `nvm install 24` 或设置 UNKERNEL_NODE_PATH。"
-    )
+    with _DISCOVERY_CACHE_LOCK:
+        _NODE24_CACHE[cache_key] = resolved
+    return resolved
 
 
 def find_unkernel_package_dir() -> Path:
     """Locate the installed ``unkernel`` npm package directory."""
     override = os.environ.get("UNKERNEL_PACKAGE_DIR", "").strip()
+    root = project_root()
+    cache_key = (override, root)
+
+    with _DISCOVERY_CACHE_LOCK:
+        cached = _UNKERNEL_PACKAGE_CACHE.get(cache_key)
+    if cached is not None:
+        if (cached / "dist" / "node.mjs").is_file():
+            return cached
+        with _DISCOVERY_CACHE_LOCK:
+            if _UNKERNEL_PACKAGE_CACHE.get(cache_key) == cached:
+                _UNKERNEL_PACKAGE_CACHE.pop(cache_key, None)
+
+    resolved: Path | None = None
     if override:
         candidate = Path(override)
-        if (candidate / "dist" / "node.mjs").is_file():
-            return candidate
-        raise ToolError(f"UNKERNEL_PACKAGE_DIR 缺少 dist/node.mjs: {candidate}")
+        if not (candidate / "dist" / "node.mjs").is_file():
+            raise ToolError(f"UNKERNEL_PACKAGE_DIR 缺少 dist/node.mjs: {candidate}")
+        resolved = candidate
+    else:
+        default_dir = root / ".runtime" / "unkernel" / "node_modules" / "unkernel"
+        if (default_dir / "dist" / "node.mjs").is_file():
+            resolved = default_dir
+        else:
+            raise ToolError(
+                f"未找到 unkernel 运行时包（预期路径: {default_dir}）。"
+                "请在项目目录运行 `npm install --prefix .runtime/unkernel unkernel`。"
+            )
 
-    default_dir = project_root() / ".runtime" / "unkernel" / "node_modules" / "unkernel"
-    if (default_dir / "dist" / "node.mjs").is_file():
-        return default_dir
-
-    raise ToolError(
-        f"未找到 unkernel 运行时包（预期路径: {default_dir}）。"
-        "请在项目目录运行 `npm install --prefix .runtime/unkernel unkernel`。"
-    )
+    with _DISCOVERY_CACHE_LOCK:
+        _UNKERNEL_PACKAGE_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _runner_script_path() -> Path:
@@ -165,6 +205,15 @@ def _runner_script_path() -> Path:
     if not script.is_file():
         raise ToolError(f"缺少沙箱执行脚本: {script}")
     return script
+
+
+def _resolve_sandbox_runtime() -> tuple[Path, Path, Path]:
+    """Resolve Node.js, unkernel package, and runner script paths via module globals."""
+    return (
+        find_node24_executable(),
+        find_unkernel_package_dir(),
+        _runner_script_path(),
+    )
 
 
 def _parse_runner_output(stdout: str) -> dict[str, Any] | None:
@@ -351,9 +400,7 @@ async def run_linux_sandbox(
             if not resolved_ws.exists() or not resolved_ws.is_dir():
                 raise ToolError(f"workspace_root 不存在或不是目录: {resolved_ws}")
 
-        node_exe = find_node24_executable()
-        pkg_dir = find_unkernel_package_dir()
-        runner_script = _runner_script_path()
+        node_exe, pkg_dir, runner_script = await asyncio.to_thread(_resolve_sandbox_runtime)
 
         staged_ws: Path | None = None
         workspace_truncated = False
