@@ -127,6 +127,8 @@ _PWSH_BLOCKED_DRIVES = ("env:", "hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "cer
 
 _CRITICAL_BASH_CMDS = frozenset({
     "rm", "rmdir", "rd", "del", "erase", "shred", "sdelete",
+    "shutdown", "format", "diskpart", "bcdedit", "vssadmin", "cipher",
+    "format-volume", "clear-disk", "initialize-disk", "stop-computer", "restart-computer",
     "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
     "reg", "regedit", "sc", "net", "netsh", "schtasks", "taskkill", "kill", "pkill",
     "curl", "wget", "powershell", "pwsh", "cmd", "bash", "sh",
@@ -135,7 +137,9 @@ _CRITICAL_BASH_CMDS = frozenset({
 })
 
 _CRITICAL_PWSH_CMDS = frozenset({
-    "remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "clear-content", "clc",
+    "remove-item", "ri", "rm", "rmdir", "rd", "del", "erase", "clear-content", "clc", "sdelete",
+    "shutdown", "format", "diskpart", "bcdedit", "vssadmin", "cipher",
+    "format-volume", "clear-disk", "initialize-disk", "stop-computer", "restart-computer",
     "set-executionpolicy", "stop-process", "spps", "kill",
     "stop-service", "restart-service", "set-service", "new-service",
     "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "start-bitstransfer",

@@ -1922,4 +1922,96 @@ def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
         assert risk == "high_risk", (shell, cmd, risk)
 
 
+@pytest.mark.parametrize("shell,command", [
+    ("git_bash", "{ shutdown; }"),
+    ("git_bash", "{ format C:; }"),
+    ("git_bash", "{ rm -rf /; }"),
+    ("git_bash", "{ diskpart; }"),
+    ("git_bash", "(shutdown)"),
+    ("git_bash", "! shutdown"),
+    ("git_bash", "! { rm -rf /; }"),
+    ("git_bash", "rm -rf ${HOME}"),
+    ("git_bash", "echo $(shutdown)"),
+    ("git_bash", 'echo "$(shutdown)"'),
+    ("git_bash", "echo $(rm -rf /)"),
+    ("git_bash", 'echo "$(rm -rf /)"'),
+    ("git_bash", "echo `shutdown`"),
+    ("git_bash", 'echo "`rm -rf /`"'),
+    ("git_bash", "echo $(echo $(shutdown))"),
+    ("git_bash", "echo $(echo $(echo $(echo $(shutdown))))"),
+    ("git_bash", r'echo `echo \`shutdown\``'),
+    ("git_bash", "echo $(shutdown"),
+    ("git_bash", "echo `shutdown"),
+    ("git_bash", "echo $(echo $(echo $(echo $(echo $(echo hi)))))"),
+    ("git_bash", "{ { { { { echo hi; }; }; }; }; }"),
+    ("pwsh", "& { shutdown }"),
+    ("pwsh", ". { shutdown }"),
+    ("pwsh", "$(shutdown)"),
+    ("pwsh", 'Write-Output "$(shutdown)"'),
+    ("pwsh", "@(shutdown)"),
+    ("pwsh", "{ format-volume -DriveLetter C }"),
+    ("pwsh", "@\"\n$(shutdown)\n\"@"),
+    ("pwsh", "$(shutdown"),
+])
+def test_command_guard_blocks_shell_grouping_and_substitutions(shell: str, command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell=shell)
+
+
+@pytest.mark.parametrize("shell,command", [
+    ("git_bash", "git log --format=%H"),
+    ("git_bash", "echo '{shutdown}'"),
+    ("git_bash", "echo '$(shutdown)'"),
+    ("git_bash", "echo '`shutdown`'"),
+    ("git_bash", 'echo "{shutdown}"'),
+    ("git_bash", 'echo "(shutdown)"'),
+    ("git_bash", r'echo "\$(shutdown)"'),
+    ("git_bash", "echo $'$(shutdown)'"),
+    ("pwsh", "Format-Table -AutoSize"),
+    ("pwsh", "Get-ChildItem -Recurse"),
+    ("pwsh", "Write-Output '{shutdown}'"),
+    ("pwsh", "Write-Output '$(shutdown)'"),
+    ("pwsh", "Write-Output '@(shutdown)'"),
+    ("pwsh", 'Write-Output "`$(shutdown)"'),
+    ("pwsh", "@'\n$(shutdown)\n'@"),
+])
+def test_command_guard_allows_benign_and_single_quoted_literals(shell: str, command: str) -> None:
+    check_command(command, shell=shell)
+
+
+@pytest.mark.parametrize("shell,segment", [
+    ("git_bash", "shutdown /s /t 0"),
+    ("git_bash", "format C:"),
+    ("git_bash", "diskpart"),
+    ("git_bash", "bcdedit /enum"),
+    ("git_bash", "vssadmin list shadows"),
+    ("git_bash", "cipher /w:C"),
+    ("git_bash", "format-volume -DriveLetter C"),
+    ("git_bash", "clear-disk -Number 1"),
+    ("git_bash", "initialize-disk -Number 1"),
+    ("git_bash", "stop-computer -Force"),
+    ("git_bash", "restart-computer"),
+    ("pwsh", "& { shutdown }"),
+    ("pwsh", ". { format C: }"),
+    ("pwsh", "{ format-volume -DriveLetter C }"),
+    ("pwsh", "diskpart"),
+    ("pwsh", "bcdedit /enum"),
+    ("pwsh", "vssadmin list shadows"),
+    ("pwsh", "cipher /w:C"),
+    ("pwsh", "clear-disk -Number 1"),
+    ("pwsh", "initialize-disk -Number 1"),
+    ("pwsh", "stop-computer -Force"),
+    ("pwsh", "restart-computer"),
+])
+def test_classifier_critical_segment_covers_destructive_blockers(shell: str, segment: str) -> None:
+    from src.security.command_classifier import _is_critical_segment
+    from src.security.shell_tokens import tokenize_segment
+
+    is_pwsh = shell == "pwsh"
+    tok_res = tokenize_segment(segment, posix=(not is_pwsh))
+    assert not tok_res.malformed
+    reason = _is_critical_segment(tok_res.tokens, is_pwsh=is_pwsh)
+    assert reason is not None, (shell, segment)
+
+
 

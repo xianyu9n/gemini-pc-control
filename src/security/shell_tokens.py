@@ -23,6 +23,7 @@ _CMD_PRE_FLAGS = frozenset({
 })
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash"})
 _PWSH_SHELLS = frozenset({"pwsh", "powershell"})
+_LEADING_GROUPING_TOKENS = frozenset({"{", "}", "(", ")", "!"})
 
 
 @dataclass(frozen=True)
@@ -188,9 +189,32 @@ def is_env_assignment(token: str) -> bool:
     return bool(_ENV_ASSIGN_RE.match(token))
 
 
+def _strip_outer_grouping(segment: str) -> str:
+    """Strip outer matched grouping wrappers and leading stray grouping tokens without corrupting ${VAR} or {}."""
+    text = segment.strip()
+    while text:
+        if len(text) >= 2 and (
+            (text[0] == "(" and text[-1] == ")")
+            or (text[0] == "{" and text[-1] == "}")
+        ):
+            text = text[1:-1].strip()
+            continue
+        if text[0] in ("(", ")", "{", "}"):
+            text = text[1:].strip()
+            continue
+        if text[-1] == ")":
+            text = text[:-1].strip()
+            continue
+        if text[-1] == "}" and (len(text) == 1 or text[-2] in (" ", "\t", ";")):
+            text = text[:-1].strip()
+            continue
+        break
+    return text
+
+
 def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
     """Tokenize a single shell segment, normalizing mid-word quotes and reporting malformed syntax."""
-    text = segment.strip().lstrip("(").rstrip(")").strip()
+    text = _strip_outer_grouping(segment)
     if not text:
         return TokenizeResult(tokens=[], malformed=False)
 
@@ -364,6 +388,10 @@ def unwrap_command_tokens(
     nested_commands: list[str] = []
 
     while idx < n:
+        if tokens[idx] in _LEADING_GROUPING_TOKENS:
+            idx += 1
+            continue
+
         if allow_env_assignments and is_env_assignment(tokens[idx]):
             idx += 1
             continue
