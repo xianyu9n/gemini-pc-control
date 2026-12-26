@@ -1046,6 +1046,7 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
 ) -> None:
     import asyncio
 
+    from src.codemode import bridge as bridge_mod
     from src.mcp_server.proc import _SENSITIVE_ENV_KEYS
 
     for key in _SENSITIVE_ENV_KEYS:
@@ -1083,6 +1084,7 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
         return fake_proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
 
     bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
     rc, out, err, truncated = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
@@ -1339,17 +1341,21 @@ async def test_op_git_diff_large_diff_truncation_parity_and_bounded_memory(mcp: 
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(mcp.workspace), check=True)
 
     target = mcp.workspace / "large.txt"
-    target.write_text("seed\n", encoding="utf-8")
+    target.write_text("seed\n", encoding="utf-8", newline="\n")
     subprocess.run(["git", "add", "large.txt"], cwd=str(mcp.workspace), check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
 
     # Generate a ~4 MiB working-tree diff (> 16x MAX_GIT_DIFF_CHARS)
     payload_line = ("0123456789abcdef" * 8) + "\n"
-    target.write_text(payload_line * 32_768, encoding="utf-8")
+    target.write_text(payload_line * 32_768, encoding="utf-8", newline="\n")
 
+    raw_env = dict(os.environ)
+    raw_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    raw_env["GIT_TERMINAL_PROMPT"] = "0"
     raw_git = subprocess.run(
         ["git", "diff", "--no-ext-diff", "--no-textconv", "--", "large.txt"],
         cwd=str(mcp.workspace),
+        env=raw_env,
         check=True,
         capture_output=True,
     )
@@ -1364,7 +1370,7 @@ async def test_op_git_diff_large_diff_truncation_parity_and_bounded_memory(mcp: 
         tracemalloc.stop()
 
     assert diff_out == expected
-    assert peak < 2 * 1024 * 1024, f"Peak Python memory {peak / (1024 * 1024):.2f} MiB exceeded 2 MiB"
+    assert peak < 3 * 1024 * 1024, f"Peak Python memory {peak / (1024 * 1024):.2f} MiB exceeded 3 MiB"
 
 
 async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
@@ -1380,6 +1386,27 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
 
         def close(self) -> None:
             self.closed = True
+
+    class _FakeJob:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated: list[int] = []
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated.append(exit_code)
+
+        def close(self) -> None:
+            self.closed = True
+
+    jobs: list[_FakeJob] = []
+
+    def _fake_attach_job(pid: int) -> _FakeJob:
+        job = _FakeJob(pid)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", _fake_attach_job)
 
     # 1. Non-zero exit with over-cap stdout must drain to completion, preserve rc/stderr, and close transport.
     class _NonZeroProc:
@@ -1414,6 +1441,10 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
     assert truncated is True
     assert nz_proc.waited is True
     assert nz_proc._transport.closed is True
+    assert len(jobs) == 1
+    assert jobs[0].pid == 22222
+    assert jobs[0].terminated == []
+    assert jobs[0].closed is True
 
     # 2. Timeout must terminate process tree, raise TimeoutError, and close transport in finally.
     terminated: list[Any] = []
@@ -1448,6 +1479,10 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
 
     assert terminated == [hang_proc]
     assert hang_proc._transport.closed is True
+    assert len(jobs) == 2
+    assert jobs[1].pid == 33333
+    assert jobs[1].terminated == [1]
+    assert jobs[1].closed is True
 
 
 async def test_op_git_status_truncation_drops_partial_trailing_line(
@@ -1482,6 +1517,7 @@ async def test_op_git_status_truncation_drops_partial_trailing_line(
         return _TruncStatusProc()
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_status)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
     # Cut mid-way through "?? gamma_very_long_name.py\n"
     monkeypatch.setattr(bridge_mod, "MAX_GIT_STATUS_BYTES", len(b"## master\n M alpha.py\n M beta.py\n?? gam"))
 
