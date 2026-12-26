@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from mcp.server.auth.provider import TokenError
@@ -177,6 +178,184 @@ def test_search_files_prefilter_regex_anchors_and_crlf(settings: Settings, store
     # Invalid regex still raises ToolError
     with pytest.raises(ToolError, match="正则表达式无效"):
         search_files(deps, "[unclosed", str(ws), is_regex=True)
+
+
+def test_codemode_grep_prefilter_regex_anchors_and_crlf(settings: Settings, store: StateStore) -> None:
+    from src.codemode.bridge import WorkspaceBridge
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "01_miss.txt").write_text("unrelated line\nanother line\n", encoding="utf-8")
+    (ws / "02_crlf.txt").write_bytes(b"header\r\nstart_token middle end_token\r\nfooter\r\n")
+    (ws / "03_lf.txt").write_text("alpha\nline_anchor_target\nomega\n", encoding="utf-8")
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    # CRLF '$' anchor must bypass MULTILINE prefilter and match stripped line ending
+    dollar_res = bridge._op_grep({"pattern": r"end_token$", "path": ".", "is_regex": True})
+    assert len(dollar_res) == 1
+    assert dollar_res[0]["path"] == "02_crlf.txt"
+    assert dollar_res[0]["line"] == 2
+
+    # CRLF '^' anchor matches via MULTILINE prefilter + per-line match
+    caret_res = bridge._op_grep({"pattern": r"^start_token", "path": ".", "is_regex": True})
+    assert len(caret_res) == 1
+    assert caret_res[0]["path"] == "02_crlf.txt"
+    assert caret_res[0]["line"] == 2
+
+    # \A and \Z match per-line boundaries (not only whole-file boundaries)
+    anchor_a = bridge._op_grep({"pattern": r"\Aline_anchor_target", "path": ".", "is_regex": True})
+    assert len(anchor_a) == 1
+    assert anchor_a[0]["path"] == "03_lf.txt"
+    assert anchor_a[0]["line"] == 2
+
+    anchor_z = bridge._op_grep({"pattern": r"line_anchor_target\Z", "path": ".", "is_regex": True})
+    assert len(anchor_z) == 1
+    assert anchor_z[0]["path"] == "03_lf.txt"
+    assert anchor_z[0]["line"] == 2
+
+    # Scoped (?-m:...) disables MULTILINE inside the pattern and must bypass prefilter
+    neg_m = bridge._op_grep({"pattern": r"(?-m:^line_anchor_target$)", "path": ".", "is_regex": True})
+    assert len(neg_m) == 1
+    assert neg_m[0]["path"] == "03_lf.txt"
+    assert neg_m[0]["line"] == 2
+
+    # Case-insensitive literal prefilter hits and misses cleanly
+    lit_hit = bridge._op_grep({"pattern": "START_TOKEN", "path": ".", "is_regex": False})
+    assert len(lit_hit) == 1
+    assert lit_hit[0]["path"] == "02_crlf.txt"
+
+    lit_miss = bridge._op_grep({"pattern": "definitely_not_present", "path": ".", "is_regex": False})
+    assert lit_miss == []
+
+    # Invalid regex still raises ValueError
+    with pytest.raises(ValueError, match="正则表达式无效"):
+        bridge._op_grep({"pattern": "[unclosed", "path": ".", "is_regex": True})
+
+
+def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
+    settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.bridge import WorkspaceBridge, _matches_glob
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    nested = ws / "pkg" / "sub"
+    nested.mkdir(parents=True)
+    (ws / "root.py").write_text("NEEDLE_GLOB_TEST\n", encoding="utf-8")
+    (nested / "deep.py").write_text("NEEDLE_GLOB_TEST\n", encoding="utf-8")
+    (nested / "notes.md").write_text("NEEDLE_GLOB_TEST\n", encoding="utf-8")
+    for idx in range(10):
+        (nested / f"extra_{idx:02d}.txt").write_text("filler\n", encoding="utf-8")
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    # Nested directories must still be traversed even when file_glob is set
+    py_hits = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": ".", "file_glob": "**/*.py"})
+    assert [m["path"] for m in py_hits] == ["root.py", "pkg/sub/deep.py"]
+
+    sub_py_hits = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": ".", "file_glob": r"sub\*.py"})
+    assert [m["path"] for m in sub_py_hits] == ["pkg/sub/deep.py"]
+
+    # Single-file path grep with matching and non-matching file_glob
+    single_hit = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": "pkg/sub/deep.py", "file_glob": "*.py"})
+    assert len(single_hit) == 1 and single_hit[0]["path"] == "pkg/sub/deep.py"
+
+    single_miss = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": "pkg/sub/deep.py", "file_glob": "*.md"})
+    assert single_miss == []
+
+    # Verify _matches_glob avoids PurePosixPath allocations for common globs
+    pure_posix_calls = 0
+    orig_pure_posix = bridge_mod.PurePosixPath
+
+    def spy_pure_posix(*args: object, **kwargs: object) -> object:
+        nonlocal pure_posix_calls
+        pure_posix_calls += 1
+        return orig_pure_posix(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bridge_mod, "PurePosixPath", spy_pure_posix)
+    assert _matches_glob("pkg/sub/deep.py", "**/*.py") is True
+    assert _matches_glob("pkg/sub/notes.md", "**/*.py") is False
+    assert _matches_glob("root.py", "**/*.py") is True
+    assert _matches_glob("pkg/sub/deep.py", "*.py") is True
+    assert _matches_glob("pkg/sub/notes.md", "*.py") is False
+    assert _matches_glob("pkg/sub/deep.py", "deep.py") is True
+    assert _matches_glob("pkg/sub/notes.md", "deep.py") is False
+    assert _matches_glob("pkg/sub/notes.md", "sub/*.py") is False
+    assert pure_posix_calls == 0
+
+    # Verify single-stat per scanned file and zero file stats for non-matching file_glob
+    path_stat_calls = 0
+    direntry_stat_calls = 0
+    orig_path_stat = Path.stat
+    orig_scandir = os.scandir
+
+    def spy_path_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        nonlocal path_stat_calls
+        path_stat_calls += 1
+        return orig_path_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    class _CountingEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._e = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            nonlocal direntry_stat_calls
+            direntry_stat_calls += 1
+            return self._e.stat(follow_symlinks=follow_symlinks)
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._e.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_symlink(self) -> bool:
+            return self._e.is_symlink()
+
+    class _CountingScandir:
+        def __init__(self, it: Any) -> None:
+            self._it = it
+
+        def __enter__(self) -> _CountingScandir:
+            self._it.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> object:
+            return self._it.__exit__(*args)
+
+        def __iter__(self) -> _CountingScandir:
+            return self
+
+        def __next__(self) -> _CountingEntry:
+            return _CountingEntry(next(self._it))
+
+    monkeypatch.setattr(Path, "stat", spy_path_stat)
+    monkeypatch.setattr(os, "scandir", lambda p: _CountingScandir(orig_scandir(p)))
+
+    # 13 files + 2 subdirs ("pkg", "pkg/sub") = 15 DirEntry.stat calls, 0 Path.stat calls inside _scan_file
+    path_stat_calls = 0
+    direntry_stat_calls = 0
+    res_all = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": "."})
+    assert len(res_all) == 3
+    assert direntry_stat_calls == 15
+    # Only root.exists() + root.is_file() call Path.stat (at most 2); never per-file!
+    assert path_stat_calls <= 2
+
+    # Non-matching file_glob: only the 2 directories are stat'd via DirEntry.stat; 0 files stat'd
+    path_stat_calls = 0
+    direntry_stat_calls = 0
+    res_none = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": ".", "file_glob": "**/*.rs"})
+    assert res_none == []
+    assert direntry_stat_calls == 2
+    assert path_stat_calls <= 2
+
+    # Single-file path grep with non-matching file_glob skips file_path.stat() inside _scan_file
+    path_stat_calls = 0
+    res_single_miss = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": "pkg/sub/deep.py", "file_glob": "*.rs"})
+    assert res_single_miss == []
+    assert path_stat_calls <= 2  # root.exists() + root.is_file(), NOT _scan_file's file_path.stat()
 
 
 async def test_run_process_bounds_huge_stdout() -> None:
