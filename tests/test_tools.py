@@ -494,7 +494,17 @@ async def test_read_image_returns_native_image(mcp: McpEnv) -> None:
     assert meta["is_last"] is True
     assert meta["next_chunk_index"] is None
     assert meta["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
-    assert base64.b64decode(meta["base64"]) == raw_bytes
+    assert "base64" not in meta
+
+    optin_result = await call_tool(
+        mcp, "read_binary_file", {"path": str(target), "include_base64": True}
+    )
+    assert optin_result["isError"] is False
+    optin_blocks = optin_result["content"]
+    assert optin_blocks[0]["type"] == "image"
+    assert base64.b64decode(optin_blocks[0]["data"]) == raw_bytes
+    optin_meta = json.loads(optin_blocks[1]["text"])
+    assert base64.b64decode(optin_meta["base64"]) == raw_bytes
 
 
 async def test_read_large_image_supports_chunked_text_fallback(mcp: McpEnv) -> None:
@@ -503,8 +513,23 @@ async def test_read_large_image_supports_chunked_text_fallback(mcp: McpEnv) -> N
     PILImage.frombytes("RGB", (64, 64), noise).save(target, format="PNG")
     raw_bytes = target.read_bytes()
     assert len(raw_bytes) > 2048
-    first_res = await call_tool(
+
+    default_res = await call_tool(
         mcp, "read_binary_file", {"path": str(target), "chunk_index": 0, "chunk_size": 2048}
+    )
+    assert default_res["isError"] is False
+    default_blocks = default_res["content"]
+    assert default_blocks[0]["type"] == "image"
+    default_meta = json.loads(default_blocks[1]["text"])
+    assert default_meta["total_chunks"] > 1
+    assert default_meta["is_last"] is False
+    assert default_meta["next_chunk_index"] == 1
+    assert "base64" not in default_meta
+
+    first_res = await call_tool(
+        mcp,
+        "read_binary_file",
+        {"path": str(target), "chunk_index": 0, "chunk_size": 2048, "include_base64": True},
     )
     assert first_res["isError"] is False
     blocks = first_res["content"]
@@ -928,7 +953,7 @@ async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
     result = await call_tool(
         mcp,
         "confirm_pending_action",
-        {"approval_id": proposal["approval_id"], "pin": "2580"},
+        {"approval_id": proposal["approval_id"], "pin": "2580", "allow_session_minutes": 5},
     )
     if result["isError"]:
         # A locked/remote session may have no capturable desktop; the tool must still
@@ -951,7 +976,112 @@ async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
     assert meta["bytes"] == len(raw)
     assert meta["sha256"] == hashlib.sha256(raw).hexdigest()
     assert meta["truncated"] is False
-    assert base64.b64decode(meta["base64"]) == raw
+    assert "base64" not in meta
+
+    optin_result = await call_tool(
+        mcp,
+        "take_screenshot",
+        {"monitor": 0, "max_width": 800, "quality": 70, "include_base64": True},
+    )
+    assert optin_result["isError"] is False
+    optin_raw = base64.b64decode(optin_result["content"][0]["data"])
+    optin_meta = json.loads(optin_result["content"][1]["text"])
+    assert optin_meta["truncated"] is False
+    assert base64.b64decode(optin_meta["base64"]) == optin_raw
+
+
+async def test_image_tools_omit_duplicate_base64_reduces_payload_size(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mss
+
+    from src.mcp_server import tools_system
+
+    # 1. read_binary_file on an image omits meta["base64"] by default and cuts wire size nearly in half.
+    target = mcp.workspace / "payload_regression.png"
+    noise = secrets.token_bytes(160 * 120 * 3)
+    PILImage.frombytes("RGB", (160, 120), noise).save(target, format="PNG")
+    raw_bytes = target.read_bytes()
+    assert len(raw_bytes) > 10_000
+
+    default_img = await call_tool(mcp, "read_binary_file", {"path": str(target)})
+    optin_img = await call_tool(mcp, "read_binary_file", {"path": str(target), "include_base64": True})
+    assert default_img["isError"] is False
+    assert optin_img["isError"] is False
+    default_img_meta = json.loads(default_img["content"][1]["text"])
+    optin_img_meta = json.loads(optin_img["content"][1]["text"])
+    assert "base64" not in default_img_meta
+    assert base64.b64decode(optin_img_meta["base64"]) == raw_bytes
+    assert len(default_img["content"][1]["text"]) < len(optin_img["content"][1]["text"]) * 0.1
+    assert len(json.dumps(default_img)) < len(json.dumps(optin_img)) * 0.6
+
+    # 2. take_screenshot omits meta["base64"] by default and cuts wire size nearly in half.
+    width, height = 320, 240
+    bgra = secrets.token_bytes(width * height * 4)
+
+    class _FakeGrab:
+        size = (width, height)
+
+        def __init__(self, data: bytes) -> None:
+            self.bgra = data
+
+    class _FakeMSS:
+        monitors = [{"left": 0, "top": 0, "width": width, "height": height}]
+
+        def __enter__(self) -> "_FakeMSS":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def grab(self, monitor: dict[str, int]) -> _FakeGrab:
+            return _FakeGrab(bgra)
+
+    monkeypatch.setattr(mss, "MSS", _FakeMSS)
+    lease = mcp.deps.approvals.grant_scoped_lease(minutes=5, capabilities={"screen_capture"})
+    try:
+        default_shot = await call_tool(
+            mcp, "take_screenshot", {"monitor": 0, "max_width": 640, "quality": 85}
+        )
+        optin_shot = await call_tool(
+            mcp,
+            "take_screenshot",
+            {"monitor": 0, "max_width": 640, "quality": 85, "include_base64": True},
+        )
+        assert default_shot["isError"] is False
+        assert optin_shot["isError"] is False
+        default_shot_meta = json.loads(default_shot["content"][1]["text"])
+        optin_shot_meta = json.loads(optin_shot["content"][1]["text"])
+        assert "base64" not in default_shot_meta
+        assert default_shot_meta["truncated"] is False
+        assert optin_shot_meta["truncated"] is False
+        assert base64.b64decode(optin_shot_meta["base64"]) == base64.b64decode(
+            optin_shot["content"][0]["data"]
+        )
+        assert len(default_shot["content"][1]["text"]) < len(optin_shot["content"][1]["text"]) * 0.1
+        assert len(json.dumps(default_shot)) < len(json.dumps(optin_shot)) * 0.6
+
+        # 3. Over-limit JPEG still sets base64=None and truncated=True when include_base64=True,
+        # while default include_base64=False omits base64 and keeps truncated=False.
+        monkeypatch.setattr(tools_system, "MAX_SCREENSHOT_INLINE_BASE64_BYTES", 16)
+        over_default = await call_tool(
+            mcp, "take_screenshot", {"monitor": 0, "max_width": 640, "quality": 85}
+        )
+        over_optin = await call_tool(
+            mcp,
+            "take_screenshot",
+            {"monitor": 0, "max_width": 640, "quality": 85, "include_base64": True},
+        )
+        over_default_meta = json.loads(over_default["content"][1]["text"])
+        over_optin_meta = json.loads(over_optin["content"][1]["text"])
+        assert "base64" not in over_default_meta
+        assert over_default_meta["truncated"] is False
+        assert "note" not in over_default_meta
+        assert over_optin_meta["base64"] is None
+        assert over_optin_meta["truncated"] is True
+        assert "note" in over_optin_meta
+    finally:
+        mcp.deps.approvals.revoke_lease(lease.lease_id)
 
 
 # ---------------------------------------------------------------------------

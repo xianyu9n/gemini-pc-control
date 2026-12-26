@@ -101,7 +101,13 @@ def get_system_status(deps: ToolDeps) -> dict[str, Any]:
     }
 
 
-def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, quality: int = 75) -> list[Any]:
+def take_screenshot(
+    deps: ToolDeps,
+    monitor: int = 0,
+    max_width: int = 1600,
+    quality: int = 75,
+    include_base64: bool = False,
+) -> list[Any]:
     try:
         import mss
         from PIL import Image as PILImage
@@ -131,13 +137,16 @@ def take_screenshot(deps: ToolDeps, monitor: int = 0, max_width: int = 1600, qua
         "bytes": len(jpeg_bytes),
         "sha256": hashlib.sha256(jpeg_bytes).hexdigest(),
     }
-    if len(jpeg_bytes) <= MAX_SCREENSHOT_INLINE_BASE64_BYTES:
-        meta["base64"] = base64.b64encode(jpeg_bytes).decode("ascii")
-        meta["truncated"] = False
+    if include_base64:
+        if len(jpeg_bytes) <= MAX_SCREENSHOT_INLINE_BASE64_BYTES:
+            meta["base64"] = base64.b64encode(jpeg_bytes).decode("ascii")
+            meta["truncated"] = False
+        else:
+            meta["base64"] = None
+            meta["truncated"] = True
+            meta["note"] = "截图超过 2MB 文本内联上限，请调小 max_width 或 quality 后重试"
     else:
-        meta["base64"] = None
-        meta["truncated"] = True
-        meta["note"] = "截图超过 2MB 文本内联上限，请调小 max_width 或 quality 后重试"
+        meta["truncated"] = False
     return [
         Image(data=jpeg_bytes, format="jpeg"),
         TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
@@ -175,9 +184,19 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_take_screenshot(monitor: int = 0, max_width: int = 1600, quality: int = 75) -> Any:
-        """截屏并压缩为 JPEG 返回（同时返回原生 Image 与 Base64 JSON 文本兜底；隐私敏感，无有效 screen_capture 租约时需 PIN，可在面板单独关闭）。"""
-        arguments = {"monitor": monitor, "max_width": max_width, "quality": quality}
+    async def tool_take_screenshot(
+        monitor: int = 0,
+        max_width: int = 1600,
+        quality: int = 75,
+        include_base64: bool = False,
+    ) -> Any:
+        """截屏并压缩为 JPEG 返回（默认返回原生 Image 与元信息 JSON；非多模态客户端需传 include_base64=True 获取 Base64 文本兜底；隐私敏感，无有效 screen_capture 租约时需 PIN，可在面板单独关闭）。"""
+        arguments = {
+            "monitor": monitor,
+            "max_width": max_width,
+            "quality": quality,
+            "include_base64": include_base64,
+        }
 
         def _risk_fn() -> tuple[Risk, str]:
             client_id, _ = _current_client()
@@ -192,7 +211,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         async def _capture() -> list[Any]:
             client_id, _ = _current_client()
             deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=True)
-            return await asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality)
+            return await asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality, include_base64)
 
         return await deps.guard.run(
             "take_screenshot",

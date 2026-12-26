@@ -219,7 +219,13 @@ async def test_take_screenshot_lease_confirm_allow_and_revoke(mcp: McpEnv, monke
 
     from src.mcp_server import tools_system
 
-    def _fake_shot(deps, monitor: int = 0, max_width: int = 1600, quality: int = 75):
+    def _fake_shot(
+        deps,
+        monitor: int = 0,
+        max_width: int = 1600,
+        quality: int = 75,
+        include_base64: bool = False,
+    ):
         return [TextContent(type="text", text=json.dumps({"format": "jpeg", "monitor": monitor}))]
 
     monkeypatch.setattr(tools_system, "take_screenshot", _fake_shot)
@@ -280,7 +286,13 @@ async def test_take_screenshot_lease_expiry_restores_critical_and_request_work_l
 
     from src.mcp_server import tools_system
 
-    def _fake_shot(deps, monitor: int = 0, max_width: int = 1600, quality: int = 75):
+    def _fake_shot(
+        deps,
+        monitor: int = 0,
+        max_width: int = 1600,
+        quality: int = 75,
+        include_base64: bool = False,
+    ):
         return [TextContent(type="text", text=json.dumps({"format": "jpeg", "monitor": monitor}))]
 
     monkeypatch.setattr(tools_system, "take_screenshot", _fake_shot)
