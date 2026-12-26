@@ -657,4 +657,113 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_panel_reflow_layout_and_table_wrappers(desktop: DesktopEnv) -> None:
+    from html.parser import HTMLParser
+
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    class _TableWrapParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.div_stack: list[dict[str, str] | None] = []
+            self.wraps: list[dict[str, str]] = []
+            self.tbody_to_wrap: dict[str, dict[str, str] | None] = {}
+            self.has_split_grid = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = {k: (v or "") for k, v in attrs}
+            classes = attr_map.get("class", "").split()
+            if "split-grid" in classes:
+                self.has_split_grid = True
+            if tag == "div":
+                if "table-wrap" in classes:
+                    self.div_stack.append(attr_map)
+                    self.wraps.append(attr_map)
+                else:
+                    self.div_stack.append(None)
+            elif tag == "tbody" and attr_map.get("id") in {"disk-body", "proc-body", "tok-tool-body"}:
+                active_wrap = next((w for w in reversed(self.div_stack) if w is not None), None)
+                self.tbody_to_wrap[attr_map["id"]] = active_wrap
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "div" and self.div_stack:
+                self.div_stack.pop()
+
+    parser = _TableWrapParser()
+    parser.feed(html)
+
+    assert len(parser.wraps) == 3
+    for wrap in parser.wraps:
+        assert wrap.get("tabindex") == "0"
+        assert wrap.get("role") == "region"
+        assert wrap.get("aria-label", "").strip() != ""
+
+    for tbody_id in ("disk-body", "proc-body", "tok-tool-body"):
+        assert parser.tbody_to_wrap.get(tbody_id) is not None, f"{tbody_id} must be wrapped in .table-wrap"
+
+    assert parser.has_split_grid is True
+    assert "grid-template-columns:1fr 1fr;gap:12px" not in html
+    assert ".table-wrap { overflow-x:auto;" in html
+    assert ".table-wrap:focus-visible {" in html
+    assert ".split-grid { grid-template-columns:1fr; }" in html
+    assert "minmax(min(210px,100%),1fr)" in html
+    assert "@media (max-width:480px)" in html
+
+
+async def test_panel_viewport_reflow_320px(desktop: DesktopEnv) -> None:
+    import shutil
+
+    playwright_async = pytest.importorskip("playwright.async_api")
+
+    # Populate audit, undo, and token stats endpoints with real tool calls.
+    target = desktop.workspace / "reflow_sample.txt"
+    r1 = await call_tool(desktop, "write_file", {"path": str(target), "content": "reflow verification payload"})
+    assert r1["isError"] is False
+    r2 = await call_tool(desktop, "read_file", {"path": str(target)})
+    assert r2["isError"] is False
+
+    launch_kwargs: dict[str, Any] = {"args": ["--no-sandbox"]}
+    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+    if chrome:
+        launch_kwargs["executable_path"] = chrome
+
+    async with playwright_async.async_playwright() as p:
+        browser = await p.chromium.launch(**launch_kwargs)
+        try:
+            page = await browser.new_page(
+                viewport={"width": 320, "height": 568},
+                extra_http_headers={"X-Admin-Token": desktop.settings.admin_token_value},
+            )
+            await page.goto(desktop.admin_url() + "/ui", wait_until="domcontentloaded")
+            await page.wait_for_selector("#tok-tool-body tr td:nth-child(8)", timeout=10000)
+            await page.wait_for_selector("#disk-body tr", timeout=10000)
+
+            metrics = await page.evaluate(
+                """() => ({
+                    scrollWidth: document.documentElement.scrollWidth,
+                    wraps: Array.from(document.querySelectorAll('.table-wrap')).map(w => ({
+                        tabindex: w.getAttribute('tabindex'),
+                        role: w.getAttribute('role'),
+                        ariaLabel: (w.getAttribute('aria-label') || '').trim(),
+                    })),
+                })"""
+            )
+            assert metrics["scrollWidth"] <= 320, f"horizontal overflow at 320px: scrollWidth={metrics['scrollWidth']}"
+            assert len(metrics["wraps"]) == 3
+            for wrap in metrics["wraps"]:
+                assert wrap["tabindex"] == "0"
+                assert wrap["role"] == "region"
+                assert wrap["ariaLabel"] != ""
+
+            await page.set_viewport_size({"width": 1280, "height": 800})
+            desktop_scroll_width = await page.evaluate("() => document.documentElement.scrollWidth")
+            assert desktop_scroll_width <= 1280
+            await page.close()
+        finally:
+            await browser.close()
+
+
+
 
