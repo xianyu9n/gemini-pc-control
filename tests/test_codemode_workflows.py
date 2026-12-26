@@ -115,6 +115,11 @@ except Exception:
     read = await _read(mcp, 'ws.emit("x",ws.load_state("pending"))\nws.emit("help",ws.help())')
     assert read["ok"] and read["emitted"]["x"] is None
     assert not {"save_state", "run_check", "apply_patch"} & set(read["emitted"]["help"])
+    assert "sandbox" in read["emitted"]["help"]
+    sandbox_help = await _read(mcp, 'ws.emit("sandbox", ws.help("sandbox"))')
+    assert sandbox_help["ok"]
+    rules = sandbox_help["emitted"]["sandbox"]["sandbox"]
+    assert "PureWindowsPath" in rules and "collections" in rules and "os/sys/subprocess" in rules
 
 
 async def test_atomic_refuses_no_snapshot_and_preserves_concurrent_edit(mcp: McpEnv, monkeypatch) -> None:

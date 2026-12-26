@@ -48,6 +48,7 @@ from .checks import run_check
 from .patches import replace_hunks
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
+from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
 
 if TYPE_CHECKING:
     from ..mcp_server.common import ToolDeps
@@ -330,8 +331,17 @@ class WorkspaceBridge:
         return entry.id if entry is not None else None
 
     def _help(self, topic: Any) -> dict[str, str]:
+        stdlib = "/".join(sorted(m for m in ALLOWED_MODULES if m != "pathlib"))
+        pathlib_names = ", ".join(sorted(ALLOWED_PATHLIB_NAMES))
+        sandbox_rules = (
+            f"Allowed stdlib: {stdlib}, plus `from pathlib import {pathlib_names}`; "
+            "forbidden: os/sys/subprocess/socket/open/eval/exec. "
+            "Writes to .ps1/.bat/.exe/.git/hooks/.vscode/tasks.json or outside workspace are rejected; "
+            "read_only mode rejects all write calls."
+        )
         methods = {
-            "help": "ws.help(topic='') -> API signatures or one method",
+            "help": "ws.help(topic='') -> API signatures, 'sandbox' rules, or one method",
+            "sandbox": sandbox_rules,
             "list_dir": "ws.list_dir(path='.', max_depth=3, max_entries=200)",
             "glob": "ws.glob(pattern, root='.', max_results=500)",
             "read_text": "ws.read_text(path, start_line=None, end_line=None, max_bytes=None)",

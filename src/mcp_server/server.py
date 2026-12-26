@@ -15,6 +15,7 @@ the SDK intends.
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -117,6 +118,10 @@ def register_tools(server: MCPServer, deps: ToolDeps) -> None:
     ):
         register(server, deps)
 
+    for tool in server._tool_manager._tools.values():
+        if tool.description:
+            tool.description = inspect.cleandoc(tool.description)
+
 
 def build_service(settings: Settings, state: StateStore) -> MCPService:
     oauth_store = OAuthStore(
@@ -138,8 +143,9 @@ def build_service(settings: Settings, state: StateStore) -> MCPService:
         version=settings.version,
         instructions=(
             "本机 Windows 控制面板：文件、传输、Shell/后台任务与系统监控工具。"
-            "跨文件只读检索与代码分析优先使用 run_readonly_workspace_script（纯只读免确认），"
-            "批量可逆修改使用 run_workspace_script，单文件小改使用 read_file/edit_file。"
+            "跨文件只读分析优先 run_readonly_workspace_script（免确认），"
+            "批量可逆修改用 run_workspace_script，单文件小改用 read_file/edit_file；"
+            "脚本内用 ws.help() 查接口与沙箱规则。"
         ),
         auth=auth,
         auth_server_provider=provider,

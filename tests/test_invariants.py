@@ -99,3 +99,34 @@ def test_tools_fs_preserves_line_endings_without_cr_doubling(tmp_path: Path) -> 
     # Editing a CRLF file with LF old_text must keep single CRLF (never \r\r\n)
     edit_file(deps, str(bat_file), "@echo off\necho hi", "@echo off\necho ok")
     assert bat_file.read_bytes() == b"@echo off\r\necho ok\r\n"
+
+
+def test_mcp_tool_descriptions_are_clean_and_deduplicated(tmp_path: Path) -> None:
+    """Registered MCP tool descriptions must have no raw indentation or duplicated Code Mode blocks."""
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(tmp_path)},
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "data" / "state.json", [str(tmp_path)])
+    service = build_service(settings, store)
+    tools = service.server._tool_manager._tools
+
+    indented: list[str] = []
+    for name, tool in tools.items():
+        desc = tool.description or ""
+        assert desc.strip(), f"Tool {name} is missing a description"
+        if any(line != line.lstrip(" \t") for line in desc.splitlines()):
+            indented.append(name)
+    assert indented == [], f"Tool descriptions contain raw leading indentation: {indented}"
+
+    ro_tool = tools["run_readonly_workspace_script"]
+    rw_tool = tools["run_workspace_script"]
+    assert ro_tool.annotations is not None and ro_tool.annotations.read_only_hint is True
+    for name, desc in (
+        ("run_readonly_workspace_script", ro_tool.description or ""),
+        ("run_workspace_script", rw_tool.description or ""),
+    ):
+        assert "ws.help()" in desc, f"{name} should point agents to lazy ws.help()"
+        assert "collections/itertools" not in desc, f"{name} must not inline full stdlib allowlist"
+

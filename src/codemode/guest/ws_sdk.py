@@ -156,7 +156,7 @@ class WorkspaceSDK:
         return dict(result) if isinstance(result, dict) else {}
 
     def help(self, topic: str = "") -> dict[str, str]:
-        """List API signatures or obtain help for a named method."""
+        """List API signatures or obtain help for a named method or topic (e.g. 'apply_patch', 'sandbox')."""
         return dict(self._rpc("ws.help", {"topic": topic}))
 
     def run_check(self, name: str, targets: list[str]) -> dict[str, Any]:

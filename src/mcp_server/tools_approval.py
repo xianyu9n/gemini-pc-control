@@ -366,7 +366,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         command_prefixes: list[str] | None = None,
         summary: str = "",
     ) -> dict[str, Any]:
-        """多步骤任务开始前一次性申请限定工作区与能力的免确认租约（需 1 次 PIN 批准，极高危操作仍始终需 PIN）。capabilities 可选值：workspace_write、workspace_script、dev_commands、background_tasks、screen_capture、all_high_risk；screen_capture 独立于 all_high_risk。"""
+        """申请工作区免确认租约（1 次 PIN，极高危仍需 PIN）。capabilities: workspace_write|workspace_script|dev_commands|background_tasks|screen_capture|all_high_risk（screen_capture 独立）。"""
         return await request_work_lease(
             deps,
             workspace=workspace,

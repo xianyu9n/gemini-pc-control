@@ -151,13 +151,13 @@
   },
   "agent": {
     "schema": {
-      "initialize_bytes": 351,
-      "initialize_est_tokens": 95,
-      "tools_count": 18,
-      "tools_list_bytes": 10243,
-      "tools_list_est_tokens": 2801,
-      "avg_tokens_per_tool": 155.6,
-      "total_params": 54,
+      "initialize_bytes": 562,
+      "initialize_est_tokens": 146,
+      "tools_count": 21,
+      "tools_list_bytes": 13641,
+      "tools_list_est_tokens": 3717,
+      "avg_tokens_per_tool": 177.0,
+      "total_params": 73,
       "params_with_desc": 0,
       "param_description_coverage_pct": 0.0,
       "annotations_coverage_pct": 100.0,
@@ -169,15 +169,42 @@
             "run_command"
           ],
           "combined_est_tokens": 474,
-          "share_of_tools_list_pct": 16.92
+          "share_of_tools_list_pct": 12.75
         }
       },
       "top_heaviest_tools": [
         {
+          "name": "run_workspace_script",
+          "bytes": 1301,
+          "est_tokens": 354,
+          "description_chars": 146,
+          "param_count": 9,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
           "name": "request_work_lease",
-          "bytes": 991,
-          "est_tokens": 272,
-          "description_chars": 56,
+          "bytes": 1052,
+          "est_tokens": 288,
+          "description_chars": 155,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_readonly_workspace_script",
+          "bytes": 945,
+          "est_tokens": 254,
+          "description_chars": 79,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_linux_sandbox",
+          "bytes": 916,
+          "est_tokens": 251,
+          "description_chars": 95,
           "param_count": 5,
           "params_with_desc": 0,
           "has_full_annotations": true
@@ -187,33 +214,6 @@
           "bytes": 740,
           "est_tokens": 201,
           "description_chars": 69,
-          "param_count": 4,
-          "params_with_desc": 0,
-          "has_full_annotations": true
-        },
-        {
-          "name": "write_binary_file",
-          "bytes": 652,
-          "est_tokens": 179,
-          "description_chars": 47,
-          "param_count": 4,
-          "params_with_desc": 0,
-          "has_full_annotations": true
-        },
-        {
-          "name": "run_command",
-          "bytes": 637,
-          "est_tokens": 177,
-          "description_chars": 54,
-          "param_count": 4,
-          "params_with_desc": 0,
-          "has_full_annotations": true
-        },
-        {
-          "name": "search_files",
-          "bytes": 607,
-          "est_tokens": 166,
-          "description_chars": 51,
           "param_count": 4,
           "params_with_desc": 0,
           "has_full_annotations": true
@@ -221,10 +221,37 @@
       ],
       "per_tool": [
         {
+          "name": "run_workspace_script",
+          "bytes": 1301,
+          "est_tokens": 354,
+          "description_chars": 146,
+          "param_count": 9,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
           "name": "request_work_lease",
-          "bytes": 991,
-          "est_tokens": 272,
-          "description_chars": 56,
+          "bytes": 1052,
+          "est_tokens": 288,
+          "description_chars": 155,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_readonly_workspace_script",
+          "bytes": 945,
+          "est_tokens": 254,
+          "description_chars": 79,
+          "param_count": 5,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "run_linux_sandbox",
+          "bytes": 916,
+          "est_tokens": 251,
+          "description_chars": 95,
           "param_count": 5,
           "params_with_desc": 0,
           "has_full_annotations": true
@@ -257,11 +284,29 @@
           "has_full_annotations": true
         },
         {
+          "name": "read_binary_file",
+          "bytes": 621,
+          "est_tokens": 167,
+          "description_chars": 86,
+          "param_count": 3,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
           "name": "search_files",
           "bytes": 607,
           "est_tokens": 166,
           "description_chars": 51,
           "param_count": 4,
+          "params_with_desc": 0,
+          "has_full_annotations": true
+        },
+        {
+          "name": "take_screenshot",
+          "bytes": 614,
+          "est_tokens": 165,
+          "description_chars": 90,
+          "param_count": 3,
           "params_with_desc": 0,
           "has_full_annotations": true
         },
@@ -279,15 +324,6 @@
           "bytes": 551,
           "est_tokens": 150,
           "description_chars": 64,
-          "param_count": 3,
-          "params_with_desc": 0,
-          "has_full_annotations": true
-        },
-        {
-          "name": "read_binary_file",
-          "bytes": 549,
-          "est_tokens": 150,
-          "description_chars": 44,
           "param_count": 3,
           "params_with_desc": 0,
           "has_full_annotations": true
@@ -324,15 +360,6 @@
           "bytes": 512,
           "est_tokens": 141,
           "description_chars": 31,
-          "param_count": 3,
-          "params_with_desc": 0,
-          "has_full_annotations": true
-        },
-        {
-          "name": "take_screenshot",
-          "bytes": 514,
-          "est_tokens": 141,
-          "description_chars": 30,
           "param_count": 3,
           "params_with_desc": 0,
           "has_full_annotations": true
