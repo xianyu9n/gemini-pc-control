@@ -32,13 +32,25 @@ def test_security_benchmark_redlines() -> None:
     assert ssrf["false_positive_rate_pct"] == 0.0, ssrf["failures"]
 
 
+TOOLS_LIST_TOKEN_BUDGET = 3770
+INITIALIZE_TOKEN_BUDGET = 160
+
+
 async def test_agent_protocol_benchmark_redlines() -> None:
     report = await run_agent_protocol_suite_async()
 
-    # Schema health
+    # Schema health & context token budget
     schema = report["schema"]
     assert schema["tools_count"] >= 18
     assert schema["annotations_coverage_pct"] == 100.0
+    assert schema["tools_list_est_tokens"] <= TOOLS_LIST_TOKEN_BUDGET, (
+        f"tools/list schema regressed to {schema['tools_list_est_tokens']} est tokens "
+        f"(budget <= {TOOLS_LIST_TOKEN_BUDGET})"
+    )
+    assert schema["initialize_est_tokens"] <= INITIALIZE_TOKEN_BUDGET, (
+        f"initialize payload regressed to {schema['initialize_est_tokens']} est tokens "
+        f"(budget <= {INITIALIZE_TOKEN_BUDGET})"
+    )
 
     # Error ergonomics hard invariants
     errors = report["errors"]

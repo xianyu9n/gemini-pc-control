@@ -372,13 +372,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         timeout_sec: int = DEFAULT_SCRIPT_TIMEOUT_SEC,
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
     ) -> dict[str, Any]:
-        """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排纯只读工作区检索与分析（支持 MCP readOnlyHint 免确认放行）。
-
-        跨文件检索、统计、依赖分析等只读场景优先使用本工具；需要修改文件请改用 `run_workspace_script`。
-
-        常用：ws.list_dir、ws.glob、ws.read_text、ws.grep、ws.emit(key, value)（共 16 KiB）。
-        使用 ws.help() 或 ws.help("git_diff") 按需查询只读接口、暂存读取及参数。
-        沙箱约束：服务端硬锁定只读模式，任何写入调用（ws.write_text / ws.apply_patch）都会被立即拒绝；仅允许标准库 re/json/math/collections/itertools/functools/datetime/difflib/ast/statistics/fnmatch 及 `from pathlib import PurePath, PureWindowsPath`；禁止 os/sys/subprocess/socket/open。"""
+        """在受限 Python 沙箱通过 `ws` 编排纯只读工作区分析（readOnlyHint 免确认，服务端锁定只读）。用 ws.help() 查接口与沙箱规则。"""
         return await run_readonly_workspace_script(
             deps,
             workspace_root=workspace_root,
@@ -409,16 +403,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         atomic: bool = False,
     ) -> dict[str, Any]:
-        """在隔离的受限 Python 沙箱中通过预注入全局对象 `ws` 编排批量工作区可逆修改（或兼容只读分析）。
-
-        跨文件纯只读分析优先使用 `run_readonly_workspace_script`（免确认放行）；批量可逆修改使用本工具。
-
-        常用：ws.list_dir、ws.glob、ws.read_text、ws.grep、ws.emit(key, value)（共 16 KiB）。
-        写入：ws.write_text(path, content)、ws.apply_patch(path, old_text, new_text)；支持 hunks。
-        atomic=True 时脚本异常或写入拒绝会逆序还原本次文件改动；并发冲突见 transaction.errors。
-        dry_run=True 仅预览。ws.help() 或 ws.help("apply_patch") 按需查看方法、暂存、校验。
-        ws.run_check 只在 Windows 临时源码副本运行 ruff/mypy 静态检查，不加载项目配置；pytest 暂不支持。需同一租约显式包含 workspace_script 和 dev_commands。
-        沙箱约束：仅允许标准库 re/json/math/collections/itertools/functools/datetime/difflib/ast/statistics/fnmatch 及 `from pathlib import PurePath, PureWindowsPath`；禁止 os/sys/subprocess/socket/open；写入 .ps1/.bat/.exe/.git/hooks/.vscode/tasks.json 或越界路径会被立即拒绝。`read_write` 需先申请包含 `workspace_script` 能力的租约或经审批 PIN 确认。"""
+        """在受限 Python 沙箱通过 `ws` 编排批量可逆修改（支持 dry_run/atomic；只读优先 run_readonly_workspace_script）。read_write 需 workspace_script 租约或 PIN；用 ws.help() 查写入、校验与沙箱规则。"""
         return await run_workspace_script(
             deps,
             workspace_root=workspace_root,

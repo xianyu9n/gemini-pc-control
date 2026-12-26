@@ -613,11 +613,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         timeout_sec: int = DEFAULT_SANDBOX_TIMEOUT_SEC,
         memory_mib: int = DEFAULT_SANDBOX_MEMORY_MIB,
     ) -> dict[str, Any]:
-        """在离线、只读、用完即毁的 unkernel (WebAssembly Linux 7.x) 沙箱中执行 shell 命令（支持 MCP readOnlyHint 免确认放行）。
-
-        安全边界：无外网连接、无持久化磁盘、挂载的 workspace_root 经白名单校验后硬锁定只读映射到容器内 `/work`。
-        适合在隔离 Linux 环境中运行日志统计、正则/awk/sed 文本处理、脚本测试或只读代码分析。
-        distro='none' 为 0.2 秒极速 BusyBox 基础壳；distro='alpine' 为完整 Alpine Linux。"""
+        """离线、无持久化、只读挂载 /work 的 Wasm Linux 沙箱（readOnlyHint 免确认）。distro='none' 为 BusyBox，'alpine' 为 Alpine。"""
         return await run_linux_sandbox(
             deps,
             command=command,
