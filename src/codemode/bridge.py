@@ -77,6 +77,7 @@ DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
 MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
 MAX_GIT_STATUS_BYTES = 512 * 1024
+MAX_GIT_CONFIG_BYTES = 256 * 1024
 MAX_GIT_STDERR_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1_000_000
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -770,31 +771,17 @@ class WorkspaceBridge:
                     continue
         return matches
 
-    async def _run_git_readonly(
+    async def _run_bounded_git_proc(
         self,
-        args: list[str],
+        argv: list[str],
         *,
-        max_stdout_bytes: int = MAX_GIT_STATUS_BYTES,
-        max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
-    ) -> tuple[int, str, str, bool]:
-        env = sanitized_subprocess_env()
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        env["GIT_TERMINAL_PROMPT"] = "0"
+        env: dict[str, str],
+        max_stdout_bytes: int,
+        max_stderr_bytes: int,
+        timeout_message: str,
+    ) -> tuple[int, bytes, bool, bytes, bool]:
         proc = await asyncio.create_subprocess_exec(
-            "git",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "diff.external=",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.sshCommand=",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            "protocol.ext.allow=never",
-            *args,
+            *argv,
             cwd=str(self.workspace_root),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -823,13 +810,126 @@ class WorkspaceBridge:
                 job.close()
                 job = None
             await terminate_process_tree(proc)
-            raise TimeoutError("git 只读命令执行超时") from None
+            raise TimeoutError(timeout_message) from None
         finally:
             if job is not None:
                 job.close()
             close_subprocess_transport(proc)
+        return proc.returncode or 0, stdout_b, stdout_truncated, stderr_b, stderr_truncated
+
+    async def _git_readonly_config_overrides(self, env: dict[str, str]) -> list[str]:
+        """Enumerate local/included filter.* and diff.* keys and build -c neutralization flags."""
+        rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
+            [
+                "git",
+                "--no-pager",
+                "config",
+                "--includes",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter|diff)\.",
+            ],
+            env=env,
+            max_stdout_bytes=MAX_GIT_CONFIG_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+            timeout_message="git config 枚举超时",
+        )
+        if rc == 1:
+            return []
+        if rc != 0:
+            err = decode_console(stderr_b, truncated=stderr_truncated).strip()
+            raise RuntimeError(err or f"git config 枚举失败 (exit={rc})")
+        if stdout_truncated:
+            raise RuntimeError("git config 枚举输出过长，无法安全禁用全部 filter/diff 配置")
+
+        overrides: list[str] = []
+        seen_keys: set[str] = set()
+        filter_drivers: list[str] = []
+        seen_drivers: set[str] = set()
+
+        for raw_line in decode_console(stdout_b).splitlines():
+            key = raw_line.strip()
+            if not key:
+                continue
+            first_dot = key.find(".")
+            last_dot = key.rfind(".")
+            if first_dot <= 0 or last_dot <= first_dot:
+                continue
+            section = key[:first_dot].lower()
+            driver = key[first_dot + 1 : last_dot]
+            leaf = key[last_dot + 1 :].lower()
+
+            if section == "filter":
+                if leaf in {"clean", "smudge", "process"}:
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        overrides.extend(["-c", f"{key}="])
+                    if driver not in seen_drivers:
+                        seen_drivers.add(driver)
+                        filter_drivers.append(driver)
+                elif leaf == "required":
+                    if driver not in seen_drivers:
+                        seen_drivers.add(driver)
+                        filter_drivers.append(driver)
+            elif section == "diff":
+                if leaf in {"command", "textconv"} and key not in seen_keys:
+                    seen_keys.add(key)
+                    overrides.extend(["-c", f"{key}="])
+
+        for driver in filter_drivers:
+            overrides.extend(["-c", f"filter.{driver}.required=false"])
+        return overrides
+
+    async def _run_git_readonly(
+        self,
+        args: list[str],
+        *,
+        max_stdout_bytes: int = MAX_GIT_STATUS_BYTES,
+        max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
+    ) -> tuple[int, str, str, bool]:
+        env = sanitized_subprocess_env()
+        for var in list(env):
+            if var.upper() in {
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_EXTERNAL_DIFF",
+                "GIT_PAGER",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
+            }:
+                env.pop(var, None)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        dynamic_overrides = await self._git_readonly_config_overrides(env)
+        rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
+            [
+                "git",
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "diff.external=",
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.sshCommand=",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                f"core.attributesFile={os.devnull}",
+                "-c",
+                "protocol.ext.allow=never",
+                *dynamic_overrides,
+                *args,
+            ],
+            env=env,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+            timeout_message="git 只读命令执行超时",
+        )
         return (
-            proc.returncode or 0,
+            rc,
             decode_console(stdout_b, truncated=stdout_truncated),
             decode_console(stderr_b, truncated=stderr_truncated),
             stdout_truncated,

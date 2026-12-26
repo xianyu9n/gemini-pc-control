@@ -47,47 +47,6 @@ _SENSITIVE_PATH_TOKENS = (
 )
 
 # Read-only allowlists
-_GIT_READ_SUBCOMMANDS = frozenset({
-    "status",
-    "diff",
-    "log",
-    "show",
-    "rev-parse",
-    "ls-files",
-    "ls-tree",
-    "blame",
-    "describe",
-    "shortlog",
-    "reflog",
-    "branch",
-    "tag",
-    "remote",
-    "config",
-    "version",
-    "--version",
-})
-_GIT_FORBIDDEN_FLAG_PREFIXES = (
-    "-c",
-    "--config-env",
-    "--exec-path",
-    "--upload-pack",
-    "--receive-pack",
-    "--output",
-    "--ext-diff",
-    "--pager",
-    "--git-dir",
-    "--work-tree",
-)
-_GIT_BRANCH_TAG_MUTATING = frozenset({
-    "-d", "-D", "-m", "-M", "-f", "--delete", "--move", "--force",
-    "-a", "-s", "--sign", "-c", "-C", "--copy", "--create-reflog",
-})
-_GIT_CONFIG_ALLOWED_FLAGS = frozenset({"--get", "--get-all", "--list", "-l", "--show-origin", "--local", "--global"})
-_GIT_CONFIG_FORBIDDEN_FLAGS = frozenset({
-    "--add", "--replace-all", "--unset", "--unset-all", "--remove-section",
-    "--rename-section", "--edit", "-e", "--file", "-f", "--blob",
-})
-
 _FIND_FORBIDDEN_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
     "-fls", "-fprint", "-fprint0", "-fprintf", "-follow",
@@ -336,53 +295,16 @@ def _has_forbidden_flags(
 
 
 def _is_git_readonly(args: list[str]) -> bool:
+    """Allow only git invocations that never read repository .git/config.
+
+    Repository-inspecting subcommands (status, diff, log, show, blame, etc.)
+    can execute untrusted .git/config hooks, filters, fsmonitor, or diff
+    drivers when invoked directly via shell, so they remain high_risk. L0
+    read-only Git inspection should use hardened ws.git_status()/ws.git_diff().
+    """
     if not args:
         return True
-    idx = 0
-    while idx < len(args):
-        tok = args[idx]
-        low = tok.lower()
-        # Note: -C (uppercase) is directory switch (already sandbox-checked via _args_safe_for_readonly);
-        # -c (lowercase, including -ckey=val) is config injection and MUST be blocked.
-        if tok == "-C":
-            idx += 2
-            continue
-        if tok.startswith("-c") or any(low == p or low.startswith(p + "=") for p in _GIT_FORBIDDEN_FLAG_PREFIXES[1:]):
-            return False
-        if tok.startswith("-"):
-            idx += 1
-            continue
-        sub = low
-        if sub not in _GIT_READ_SUBCOMMANDS:
-            return False
-        rest = args[idx + 1 :]
-        # Reject output/ext-diff flags on any git subcommand (e.g. git diff --output=file)
-        for r in rest:
-            rl = r.lower()
-            if rl in {"--output", "--ext-diff", "--exec-path"} or rl.startswith("--output="):
-                return False
-        if sub in {"branch", "tag"}:
-            if any(r in _GIT_BRANCH_TAG_MUTATING for r in rest):
-                return False
-            positionals = [r for r in rest if not r.startswith("-")]
-            if positionals and "--list" not in rest and "-l" not in rest:
-                return False
-        elif sub == "remote":
-            if any(r.lower() in {"add", "remove", "rm", "rename", "set-url", "prune", "update", "set-head", "set-branches"} for r in rest):
-                return False
-        elif sub == "config":
-            if any(r.lower() in _GIT_CONFIG_FORBIDDEN_FLAGS or r.lower().startswith("--file=") for r in rest):
-                return False
-            if not any(r in {"--get", "--get-all", "--list", "-l"} for r in rest):
-                return False
-            # --get <key> takes at most 1 positional key; 2+ positionals write values!
-            positionals = [r for r in rest if not r.startswith("-")]
-            if ("--list" in rest or "-l" in rest) and positionals:
-                return False
-            if len(positionals) > 1:
-                return False
-        return True
-    return "--version" in args
+    return args in (["--version"], ["-v"], ["version"])
 
 
 def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
