@@ -427,6 +427,29 @@ def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, An
     }
 
 
+def _clone_summary(summary: Mapping[str, Any]) -> dict[str, Any]:
+    comparison = summary["comparison"]
+    return {
+        "totals": dict(summary["totals"]),
+        "comparison": {
+            "codemode": dict(comparison["codemode"]),
+            "regular": dict(comparison["regular"]),
+        },
+        "by_tool": [dict(item) for item in summary["by_tool"]],
+    }
+
+
+def _clone_token_stats(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "estimator": payload["estimator"],
+        "session_started_at": payload["session_started_at"],
+        "ring_capacity": payload["ring_capacity"],
+        "session": _clone_summary(payload["session"]),
+        "ring": _clone_summary(payload["ring"]),
+        "recent": [dict(item) for item in payload["recent"]],
+    }
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -480,9 +503,11 @@ class AuditLog:
         self._ring: deque[dict[str, Any]] = deque(maxlen=self._max_tail)
         self._session_started_at = _now_iso()
         self._session_tools: dict[str, dict[str, int]] = {}
+        self._token_stats_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.touch(exist_ok=True)
         self._seed_ring()
+        self._tool_call_version = 0
 
     def _seed_ring(self) -> None:
         for line in _read_tail_lines(self._path, self._max_tail):
@@ -554,8 +579,12 @@ class AuditLog:
             self._rotate_if_needed_locked(len(encoded))
             with open(self._path, "ab") as handle:
                 handle.write(encoded)
+            evicted = self._ring[0] if len(self._ring) == self._ring.maxlen else None
             self._ring.append(entry)
             _accumulate_tool_entry(self._session_tools, entry)
+            if event == "tool_call" or (evicted is not None and evicted.get("event") == "tool_call"):
+                self._tool_call_version += 1
+                self._token_stats_cache.clear()
             listeners = list(self._listeners)
         for listener in listeners:
             try:
@@ -582,18 +611,26 @@ class AuditLog:
         """Aggregate estimated tool I/O token metrics for the current session and recent ring."""
         clamped_limit = max(1, min(int(recent_limit), self._max_tail))
         with self._lock:
+            version = self._tool_call_version
+            cached = self._token_stats_cache.get((version, clamped_limit))
+            if cached is not None:
+                return _clone_token_stats(cached)
             session_snapshot = {tool: dict(stats) for tool, stats in self._session_tools.items()}
             ring_entries = list(self._ring)
 
         ring_buckets: dict[str, dict[str, int]] = {}
-        recent_calls: list[dict[str, Any]] = []
+        recent_entries: deque[dict[str, Any]] = deque(maxlen=clamped_limit)
         for entry in ring_entries:
             if entry.get("event") != "tool_call":
                 continue
             _accumulate_tool_entry(ring_buckets, entry)
             tool = entry.get("tool")
-            if not isinstance(tool, str) or not tool:
-                continue
+            if isinstance(tool, str) and tool:
+                recent_entries.append(entry)
+
+        recent_calls: list[dict[str, Any]] = []
+        for entry in recent_entries:
+            tool = entry["tool"]
             raw_detail = entry.get("detail")
             detail: Mapping[str, Any] = raw_detail if isinstance(raw_detail, Mapping) else {}
             req_b = _nonneg_int(detail.get("request_bytes"))
@@ -616,14 +653,20 @@ class AuditLog:
                 }
             )
 
-        return {
+        payload: dict[str, Any] = {
             "estimator": ESTIMATOR_VERSION,
             "session_started_at": self._session_started_at,
             "ring_capacity": self._max_tail,
             "session": _summarize_buckets(session_snapshot),
             "ring": _summarize_buckets(ring_buckets),
-            "recent": recent_calls[-clamped_limit:],
+            "recent": recent_calls,
         }
+        with self._lock:
+            if self._tool_call_version == version:
+                if len(self._token_stats_cache) >= 16:
+                    self._token_stats_cache.clear()
+                self._token_stats_cache[(version, clamped_limit)] = payload
+        return _clone_token_stats(payload)
 
     def size_bytes(self) -> int:
         try:

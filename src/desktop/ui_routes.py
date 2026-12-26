@@ -115,7 +115,8 @@ def build_admin_routes(
             recent = int(request.query_params.get("recent", "40"))
         except ValueError:
             recent = 40
-        return _json(deps.audit.token_stats(recent_limit=recent))
+        payload = await asyncio.to_thread(deps.audit.token_stats, recent_limit=recent)
+        return _json(payload)
 
     # -- system / tasks ----------------------------------------------------
     async def system_status(request: Request) -> JSONResponse:

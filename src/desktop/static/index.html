@@ -432,7 +432,7 @@ td.right { text-align:right; }
     pollers.system.run(true);
     pollers.tasks.run(true);
     refreshAudit();
-    refreshTokenStats();
+    refreshTokenStats(true);
     pollers.leases.run(true);
     pollers.undo.run(true);
     pollers.reload.run(true);
@@ -443,6 +443,10 @@ td.right { text-align:right; }
       if (visibilityTimer !== null) {
         clearTimeout(visibilityTimer);
         visibilityTimer = null;
+      }
+      if (tokenStatsTimer !== null) {
+        clearTimeout(tokenStatsTimer);
+        tokenStatsTimer = null;
       }
       clearAllPollers();
       if (document.hidden) return;
@@ -979,15 +983,25 @@ td.right { text-align:right; }
   }
 
   function scheduleTokenStatsRefresh() {
-    clearTimeout(tokenStatsTimer);
-    tokenStatsTimer = setTimeout(refreshTokenStats, 250);
+    if (document.hidden) return;
+    if (tokenStatsTimer !== null) {
+      clearTimeout(tokenStatsTimer);
+      tokenStatsTimer = null;
+    }
+    tokenStatsTimer = setTimeout(function () {
+      tokenStatsTimer = null;
+      refreshTokenStats();
+    }, 250);
   }
 
-  function refreshTokenStats() {
-    fetchJson(API + '/audit/stats?recent=40').then(function (data) {
-      tokenStatsData = data;
-      renderTokenStats();
-    }).catch(function () {});
+  function refreshTokenStats(force) {
+    if (!force && document.hidden) return Promise.resolve();
+    return runGuarded('token_stats', function () {
+      return fetchJson(API + '/audit/stats?recent=40').then(function (data) {
+        tokenStatsData = data;
+        renderTokenStats();
+      }).catch(function () {});
+    });
   }
 
   function renderTokenStats() {
@@ -1244,13 +1258,13 @@ td.right { text-align:right; }
         if (container.firstChild && container.firstChild.className === 'empty') container.textContent = '';
         container.insertBefore(auditItem(entry), container.firstChild);
         while (container.children.length > 60) container.removeChild(container.lastChild);
-        if (entry && entry.event === 'tool_call') scheduleTokenStatsRefresh();
+        if (entry && entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {
       try {
         var payload = JSON.parse(event.data);
-        if (payload && payload.type === 'lease_updated') refreshLeases();
+        if (payload && payload.type === 'lease_updated' && !document.hidden) refreshLeases();
       } catch (err) {}
     });
     source.onerror = function () { setClass('pill-app', 'pill warn'); text('pill-app', '事件流重连中…'); };

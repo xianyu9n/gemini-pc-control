@@ -1470,3 +1470,153 @@ def test_trailing_dots_and_spaces_rejected_in_sandbox(settings: Settings, store:
         assert is_critical_write_target(critical_target) is not None, critical_target
 
 
+def test_audit_token_stats_versioned_cache_and_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import src.security.audit as audit_mod
+    from src.security.audit import CODEMODE_TOOLS, AuditLog, _accumulate_tool_entry, _nonneg_int, _summarize_buckets
+
+    def _reference_scan(log: AuditLog, recent_limit: int) -> dict[str, object]:
+        clamped = max(1, min(int(recent_limit), log._max_tail))
+        ring_buckets: dict[str, dict[str, int]] = {}
+        recent_calls: list[dict[str, object]] = []
+        for entry in list(log._ring):
+            if entry.get("event") != "tool_call":
+                continue
+            _accumulate_tool_entry(ring_buckets, entry)
+            tool = entry.get("tool")
+            if not isinstance(tool, str) or not tool:
+                continue
+            raw_detail = entry.get("detail")
+            detail = raw_detail if isinstance(raw_detail, dict) else {}
+            req_t = _nonneg_int(detail.get("est_request_tokens"))
+            res_t = _nonneg_int(detail.get("est_response_tokens"))
+            recent_calls.append(
+                {
+                    "ts": entry.get("ts"),
+                    "tool": tool,
+                    "category": "codemode" if tool in CODEMODE_TOOLS else "regular",
+                    "ok": entry.get("ok"),
+                    "duration_ms": entry.get("duration_ms"),
+                    "request_bytes": _nonneg_int(detail.get("request_bytes")),
+                    "response_bytes": _nonneg_int(detail.get("response_bytes")),
+                    "est_request_tokens": req_t,
+                    "est_response_tokens": res_t,
+                    "est_total_tokens": _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t),
+                }
+            )
+        return {
+            "estimator": audit_mod.ESTIMATOR_VERSION,
+            "session_started_at": log._session_started_at,
+            "ring_capacity": log._max_tail,
+            "session": _summarize_buckets({t: dict(s) for t, s in log._session_tools.items()}),
+            "ring": _summarize_buckets(ring_buckets),
+            "recent": recent_calls[-clamped:],
+        }
+
+    audit_path = tmp_path / "audit_cache.jsonl"
+    # Pre-seed a legacy tool_call (no est_* fields) and a non-tool_call entry.
+    audit_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-12T00:00:00.000+00:00",
+                "event": "tool_call",
+                "tool": "read_file",
+                "ok": True,
+                "detail": None,
+            }
+        )
+        + "\n"
+        + json.dumps({"ts": "2026-12-12T00:00:01.000+00:00", "event": "state_update", "tool": None, "ok": None})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    audit = AuditLog(audit_path, max_tail=6)
+    initial_version = audit._tool_call_version
+    first = audit.token_stats(recent_limit=3)
+    assert first == _reference_scan(audit, 3)
+
+    # Repeated calls at the same version must hit the cache without rescanning the ring.
+    scan_calls = 0
+    real_accumulate = audit_mod._accumulate_tool_entry
+
+    def counting_accumulate(buckets, entry):
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_accumulate(buckets, entry)
+
+    monkeypatch.setattr(audit_mod, "_accumulate_tool_entry", counting_accumulate)
+
+    second = audit.token_stats(recent_limit=3)
+    assert scan_calls == 0
+    assert second == first
+
+    # Mutating the returned dict must not corrupt cached AuditLog state.
+    second["session"]["totals"]["calls"] = 999
+    second["ring"]["comparison"]["regular"]["calls"] = 999
+    second["ring"]["by_tool"][0]["calls"] = 999
+    second["recent"][0]["tool"] = "tampered"
+    second["recent"].append({"tool": "injected"})
+    third = audit.token_stats(recent_limit=3)
+    assert scan_calls == 0
+    assert third == first
+
+    # Non-tool_call event that does not evict a tool_call preserves cache version.
+    audit.record("state_update", detail={"keys": ["emergency_stop"]})
+    assert audit._tool_call_version == initial_version
+    scan_calls = 0
+    assert audit.token_stats(recent_limit=3) == first
+    assert scan_calls == 0
+
+    # Recording a new tool_call increments version, invalidates cache, and matches full scan.
+    audit.tool_call(
+        tool="run_workspace_script",
+        ok=True,
+        duration_ms=12.5,
+        detail={
+            "request_bytes": 120,
+            "response_bytes": 240,
+            "est_request_tokens": 30,
+            "est_response_tokens": 60,
+            "est_total_tokens": 90,
+        },
+    )
+    assert audit._tool_call_version == initial_version + 1
+    scan_calls = 0
+    after_call = audit.token_stats(recent_limit=3)
+    assert scan_calls > 0
+    assert after_call == _reference_scan(audit, 3)
+
+    # Push enough entries to fill the ring so ring[0] is a tool_call, then evict it via a non-tool_call event.
+    for idx in range(5):
+        audit.tool_call(
+            tool="write_file" if idx % 2 == 0 else "read_file",
+            ok=(idx != 2),
+            duration_ms=float(idx + 1),
+            detail={
+                "request_bytes": 10 * (idx + 1),
+                "response_bytes": 20 * (idx + 1),
+                "est_request_tokens": idx + 1,
+                "est_response_tokens": 2 * (idx + 1),
+                "est_total_tokens": 3 * (idx + 1),
+            },
+        )
+    assert audit._ring[0]["event"] == "tool_call"
+    # Warm cache before eviction.
+    before_evict = audit.token_stats(recent_limit=3)
+    assert before_evict == _reference_scan(audit, 3)
+    version_before_evict = audit._tool_call_version
+
+    # Next non-tool_call evicts the oldest ring entry (which is a tool_call) -> must invalidate cache.
+    audit.record("state_update", detail={"keys": ["evict"]})
+    assert audit._tool_call_version == version_before_evict + 1
+    after_evict = audit.token_stats(recent_limit=3)
+    assert after_evict == _reference_scan(audit, 3)
+
+    # Reloaded AuditLog also matches full ring scan.
+    reloaded = AuditLog(audit_path, max_tail=6)
+    assert reloaded.token_stats(recent_limit=3) == _reference_scan(reloaded, 3)
+
+
+

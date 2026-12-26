@@ -585,6 +585,23 @@ async def test_list_undo_runs_off_event_loop_thread(desktop: DesktopEnv, monkeyp
     assert observed_threads and all(tid != loop_thread_id for tid in observed_threads)
 
 
+async def test_audit_stats_runs_off_event_loop_thread(desktop: DesktopEnv, monkeypatch) -> None:
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    real_token_stats = desktop.service.deps.audit.token_stats
+
+    def wrapped_token_stats(recent_limit: int = 40):
+        observed_threads.append(threading.get_ident())
+        return real_token_stats(recent_limit=recent_limit)
+
+    monkeypatch.setattr(desktop.service.deps.audit, "token_stats", wrapped_token_stats)
+    response = await desktop.admin.get("/api/audit/stats?recent=20")
+    assert response.status_code == 200
+    assert observed_threads and all(tid != loop_thread_id for tid in observed_threads)
+
+
 async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -> None:
     import re
 
@@ -595,9 +612,17 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     # No unguarded setInterval polling loops may exist in the control panel.
     assert "setInterval(" not in html
 
-    # All six polled refresh functions must enforce per-endpoint in-flight guards.
-    for key in ("system", "tasks", "leases", "tunnel", "undo", "reload"):
+    # All polled/refreshed endpoints must enforce per-endpoint in-flight guards.
+    for key in ("system", "tasks", "leases", "tunnel", "undo", "reload", "token_stats"):
         assert f"runGuarded('{key}'" in html, f"missing in-flight guard for {key}"
+
+    # SSE audit and approval listeners must gate refreshes on !document.hidden.
+    assert "entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();" in html
+    assert "payload.type === 'lease_updated' && !document.hidden) refreshLeases();" in html
+
+    # Hidden tabs must clear pending tokenStatsTimer on visibilitychange and skip refreshTokenStats.
+    assert "clearTimeout(tokenStatsTimer);" in html
+    assert "if (!force && document.hidden) return Promise.resolve();" in html
 
     # fetchJson must preserve HTTP status so 404 on /api/reload/status stops polling permanently.
     assert "err.status = response.status;" in html
