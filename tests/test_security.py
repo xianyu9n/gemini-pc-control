@@ -2250,4 +2250,141 @@ def test_classifier_preserves_benign_pwsh_assignments(
     assert risk == "high_risk", command
 
 
+# ---------------------------------------------------------------------------
+# Linear-time regex engine (CWE-1333 ReDoS) regression tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("pattern", [
+    r"((a)+)+$",
+    r"(a|aa)+$",
+    r"(a+)+$",
+])
+def test_linear_time_regex_prevents_redos_in_search_and_grep(
+    pattern: str, settings: Settings, store: StateStore
+) -> None:
+    import time
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.common import ToolDeps
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "adversarial.txt").write_text("a" * 32 + "!\n" + "a" * 32 + "\n", encoding="utf-8")
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    t0 = time.perf_counter()
+    try:
+        res_search = tools_fs.search_files(deps, query=pattern, path=str(ws), is_regex=True)
+    except ToolError:
+        res_search = None
+    search_ms = (time.perf_counter() - t0) * 1000.0
+    assert search_ms < 50.0, f"search_files({pattern!r}) took {search_ms:.2f}ms"
+    if res_search is not None:
+        assert res_search["count"] == 1
+        assert res_search["matches"][0]["line"] == 2
+
+    t1 = time.perf_counter()
+    try:
+        res_grep = bridge._op_grep({"pattern": pattern, "path": ".", "is_regex": True})
+    except ValueError:
+        res_grep = None
+    grep_ms = (time.perf_counter() - t1) * 1000.0
+    assert grep_ms < 50.0, f"_op_grep({pattern!r}) took {grep_ms:.2f}ms"
+    if res_grep is not None:
+        assert len(res_grep) == 1
+        assert res_grep[0]["line"] == 2
+
+
+@pytest.mark.parametrize("pattern", [
+    r"(a+)\1",
+    r"(?=a)a",
+    r"(?!b)a",
+])
+def test_unsupported_backtracking_regex_features_rejected_cleanly(
+    pattern: str, settings: Settings, store: StateStore
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.common import ToolDeps
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "sample.txt").write_text("aa\n", encoding="utf-8")
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    with pytest.raises(ToolError, match="is_regex=False"):
+        tools_fs.search_files(deps, query=pattern, path=str(ws), is_regex=True)
+
+    with pytest.raises(ValueError, match="is_regex=False"):
+        bridge._op_grep({"pattern": pattern, "path": ".", "is_regex": True})
+
+
+def test_search_and_grep_preserve_standard_regex_and_literal_matches(
+    settings: Settings, store: StateStore
+) -> None:
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.common import ToolDeps
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "code.py").write_text(
+        "def alpha_one():\n    return 123\n# Beta_Two [literal]\n",
+        encoding="utf-8",
+    )
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    # Standard regex
+    s_re = tools_fs.search_files(deps, query=r"^def\s+alpha_\w+\(\):$", path=str(ws), is_regex=True)
+    g_re = bridge._op_grep({"pattern": r"^def\s+alpha_\w+\(\):$", "path": ".", "is_regex": True})
+    assert s_re["count"] == 1 and s_re["matches"][0]["line"] == 1
+    assert len(g_re) == 1 and g_re[0]["line"] == 1
+
+    # Literal search (case-insensitive, metacharacters treated literally)
+    s_lit = tools_fs.search_files(deps, query="beta_two [literal]", path=str(ws), is_regex=False)
+    g_lit = bridge._op_grep({"pattern": "beta_two [literal]", "path": ".", "is_regex": False})
+    assert s_lit["count"] == 1 and s_lit["matches"][0]["line"] == 3
+    assert len(g_lit) == 1 and g_lit[0]["line"] == 3
+
+
+def test_per_line_deadline_honored_in_search_and_grep(
+    settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server import tools_fs
+    from src.mcp_server.common import ToolDeps
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    lines = ["filler line\n"] * 512 + ["match_me\n"]
+    (ws / "big.txt").write_text("".join(lines), encoding="utf-8")
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    ticks = iter([0.0, 0.0, 0.0, 100.0, 100.0])
+    monkeypatch.setattr(tools_fs.time, "monotonic", lambda: next(ticks, 100.0))
+    res_search = tools_fs.search_files(deps, query="match_me", path=str(ws), is_regex=True, max_results=200)
+    assert res_search["truncated"] is True
+    assert res_search["truncate_reason"] == "time_budget"
+    assert res_search["count"] == 0
+
+    ticks_grep = iter([0.0, 0.0, 0.0, 0.0, 100.0, 100.0])
+    monkeypatch.setattr(bridge_mod.time, "monotonic", lambda: next(ticks_grep, 100.0))
+    res_grep = bridge._op_grep({"pattern": "match_me", "path": ".", "is_regex": True, "max_results": 500})
+    assert res_grep == []
+
+
+
 

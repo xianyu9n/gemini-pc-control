@@ -37,6 +37,7 @@ hiddenimports = (
         "mss",
         "PIL.Image",
         "PIL.JpegImagePlugin",
+        "re2",
         "sse_starlette",
     ]
 )

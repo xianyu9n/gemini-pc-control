@@ -22,8 +22,9 @@ import time
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
+import re2
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -456,15 +457,76 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
     return result
 
 
-_REGEX_PREFILTER_BYPASS_RE = re.compile(r"\\A|\\Z|\(\?[aiLmsux]*-[imsx]*m")
+_REGEX_PREFILTER_BYPASS_RE = re.compile(r"\\A|\\[Zz]|\(\?[aiLmsux]*-[imsx]*m")
+_RE2_MAX_MEM_BYTES = 8 * 1024 * 1024
+_SEARCH_DEADLINE_LINE_STRIDE = 256
+_RE2_UNSUPPORTED_FEATURE_RE = re.compile(
+    r"invalid perl operator|invalid escape sequence: \\[1-9]|invalid repetition size",
+    re.IGNORECASE,
+)
 
 
-def _validate_regex_safety(query: str) -> None:
-    if len(query) > MAX_SEARCH_QUERY_CHARS:
-        raise ToolError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
-    # Reject classic nested quantifier patterns that cause catastrophic backtracking
-    if re.search(r"\([^)]*[+*][^)]*\)[+*?{]", query):
-        raise ToolError("检测到可能导致 ReDoS 的嵌套量词正则，已拒绝；请简化表达式或设 is_regex=False")
+class SafeRegexPattern(Protocol):
+    def search(self, text: str) -> Any: ...
+
+
+def _normalize_re2_pattern(pattern: str) -> str:
+    """Translate Python ``\\Z`` end-of-string anchors outside ``[...]`` to RE2 ``\\z``."""
+    out: list[str] = []
+    in_char_class = False
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pattern[i + 1]
+            if not in_char_class and nxt == "Z":
+                out.append(r"\z")
+            else:
+                out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if not in_char_class and ch == "[":
+            in_char_class = True
+            out.append(ch)
+            i += 1
+            if i < n and pattern[i] == "^":
+                out.append("^")
+                i += 1
+            if i < n and pattern[i] == "]":
+                out.append("]")
+                i += 1
+            continue
+        if in_char_class and ch == "]":
+            in_char_class = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _format_re2_error(exc: Exception) -> str:
+    raw_msg = exc.args[0] if exc.args else str(exc)
+    detail = raw_msg.decode("utf-8", errors="replace") if isinstance(raw_msg, bytes) else str(raw_msg)
+    if _RE2_UNSUPPORTED_FEATURE_RE.search(detail):
+        return f"正则表达式包含线性引擎不支持的回溯或超大重复特性 ({detail})；请简化表达式或设 is_regex=False"
+    return f"正则表达式无效: {detail}"
+
+
+def compile_safe_regex(pattern: str, *, multiline: bool = False) -> SafeRegexPattern:
+    """Compile an untrusted regex with Google RE2's linear-time finite automaton."""
+    if len(pattern) > MAX_SEARCH_QUERY_CHARS:
+        raise ValueError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
+    opts = re2.Options()
+    opts.log_errors = False
+    opts.never_capture = True
+    opts.max_mem = _RE2_MAX_MEM_BYTES
+    normalized = _normalize_re2_pattern(pattern)
+    effective = f"(?m:{normalized})" if multiline else normalized
+    try:
+        compiled: SafeRegexPattern = re2.compile(effective, options=opts)
+    except re2.error as exc:
+        raise ValueError(_format_re2_error(exc)) from exc
+    return compiled
 
 
 def search_files(
@@ -478,23 +540,21 @@ def search_files(
         raise ToolError("query 不能为空")
     if len(query) > MAX_SEARCH_QUERY_CHARS:
         raise ToolError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
-    if is_regex:
-        _validate_regex_safety(query)
     root = deps.sandbox.check_read(path)
     if not root.exists() or not root.is_dir():
         raise ToolError("搜索目录不存在: " + str(root))
     max_results = max(1, min(int(max_results), 200))
     needle_lower = ""
-    line_pattern: re.Pattern[str] | None = None
-    prefilter_pattern: re.Pattern[str] | None = None
+    line_pattern: SafeRegexPattern | None = None
+    prefilter_pattern: SafeRegexPattern | None = None
     has_dollar_anchor = False
     if is_regex:
         try:
-            line_pattern = re.compile(query)
+            line_pattern = compile_safe_regex(query)
             if not _REGEX_PREFILTER_BYPASS_RE.search(query):
-                prefilter_pattern = re.compile(query, re.MULTILINE)
-        except re.error as exc:
-            raise ToolError("正则表达式无效: " + str(exc)) from exc
+                prefilter_pattern = compile_safe_regex(query, multiline=True)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
         has_dollar_anchor = "$" in query
     else:
         needle_lower = query.lower()
@@ -507,7 +567,7 @@ def search_files(
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
 
     for current, dir_names, file_names in os.walk(root, followlinks=False):
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             truncated = True
             truncate_reason = "time_budget"
             break
@@ -518,7 +578,7 @@ def search_files(
             and not deps.sandbox.is_protected_resolved(Path(current) / name)
         ]
         for name in sorted(file_names):
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 truncated = True
                 truncate_reason = "time_budget"
                 break
@@ -560,6 +620,10 @@ def search_files(
                     continue
                 relative: str | None = None
                 for number, line in enumerate(text.splitlines(), 1):
+                    if (number & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
+                        truncated = True
+                        truncate_reason = "time_budget"
+                        break
                     matched = (
                         needle_lower in line.lower()
                         if line_pattern is None

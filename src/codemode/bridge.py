@@ -17,7 +17,6 @@ import difflib
 import fnmatch
 import hashlib
 import os
-import re
 import stat as stat_mod
 import time
 from collections import deque
@@ -32,12 +31,14 @@ from ..mcp_server.proc import (
 )
 from ..mcp_server.tools_fs import (
     _READ_CHUNK_BYTES,
+    _SEARCH_DEADLINE_LINE_STRIDE,
     MAX_SEARCH_FILE_BYTES,
     MAX_SEARCH_FILES,
     MAX_SEARCH_QUERY_CHARS,
     MAX_SEARCH_SECONDS,
     MAX_SEARCH_TOTAL_BYTES,
     SKIP_DIRS,
+    SafeRegexPattern,
     _atomic_write_text,
     _count_chunk_line_breaks,
     _decode_text,
@@ -49,6 +50,7 @@ from ..mcp_server.tools_fs import (
     _read_bytes_with_stat,
     _validate_staged_write,
     _written_sha256,
+    compile_safe_regex,
     list_directory,
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
@@ -575,11 +577,9 @@ class WorkspaceBridge:
         max_results = max(1, min(int(params.get("max_results", 200)), 500))
         file_glob = str(params["file_glob"]).strip() if params.get("file_glob") else None
 
+        regex: SafeRegexPattern | None
         if is_regex:
-            try:
-                regex = re.compile(pattern)
-            except re.error as exc:
-                raise ValueError(f"正则表达式无效: {exc}") from exc
+            regex = compile_safe_regex(pattern)
         else:
             regex = None
             needle = pattern.lower()
@@ -617,6 +617,8 @@ class WorkspaceBridge:
             except UnicodeDecodeError:
                 text = raw.decode("gbk", errors="ignore")
             for idx, line in enumerate(text.splitlines(), start=1):
+                if (idx & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
+                    return
                 hit = bool(regex.search(line)) if regex is not None else (needle in line.lower())
                 if hit:
                     matches.append({
