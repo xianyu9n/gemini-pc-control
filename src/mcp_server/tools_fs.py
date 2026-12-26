@@ -27,11 +27,11 @@ from typing import Any, Protocol
 import re2
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..security.sandbox import is_critical_write_target, is_reparse_or_symlink, is_within
 from ..security.undo import UndoEntry
-from .common import ToolDeps
+from .common import ToolDeps, compact_json_text
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -678,13 +678,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_list_directory(path: str, max_depth: int = 3, max_entries: int = 200) -> dict:
+    async def tool_list_directory(path: str, max_depth: int = 3, max_entries: int = 200) -> TextContent:
         """列出目录树（自动跳过 .git / node_modules / .venv / __pycache__ 与符号链接/联接点）。"""
         arguments = {"path": path, "max_depth": max_depth, "max_entries": max_entries}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "list_directory", arguments, "read_only",
             lambda: asyncio.to_thread(list_directory, deps, path, max_depth, max_entries),
-        )
+        ))
 
     @server.tool(
         name="read_file",
@@ -696,13 +696,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> dict:
+    async def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> TextContent:
         """按行分页读取 UTF-8 文本并附带行号；二进制文件会被拦截。"""
         arguments = {"path": path, "start_line": start_line, "end_line": end_line}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "read_file", arguments, "read_only",
             lambda: asyncio.to_thread(read_file, deps, path, start_line, end_line),
-        )
+        ))
 
     def _write_risk(path: str):
         target = deps.sandbox.check_write(path)
@@ -724,14 +724,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_write_file(path: str, content: str, overwrite: bool = False) -> dict:
+    async def tool_write_file(path: str, content: str, overwrite: bool = False) -> TextContent:
         """新建或覆写 UTF-8 文本；overwrite=False 时目标已存在会报错。"""
         arguments = {"path": path, "content": content, "overwrite": overwrite}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "write_file", arguments, "high_risk",
             lambda: asyncio.to_thread(write_file, deps, path, content, overwrite),
             dynamic_risk_fn=lambda: _write_risk(path),
-        )
+        ))
 
     @server.tool(
         name="edit_file",
@@ -743,14 +743,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_edit_file(path: str, old_text: str, new_text: str) -> dict:
+    async def tool_edit_file(path: str, old_text: str, new_text: str) -> TextContent:
         """精准局部替换；old_text 必须唯一出现一次。"""
         arguments = {"path": path, "old_text": old_text, "new_text": new_text}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "edit_file", arguments, "high_risk",
             lambda: asyncio.to_thread(edit_file, deps, path, old_text, new_text),
             dynamic_risk_fn=lambda: _write_risk(path),
-        )
+        ))
 
     @server.tool(
         name="search_files",
@@ -762,10 +762,10 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_search_files(query: str, path: str, is_regex: bool = False, max_results: int = 50) -> dict:
+    async def tool_search_files(query: str, path: str, is_regex: bool = False, max_results: int = 50) -> TextContent:
         """在目录内全文搜索，返回 file:line: snippet（跳过二进制、符号链接/联接点与大目录）。"""
         arguments = {"query": query, "path": path, "is_regex": is_regex, "max_results": max_results}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "search_files", arguments, "read_only",
             lambda: asyncio.to_thread(search_files, deps, query, path, is_regex, max_results),
-        )
+        ))
