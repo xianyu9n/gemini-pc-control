@@ -137,7 +137,7 @@ def build_error_probes(ws: str, outside_file: str) -> tuple[ErrorProbeCase, ...]
         ErrorProbeCase(
             name="search_redos_regex",
             tool="search_files",
-            arguments={"query": "(a+)+$", "path": ws, "is_regex": True},
+            arguments={"query": r"(a+)\1", "path": ws, "is_regex": True},
             hint_keywords=("ReDoS", "回溯", "正则"),
         ),
         ErrorProbeCase(

@@ -105,13 +105,22 @@ def test_write_binary_mismatch_does_not_corrupt_target(settings: Settings, store
 
 
 def test_search_files_blocks_redos_pattern(settings: Settings, store: StateStore) -> None:
+    import time
+
     ws = Path(settings.default_workspaces[0])
     ws.mkdir(parents=True, exist_ok=True)
-    (ws / "sample.txt").write_text("a" * 500, encoding="utf-8")
+    (ws / "sample.txt").write_text("a" * 500 + "!\n" + "a" * 500 + "\n", encoding="utf-8")
     deps = ToolDeps.build(settings, store)
 
-    with pytest.raises(ToolError, match="ReDoS"):
-        search_files(deps, "(a+)+$", str(ws), is_regex=True)
+    t0 = time.perf_counter()
+    res = search_files(deps, "(a+)+$", str(ws), is_regex=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"linear-time regex took too long: {elapsed_ms:.2f}ms"
+    assert res["count"] == 1
+    assert res["matches"][0]["line"] == 2
+
+    with pytest.raises(ToolError, match="is_regex=False"):
+        search_files(deps, r"(a+)\1", str(ws), is_regex=True)
 
     with pytest.raises(ToolError, match="长度超过上限"):
         search_files(deps, "x" * 300, str(ws), is_regex=False)
