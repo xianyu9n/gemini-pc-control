@@ -106,9 +106,22 @@ td.right { text-align:right; }
 .modal .actions button { flex:1; padding:11px 14px; }
 .modal .approve { background:#0e7490; border-color:#0e7490; color:#e0f2fe; font-weight:700; }
 .modal .deny { background:#3f1d1d; border-color:#7f1d1d; color:#fecaca; }
-.toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); background:#0f2233; border:1px solid #24405c; color:#dbeafe; padding:10px 16px; border-radius:10px; font-size:12.5px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:60; }
-.toast.show { opacity:1; }
-@media (max-width:860px) { main { grid-template-columns:1fr; } .card.span2 { grid-column:auto; } header .head-actions { margin-left:0; } }
+.reload-banner { display:none; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; background:var(--panel); border:1px solid rgba(56,189,248,.55); border-radius:12px; padding:10px 16px; margin-bottom:14px; box-shadow:0 8px 24px rgba(0,0,0,.28); }
+.reload-banner.show { display:flex; }
+.reload-banner-main { display:flex; align-items:center; gap:10px; min-width:0; flex:1; font-size:13px; color:var(--text); line-height:1.45; }
+.reload-banner-icon { width:18px; height:18px; flex-shrink:0; color:var(--accent); }
+.reload-banner-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); max-width:min(760px, calc(100vw - 32px)); display:flex; align-items:center; gap:12px; background:#132338; border:1px solid #2b486b; color:#e6edf7; padding:10px 14px 10px 16px; border-radius:14px; font-size:13px; line-height:1.45; box-shadow:0 12px 32px rgba(0,0,0,.45); opacity:0; visibility:hidden; transition:opacity .2s, visibility .2s; pointer-events:none; z-index:60; user-select:text; }
+.toast.show { opacity:1; visibility:visible; pointer-events:auto; }
+.toast.error { background:#182032; border-color:#7f1d1d; }
+.toast-icon { width:18px; height:18px; flex-shrink:0; color:var(--accent); display:inline-flex; align-items:center; justify-content:center; }
+.toast.error .toast-icon { color:#f87171; }
+.toast.success .toast-icon { color:var(--ok); }
+.toast-text { flex:1; min-width:0; user-select:text; word-break:break-word; }
+.toast-close { flex-shrink:0; border-radius:999px; padding:4px 12px; font-size:12px; background:#0b1524; border:1px solid #2a3d5a; color:#e6edf7; }
+.toast-close:hover { background:#1d2d49; }
+.toast-close:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (max-width:860px) { main { grid-template-columns:1fr; } .card.span2 { grid-column:auto; } header .head-actions { margin-left:0; } .toast { border-radius:14px; } }
 </style>
 </head>
 <body>
@@ -122,6 +135,16 @@ td.right { text-align:right; }
         <button id="btn-estop" class="danger">急停</button>
     </div>
   </header>
+  <div id="reload-banner" class="reload-banner" aria-hidden="true">
+    <div class="reload-banner-main">
+      <svg class="reload-banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+      <span id="reload-banner-text">检测到新版本 Worker，可手动刷新面板以加载最新界面</span>
+    </div>
+    <div class="reload-banner-actions">
+      <button id="btn-reload-now" class="primary small" type="button">立即刷新</button>
+      <button id="btn-reload-later" class="small ghost" type="button">稍后</button>
+    </div>
+  </div>
   <main>
     <section class="card">
       <h2><span class="dot"></span>连接与公网隧道</h2>
@@ -289,7 +312,11 @@ td.right { text-align:right; }
   <div class="footer"><span id="footer-version">Gemini PC Control</span><span id="footer-clock">-</span></div>
 </div>
 
-<div id="toast" class="toast"></div>
+<div id="toast" class="toast" aria-hidden="true">
+  <span id="toast-icon" class="toast-icon" aria-hidden="true"></span>
+  <span id="toast-text" class="toast-text"></span>
+  <button id="toast-close" class="small toast-close" type="button">关闭</button>
+</div>
 
 <div id="reload-modal" class="overlay">
   <div class="modal">
@@ -319,12 +346,111 @@ td.right { text-align:right; }
   function el(id) { return document.getElementById(id); }
   function text(id, value) { var node = el(id); if (node) node.textContent = value == null ? '-' : String(value); }
   function setClass(id, cls) { var node = el(id); if (node) node.className = cls; }
-  function toast(message) {
+  var TOAST_DEFAULT_MS = 2400;
+  var toastState = {
+    timer: null,
+    visible: false,
+    persistent: false,
+    level: 'info',
+    message: '',
+    remainingMs: TOAST_DEFAULT_MS,
+    startedAt: 0,
+    hovered: false,
+    focused: false,
+    savedPersistent: null
+  };
+
+  function toastIconSvg(level) {
+    if (level === 'error') {
+      return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>';
+    }
+    if (level === 'success') {
+      return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="9 12 11 14 15 10"></polyline></svg>';
+    }
+    return '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>';
+  }
+
+  function clearToastTimer() {
+    if (toastState.timer !== null) {
+      clearTimeout(toastState.timer);
+      toastState.timer = null;
+    }
+  }
+
+  function startToastTimer() {
+    clearToastTimer();
+    if (!toastState.visible || toastState.persistent || toastState.hovered || toastState.focused) return;
+    var delay = Math.max(0, toastState.remainingMs);
+    toastState.startedAt = Date.now();
+    toastState.timer = setTimeout(function () {
+      toastState.timer = null;
+      toastState.remainingMs = 0;
+      dismissToast(false);
+    }, delay);
+  }
+
+  function pauseToastTimer() {
+    if (toastState.timer === null) return;
+    var elapsed = Date.now() - toastState.startedAt;
+    toastState.remainingMs = Math.max(0, toastState.remainingMs - elapsed);
+    clearToastTimer();
+  }
+
+  function renderToast(message, level, persistent, durationMs) {
     var node = el('toast');
-    node.textContent = message;
-    node.className = 'toast show';
-    clearTimeout(node._timer);
-    node._timer = setTimeout(function () { node.className = 'toast'; }, 2400);
+    var textNode = el('toast-text');
+    var iconNode = el('toast-icon');
+    clearToastTimer();
+    toastState.visible = true;
+    toastState.persistent = persistent;
+    toastState.level = level;
+    toastState.message = message;
+    toastState.remainingMs = durationMs;
+    if (textNode) textNode.textContent = message;
+    if (iconNode) iconNode.innerHTML = toastIconSvg(level);
+    node.className = 'toast show' + (level ? (' ' + level) : '');
+    node.setAttribute('aria-hidden', 'false');
+    if (!persistent) startToastTimer();
+  }
+
+  function dismissToast(userInitiated) {
+    var node = el('toast');
+    clearToastTimer();
+    if (!toastState.persistent && toastState.savedPersistent) {
+      var restored = toastState.savedPersistent;
+      toastState.savedPersistent = null;
+      renderToast(restored.message, restored.level, true, TOAST_DEFAULT_MS);
+      return;
+    }
+    if (userInitiated) toastState.savedPersistent = null;
+    toastState.visible = false;
+    toastState.persistent = false;
+    toastState.message = '';
+    if (document.activeElement && node && node.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    toastState.focused = false;
+    if (node) {
+      node.className = 'toast';
+      node.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  function toast(message, options) {
+    var opts = options || {};
+    var level = opts.level || (opts.persistent ? 'info' : 'info');
+    var persistent = opts.persistent === true || (opts.persistent !== false && level === 'error');
+    var durationMs = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : TOAST_DEFAULT_MS;
+    var textValue = message == null ? '' : String(message);
+    if (persistent) {
+      toastState.savedPersistent = null;
+    } else if (toastState.visible && toastState.persistent) {
+      toastState.savedPersistent = {
+        message: toastState.message,
+        level: toastState.level
+      };
+    }
+    renderToast(textValue, level, persistent, durationMs);
   }
   function fetchJson(path, options) {
     var init = options || {};
@@ -586,8 +712,8 @@ td.right { text-align:right; }
   function patchState(payload, message) {
     return fetchJson(API + '/state', { method: 'PATCH', body: JSON.stringify(payload) }).then(function (data) {
       applyState(data.state);
-      if (message) toast(message);
-    }).catch(function (err) { toast('保存失败: ' + err.message); });
+      if (message) toast(message, { level: 'success' });
+    }).catch(function (err) { toast('保存失败: ' + err.message, { persistent: true, level: 'error' }); });
   }
 
   function bindControls() {
@@ -610,9 +736,9 @@ td.right { text-align:right; }
     el('btn-estop').addEventListener('click', function () {
       var active = !(state.state && state.state.emergency_stop);
       postJson(API + '/emergency-stop', { active: active }).then(function () {
-        toast(active ? '急停已启用' : '急停已解除');
+        toast(active ? '急停已启用' : '急停已解除', { level: 'success' });
         refreshState();
-      }).catch(function (err) { toast(err.message); });
+      }).catch(function (err) { toast(err.message, { persistent: true, level: 'error' }); });
     });
     el('btn-tok-session').addEventListener('click', function () { setTokenScope('session'); });
     el('btn-tok-ring').addEventListener('click', function () { setTokenScope('ring'); });
@@ -620,13 +746,13 @@ td.right { text-align:right; }
       var value = el('mcp-url').textContent;
       if (!value || value === '-') return;
       if (navigator.clipboard) {
-        navigator.clipboard.writeText(value).then(function () { toast('已复制 MCP 地址'); });
+        navigator.clipboard.writeText(value).then(function () { toast('已复制 MCP 地址', { level: 'success' }); });
       }
     });
     el('btn-tunnel-start').addEventListener('click', function () {
       var provider = (state.tunnel && state.tunnel.provider) || (state.config && state.config.tunnel_provider) || 'none';
       if (provider === 'none') {
-        toast('当前为本地模式（TUNNEL_PROVIDER=none），请先在 .env 改为 tailscale 并重启应用');
+        toast('当前为本地模式（TUNNEL_PROVIDER=none），请先在 .env 改为 tailscale 并重启应用', { persistent: true, level: 'error' });
         return;
       }
       var button = el('btn-tunnel-start');
@@ -635,8 +761,12 @@ td.right { text-align:right; }
       button.textContent = '启动中…';
       postJson(API + '/tunnel/start').then(function (data) {
         applyTunnel(data.tunnel);
-        toast(data.tunnel.status === 'online' ? '隧道已开启' : ('隧道状态: ' + data.tunnel.status + ' ' + (data.tunnel.message || '')));
-      }).catch(function (err) { toast('启动失败: ' + err.message); })
+        if (data.tunnel.status === 'online') {
+          toast('隧道已开启', { level: 'success' });
+        } else {
+          toast('隧道状态: ' + data.tunnel.status + ' ' + (data.tunnel.message || ''), { persistent: true, level: 'error' });
+        }
+      }).catch(function (err) { toast('启动失败: ' + err.message, { persistent: true, level: 'error' }); })
         .finally(function () {
           if (state.tunnel && state.tunnel.provider === 'none') { button.disabled = true; }
           else { button.disabled = false; }
@@ -645,7 +775,7 @@ td.right { text-align:right; }
     });
     el('btn-tunnel-stop').addEventListener('click', function () {
       if (state.tunnel && state.tunnel.provider === 'none') {
-        toast('当前为本地模式，没有可关闭的公网隧道');
+        toast('当前为本地模式，没有可关闭的公网隧道', { persistent: true, level: 'info' });
         return;
       }
       var stopButton = el('btn-tunnel-stop');
@@ -654,8 +784,8 @@ td.right { text-align:right; }
       stopButton.textContent = '正在断网…';
       postJson(API + '/tunnel/stop').then(function (data) {
         applyTunnel(data.tunnel);
-        toast('隧道已关闭，公网已断开');
-      }).catch(function (err) { toast('关闭失败: ' + err.message); })
+        toast('隧道已关闭，公网已断开', { level: 'success' });
+      }).catch(function (err) { toast('关闭失败: ' + err.message, { persistent: true, level: 'error' }); })
         .finally(function () {
           if (state.tunnel && state.tunnel.provider === 'none') { stopButton.disabled = true; }
           else { stopButton.disabled = false; }
@@ -688,6 +818,49 @@ td.right { text-align:right; }
       pendingReloadGitPull = false;
       el('reload-modal').className = 'overlay';
       triggerReload(true, shouldPull);
+    });
+    el('btn-reload-now').addEventListener('click', function () {
+      window.location.reload();
+    });
+    el('btn-reload-later').addEventListener('click', function () {
+      if (pendingReloadGeneration !== null) {
+        dismissedReloadGeneration = pendingReloadGeneration;
+      }
+      hideReloadBanner();
+    });
+    var toastNode = el('toast');
+    el('toast-close').addEventListener('click', function () {
+      dismissToast(true);
+    });
+    toastNode.addEventListener('mouseenter', function () {
+      toastState.hovered = true;
+      pauseToastTimer();
+    });
+    toastNode.addEventListener('mouseleave', function () {
+      toastState.hovered = false;
+      if (!toastState.focused) startToastTimer();
+    });
+    toastNode.addEventListener('focusin', function () {
+      toastState.focused = true;
+      pauseToastTimer();
+    });
+    toastNode.addEventListener('focusout', function (event) {
+      if (!toastNode.contains(event.relatedTarget)) {
+        toastState.focused = false;
+        if (!toastState.hovered) startToastTimer();
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      var modal = el('reload-modal');
+      if (modal && modal.classList.contains('show')) {
+        pendingReloadGitPull = false;
+        modal.className = 'overlay';
+        return;
+      }
+      if (toastState.visible) {
+        dismissToast(true);
+      }
     });
   }
 
@@ -723,7 +896,25 @@ td.right { text-align:right; }
   var pendingReloadGitPull = false;
   var lastBlockedAt = null;
   var currentGeneration = null;
-  var uiReloadScheduled = false;
+  var pendingReloadGeneration = null;
+  var dismissedReloadGeneration = null;
+
+  function showReloadBanner(generation) {
+    var banner = el('reload-banner');
+    text('reload-banner-text', '已切换到 gen ' + generation + '，可手动刷新面板以加载最新界面');
+    if (banner) {
+      banner.className = 'reload-banner show';
+      banner.setAttribute('aria-hidden', 'false');
+    }
+  }
+
+  function hideReloadBanner() {
+    var banner = el('reload-banner');
+    if (banner) {
+      banner.className = 'reload-banner';
+      banner.setAttribute('aria-hidden', 'true');
+    }
+  }
 
   function formatLocalTime(iso) {
     if (!iso) return '';
@@ -779,18 +970,16 @@ td.right { text-align:right; }
       return;
     }
 
-    // 检测到 Worker 代数递增（源码/HTML 热更新切流完成），自动刷新面板 DOM
-    if (worker && worker.generation != null && currentGeneration !== null && worker.generation > currentGeneration && !uiReloadScheduled) {
-      currentGeneration = worker.generation;
-      var activeTag = document.activeElement && document.activeElement.tagName;
-      if (activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
-        uiReloadScheduled = true;
-        toast('已切换到 gen ' + worker.generation + '，正在刷新面板…');
-        setTimeout(function () { window.location.reload(); }, 600);
-        return;
+    // 检测到 Worker 代数递增（源码/HTML 热更新切流完成），展示持久手动刷新横幅
+    if (worker && worker.generation != null) {
+      if (currentGeneration === null) {
+        currentGeneration = worker.generation;
+      } else if (worker.generation > currentGeneration) {
+        if (dismissedReloadGeneration === null || worker.generation > dismissedReloadGeneration) {
+          pendingReloadGeneration = worker.generation;
+          showReloadBanner(worker.generation);
+        }
       }
-    } else if (worker && worker.generation != null && currentGeneration === null) {
-      currentGeneration = worker.generation;
     }
 
     // 自动监听触发的阻止也弹窗提示（同一次阻止只弹一次）
@@ -825,12 +1014,12 @@ td.right { text-align:right; }
         if (data.at) lastBlockedAt = data.at;
         showReloadBlocked(data, gitPull);
       } else if (data.ok) {
-        toast('热更新完成 · gen ' + data.generation + (data.schema_changed ? ' · 工具集已变更' : ''));
+        toast('热更新完成 · gen ' + data.generation + (data.schema_changed ? ' · 工具集已变更' : ''), { level: 'success' });
       } else {
-        toast('热更新失败: ' + (data.error || data.detail || ('HTTP ' + result.status)));
+        toast('热更新失败: ' + (data.error || data.detail || ('HTTP ' + result.status)), { persistent: true, level: 'error' });
       }
       refreshReload();
-    }).catch(function (err) { toast('热更新请求失败: ' + err.message); })
+    }).catch(function (err) { toast('热更新请求失败: ' + err.message, { persistent: true, level: 'error' }); })
       .finally(function () {
         reloading = false;
         activeBtn.textContent = original;
@@ -931,9 +1120,9 @@ td.right { text-align:right; }
           stop.disabled = task.status !== 'running';
           stop.addEventListener('click', function () {
             postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
-              toast('任务已停止');
+              toast('任务已停止', { level: 'success' });
               refreshTasks();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { persistent: true, level: 'error' }); });
           });
           var tail = document.createElement('pre');
           tail.style.display = 'none';
@@ -942,7 +1131,7 @@ td.right { text-align:right; }
             fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
               tail.textContent = detail.tail || '（暂无输出）';
               tail.style.display = 'block';
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { persistent: true, level: 'error' }); });
           });
           line.appendChild(badge);
           line.appendChild(cmd);
@@ -1181,9 +1370,9 @@ td.right { text-align:right; }
           btn.textContent = '撤销';
           btn.addEventListener('click', function () {
             postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-              toast('已撤销租约');
+              toast('已撤销租约', { level: 'success' });
               refreshLeases();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { persistent: true, level: 'error' }); });
           });
           row.appendChild(label);
           row.appendChild(btn);
@@ -1223,9 +1412,9 @@ td.right { text-align:right; }
           btn.disabled = Boolean(entry.restored);
           btn.addEventListener('click', function () {
             postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
-              toast('已回滚文件修改');
+              toast('已回滚文件修改', { level: 'success' });
               refreshUndo();
-            }).catch(function (err) { toast(err.message); });
+            }).catch(function (err) { toast(err.message, { persistent: true, level: 'error' }); });
           });
           row.appendChild(label);
           row.appendChild(btn);

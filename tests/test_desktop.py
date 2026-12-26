@@ -657,4 +657,53 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_panel_dismissible_toasts_and_manual_reload_banner(desktop: DesktopEnv) -> None:
+    import re
+
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    # Toast must become interactive when shown and expose an explicit close button + selectable text.
+    assert re.search(r"\.toast\.show\s*\{[^}]*pointer-events:\s*auto", html) is not None
+    assert "user-select:text" in html or "user-select: text" in html
+    assert 'id="toast-text"' in html
+    assert 'id="toast-close"' in html
+    assert ">关闭</button>" in html
+
+    # Toast helper must support options (persistent/level), hover/focus pause-resume, and Escape handling.
+    assert "function toast(message, options)" in html
+    assert "pauseToastTimer" in html
+    assert "startToastTimer" in html
+    assert "savedPersistent" in html
+    for ev in ("mouseenter", "mouseleave", "focusin", "focusout"):
+        assert f"addEventListener('{ev}'" in html, f"missing toast {ev} listener"
+    assert "event.key !== 'Escape'" in html
+    assert "modal.classList.contains('show')" in html
+
+    # Error handlers and setup instructions must pass persistent: true.
+    for snippet in (
+        "toast('保存失败: ' + err.message, { persistent: true, level: 'error' })",
+        "toast('当前为本地模式（TUNNEL_PROVIDER=none），请先在 .env 改为 tailscale 并重启应用', { persistent: true, level: 'error' })",
+        "toast('启动失败: ' + err.message, { persistent: true, level: 'error' })",
+        "toast('关闭失败: ' + err.message, { persistent: true, level: 'error' })",
+        "toast('热更新失败: ' + (data.error || data.detail || ('HTTP ' + result.status)), { persistent: true, level: 'error' })",
+        "toast('热更新请求失败: ' + err.message, { persistent: true, level: 'error' })",
+        "toast(err.message, { persistent: true, level: 'error' })",
+    ):
+        assert snippet in html, f"missing persistent toast call: {snippet}"
+
+    # Auto-reload timer must be removed in favor of a persistent manual reload banner.
+    assert re.search(r"setTimeout\([^)]*window\.location\.reload", html) is None
+    assert "uiReloadScheduled" not in html
+    assert 'id="reload-banner"' in html
+    assert 'id="btn-reload-now"' in html
+    assert ">立即刷新</button>" in html
+    assert 'id="btn-reload-later"' in html
+    assert ">稍后</button>" in html
+    assert "dismissedReloadGeneration" in html
+    assert "showReloadBanner(" in html
+
+
+
 
