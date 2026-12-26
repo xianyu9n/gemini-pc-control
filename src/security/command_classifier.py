@@ -16,6 +16,7 @@ import errno
 import os
 import re
 import shlex
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -131,7 +132,7 @@ _CRITICAL_BASH_CMDS = frozenset({
     "format-volume", "clear-disk", "initialize-disk", "stop-computer", "restart-computer",
     "chmod", "chown", "chgrp", "icacls", "takeown", "attrib",
     "reg", "regedit", "sc", "net", "netsh", "schtasks", "taskkill", "kill", "pkill",
-    "curl", "wget", "powershell", "pwsh", "cmd", "bash", "sh",
+    "curl", "wget", "powershell", "pwsh", "cmd", "bash", "sh", "eval", "source",
     "winget", "choco", "scoop", "msiexec",
     "certutil", "bitsadmin", "mshta", "rundll32", "wmic", "regsvr32",
 })
@@ -548,6 +549,17 @@ def _split_critical_segments(command: str, *, is_pwsh: bool) -> list[str] | None
                 buf.append(command[i + 1])
                 i += 2
                 continue
+            if ch == "&":
+                prev_ch = command[i - 1] if i > 0 else ""
+                next_ch = command[i + 1] if i + 1 < n else ""
+                if prev_ch in (">", "<") or (not is_pwsh and next_ch == ">"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+            if ch == "|" and not is_pwsh and i > 0 and command[i - 1] == ">":
+                buf.append(ch)
+                i += 1
+                continue
             if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
                 seg = "".join(buf).strip()
                 if seg:
@@ -955,6 +967,7 @@ def _is_critical_segment(
     sandbox: Sandbox | None = None,
     cwd: Path | None = None,
     _depth: int = 0,
+    raw_tokens: Sequence[str] | None = None,
 ) -> str | None:
     if not tokens:
         return None
@@ -965,7 +978,7 @@ def _is_critical_segment(
         if tokens[0].startswith("$") or (_PWSH_IDENT_RE.fullmatch(tokens[0]) and len(tokens) <= 3):
             return None
 
-    unwrapped = unwrap_command_tokens(tokens)
+    unwrapped = unwrap_command_tokens(tokens, raw_tokens=raw_tokens)
     if unwrapped.ambiguous:
         return f"命令包装器参数无法安全解析 ({unwrapped.reason})，需要 PIN 确认"
     for wrapper in unwrapped.saw_wrappers:
@@ -986,6 +999,7 @@ def _is_critical_segment(
                 sandbox=sandbox,
                 cwd=cwd,
                 _depth=_depth + 1,
+                raw_tokens=nested_tok.raw_tokens,
             )
             if nested_reason is not None:
                 return nested_reason
@@ -1180,13 +1194,25 @@ def classify_command(
         tok_res = tokenize_segment(seg, posix=(not is_pwsh))
         if tok_res.malformed:
             return "critical", f"命令引号或转义格式异常 ({tok_res.reason})，需要 PIN 确认"
-        reason = _is_critical_segment(tok_res.tokens, is_pwsh=is_pwsh, sandbox=sandbox, cwd=cwd)
+        reason = _is_critical_segment(
+            tok_res.tokens,
+            is_pwsh=is_pwsh,
+            sandbox=sandbox,
+            cwd=cwd,
+            raw_tokens=tok_res.raw_tokens,
+        )
         if reason is not None:
             return "critical", reason
         if not is_pwsh and "\\" in seg:
             win_res = tokenize_segment(seg, posix=False)
             if not win_res.malformed:
-                win_reason = _is_critical_segment(win_res.tokens, is_pwsh=False, sandbox=sandbox, cwd=cwd)
+                win_reason = _is_critical_segment(
+                    win_res.tokens,
+                    is_pwsh=False,
+                    sandbox=sandbox,
+                    cwd=cwd,
+                    raw_tokens=win_res.raw_tokens,
+                )
                 if win_reason is not None:
                     return "critical", win_reason
 

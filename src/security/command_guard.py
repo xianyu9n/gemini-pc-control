@@ -16,6 +16,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -25,7 +26,7 @@ from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_token
 # ---------------------------------------------------------------------------
 # Command guard
 # ---------------------------------------------------------------------------
-_FALLBACK_SEGMENT_SPLIT = re.compile(r"[;&|\r\n(){}]+")
+_FALLBACK_SEGMENT_SPLIT = re.compile(r"[;\r\n(){}]+|(?<![<>])&(?![>])|(?<!>)\|")
 _MAX_NESTED_DEPTH = 4
 _PARAM_EXPANSION_BREAK_CHARS = frozenset({";", "&", "|", "\r", "\n", "(", ")", "{", "`"})
 
@@ -145,8 +146,14 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
                 raise SecurityError("已拦截高危命令: 毁灭性删除（Remove-Item 根目录 -Recurse -Force）")
 
 
-def _check_segment_tokens(tokens: list[str], raw_segment: str, *, depth: int = 0) -> None:
-    unwrapped = unwrap_command_tokens(tokens)
+def _check_segment_tokens(
+    tokens: list[str],
+    raw_segment: str,
+    *,
+    depth: int = 0,
+    raw_tokens: Sequence[str] | None = None,
+) -> None:
+    unwrapped = unwrap_command_tokens(tokens, raw_tokens=raw_tokens)
     _check_unwrapped_tokens(unwrapped.tokens, raw_segment)
     if unwrapped.ambiguous:
         # Defense in depth: even when a wrapper receives an unrecognized flag,
@@ -255,6 +262,17 @@ def _split_command_segments(command: str, *, is_pwsh: bool) -> tuple[list[str], 
                     buf.append(command[i : end_brace + 1])
                     i = end_brace + 1
                     continue
+            if ch == "&":
+                prev_ch = command[i - 1] if i > 0 else ""
+                next_ch = command[i + 1] if i + 1 < n else ""
+                if prev_ch in (">", "<") or (not is_pwsh and next_ch == ">"):
+                    buf.append(ch)
+                    i += 1
+                    continue
+            if ch == "|" and not is_pwsh and i > 0 and command[i - 1] == ">":
+                buf.append(ch)
+                i += 1
+                continue
             if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
                 if ch in ("(", "{"):
                     group_depth += 1
@@ -579,15 +597,20 @@ def _check_command_recursive(command: str, *, shell: str | None = None, depth: i
 
     for segment in segments:
         if is_pwsh:
-            views = [tokenize_segment(segment, posix=False).tokens]
+            views = [tokenize_segment(segment, posix=False)]
         else:
-            views = [tokenize_segment(segment, posix=True).tokens]
+            views = [tokenize_segment(segment, posix=True)]
             if shell is None or "\\" in segment:
-                win_tokens = tokenize_segment(segment, posix=False).tokens
-                if win_tokens != views[0]:
-                    views.append(win_tokens)
-        for tokens in views:
-            _check_segment_tokens(tokens, segment, depth=depth)
+                win_res = tokenize_segment(segment, posix=False)
+                if win_res.tokens != views[0].tokens:
+                    views.append(win_res)
+        for tok_res in views:
+            _check_segment_tokens(
+                tok_res.tokens,
+                segment,
+                depth=depth,
+                raw_tokens=tok_res.raw_tokens,
+            )
 
 
 def check_command(command: str, shell: str | None = None) -> None:

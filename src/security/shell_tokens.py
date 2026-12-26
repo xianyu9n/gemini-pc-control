@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$", re.DOTALL)
@@ -24,6 +25,16 @@ _CMD_PRE_FLAGS = frozenset({
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash"})
 _PWSH_SHELLS = frozenset({"pwsh", "powershell"})
 _LEADING_GROUPING_TOKENS = frozenset({"{", "}", "(", ")", "!"})
+_POSIX_PREFIX_KEYWORDS = frozenset({
+    "!", "if", "then", "elif", "else", "do", "while", "until", "coproc",
+})
+_REDIR_OP_ONLY_RE = re.compile(
+    r"^(?:&>>?|(?:\d+)?(?:<<<|<<-|<<|>>|>\||>&|<&|<>|>|<))$"
+)
+_REDIR_ATTACHED_RE = re.compile(
+    r"^(?P<op>&>>?|(?:\d+)?(?:<<<|<<-|<<|>>|>\||>&|<&|<>|>|<))(?P<target>.+)$",
+    re.DOTALL,
+)
 
 
 @dataclass(frozen=True)
@@ -33,6 +44,7 @@ class TokenizeResult:
     tokens: list[str]
     malformed: bool = False
     reason: str = ""
+    raw_tokens: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -212,6 +224,61 @@ def _strip_outer_grouping(segment: str) -> str:
     return text
 
 
+def _split_posix_raw_tokens(text: str) -> list[str]:
+    """Split a POSIX shell segment on unquoted whitespace while preserving quotes and escapes."""
+    raw_tokens: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            buf.append(ch)
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch.isspace():
+            if buf:
+                raw_tokens.append("".join(buf))
+                buf.clear()
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        raw_tokens.append("".join(buf))
+    return raw_tokens
+
+
 def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
     """Tokenize a single shell segment, normalizing mid-word quotes and reporting malformed syntax."""
     text = _strip_outer_grouping(segment)
@@ -220,8 +287,10 @@ def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
 
     if posix:
         try:
-            raw_tokens = shlex.split(text, posix=True)
-            return TokenizeResult(tokens=raw_tokens, malformed=False)
+            tokens = shlex.split(text, posix=True)
+            raw_tokens = _split_posix_raw_tokens(text)
+            raw_tuple = tuple(raw_tokens) if len(raw_tokens) == len(tokens) else ()
+            return TokenizeResult(tokens=tokens, malformed=False, raw_tokens=raw_tuple)
         except ValueError as exc:
             fallback = [strip_unescaped_quotes(tok) for tok in text.split()]
             fallback = [tok for tok in fallback if tok]
@@ -235,8 +304,47 @@ def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
         fallback = [tok for tok in fallback if tok]
         return TokenizeResult(tokens=fallback, malformed=True, reason=str(exc))
 
-    normalized = [strip_unescaped_quotes(tok) for tok in raw_tokens]
-    return TokenizeResult(tokens=[tok for tok in normalized if tok], malformed=False)
+    paired = [(raw, strip_unescaped_quotes(raw)) for raw in raw_tokens]
+    paired = [(raw, norm) for raw, norm in paired if norm]
+    return TokenizeResult(
+        tokens=[norm for _, norm in paired],
+        malformed=False,
+        raw_tokens=tuple(raw for raw, _ in paired),
+    )
+
+
+def _classify_leading_redirection(token: str, raw_token: str | None) -> tuple[str, str]:
+    """Classify whether a leading token is an unquoted POSIX I/O redirection.
+
+    Returns ``(kind, reason)`` where ``kind`` is one of:
+    - ``"none"``: not a redirection (including quoted or escaped ``<`` / ``>``)
+    - ``"attached"``: valid single-token redirection (e.g. ``2>/dev/null``, ``2>&1``, ``<<<word``)
+    - ``"separated"``: operator-only redirection requiring the next token as target (e.g. ``2>``)
+    - ``"malformed"``: malformed redirection operator (fail closed)
+    """
+    src = raw_token if raw_token is not None else token
+    if not src or src[0] in ("'", '"', "\\"):
+        return "none", ""
+    if _REDIR_OP_ONLY_RE.fullmatch(src):
+        return "separated", ""
+    match = _REDIR_ATTACHED_RE.fullmatch(src)
+    if match is not None:
+        target = match.group("target")
+        if target[0] in ("<", ">", "&", "|"):
+            return "malformed", f"malformed redirection token: {token}"
+        return "attached", ""
+    return "none", ""
+
+
+def _extract_eval_nested(tokens: list[str]) -> str | None:
+    """Extract the joined command string from ``eval [--] args...``."""
+    args = tokens[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    if not args:
+        return None
+    joined = " ".join(args).strip()
+    return joined or None
 
 
 def _extract_posix_shell_nested(tokens: list[str]) -> str | None:
@@ -380,23 +488,69 @@ def unwrap_command_tokens(
     tokens: list[str],
     *,
     allow_env_assignments: bool = True,
+    raw_tokens: Sequence[str] | None = None,
 ) -> UnwrapResult:
-    """Strip inline POSIX env assignments and execution wrappers to expose the real command."""
+    """Strip inline POSIX env assignments, control prefixes, redirections, and wrappers."""
     idx = 0
     n = len(tokens)
+    raw_seq = raw_tokens if raw_tokens is not None and len(raw_tokens) == n else None
     saw_wrappers: list[str] = []
     nested_commands: list[str] = []
 
     while idx < n:
-        if tokens[idx] in _LEADING_GROUPING_TOKENS:
+        tok = tokens[idx]
+        raw_tok = raw_seq[idx] if raw_seq is not None else None
+
+        if tok in _LEADING_GROUPING_TOKENS:
             idx += 1
             continue
 
-        if allow_env_assignments and is_env_assignment(tokens[idx]):
+        if allow_env_assignments and is_env_assignment(tok):
             idx += 1
             continue
 
-        cmd = strip_exe_name(tokens[idx])
+        # Strip leading unquoted POSIX shell control keywords (!, if, then, elif, else, do, while, until, coproc)
+        keyword_candidate = raw_tok if raw_tok is not None else tok
+        if keyword_candidate in _POSIX_PREFIX_KEYWORDS:
+            idx += 1
+            continue
+
+        # Strip leading unquoted POSIX I/O redirections (attached and two-token forms)
+        redir_kind, redir_reason = _classify_leading_redirection(tok, raw_tok)
+        if redir_kind == "attached":
+            idx += 1
+            continue
+        if redir_kind == "malformed":
+            return UnwrapResult(
+                tokens=tokens[idx:],
+                saw_wrappers=tuple(saw_wrappers),
+                nested_commands=tuple(nested_commands),
+                ambiguous=True,
+                reason=redir_reason,
+            )
+        if redir_kind == "separated":
+            if idx + 1 >= n or not tokens[idx + 1]:
+                return UnwrapResult(
+                    tokens=tokens[idx:],
+                    saw_wrappers=tuple(saw_wrappers),
+                    nested_commands=tuple(nested_commands),
+                    ambiguous=True,
+                    reason=f"missing redirection target for: {tok}",
+                )
+            next_raw = raw_seq[idx + 1] if raw_seq is not None else None
+            next_redir_kind, _ = _classify_leading_redirection(tokens[idx + 1], next_raw)
+            if next_redir_kind != "none":
+                return UnwrapResult(
+                    tokens=tokens[idx:],
+                    saw_wrappers=tuple(saw_wrappers),
+                    nested_commands=tuple(nested_commands),
+                    ambiguous=True,
+                    reason=f"malformed redirection target: {tok} {tokens[idx + 1]}",
+                )
+            idx += 2
+            continue
+
+        cmd = strip_exe_name(tok)
 
         # Handle Windows `cmd [/q /d ...] /c|/k ...`
         if cmd == "cmd":
@@ -433,8 +587,12 @@ def unwrap_command_tokens(
                     idx += 1
             continue
 
-        # Capture nested command strings for POSIX/PowerShell subshells without hiding the shell itself
-        if cmd in _POSIX_SHELLS:
+        # Capture nested command strings for eval and POSIX/PowerShell subshells without hiding the command itself
+        if cmd == "eval":
+            nested = _extract_eval_nested(tokens[idx:])
+            if nested:
+                nested_commands.append(nested)
+        elif cmd in _POSIX_SHELLS:
             nested = _extract_posix_shell_nested(tokens[idx:])
             if nested:
                 nested_commands.append(nested)
