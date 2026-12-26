@@ -12,7 +12,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..security.command_classifier import classify_command
 from ..security.command_guard import check_command
@@ -21,6 +21,7 @@ from .common import (
     ToolDeps,
     bash_executable,
     clamp_timeout,
+    compact_json_text,
     pwsh_executable,
     run_process,
 )
@@ -147,14 +148,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=True,
         ),
     )
-    async def run_bash(command: str, cwd: str | None = None, timeout_sec: int = 60) -> dict:
+    async def run_bash(command: str, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """用 Git Bash（写死 C:\\Program Files\\Git\\bin\\bash.exe）执行 POSIX 命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "run_bash", arguments, "high_risk",
             lambda: run_shell(deps, "git_bash", command, cwd, timeout_sec),
             dynamic_risk_fn=lambda: _shell_risk(command, "git_bash", cwd),
-        )
+        ))
 
     @server.tool(
         annotations=ToolAnnotations(
@@ -165,14 +166,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=True,
         ),
     )
-    async def run_powershell(command: str, cwd: str | None = None, timeout_sec: int = 60) -> dict:
+    async def run_powershell(command: str, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """用 PowerShell 7（pwsh -NoProfile -NonInteractive）执行命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "run_powershell", arguments, "high_risk",
             lambda: run_shell(deps, "pwsh", command, cwd, timeout_sec),
             dynamic_risk_fn=lambda: _shell_risk(command, "pwsh", cwd),
-        )
+        ))
 
     @server.tool(
         annotations=ToolAnnotations(
@@ -183,14 +184,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=True,
         ),
     )
-    async def run_command(command: str, shell: str | None = None, cwd: str | None = None, timeout_sec: int = 60) -> dict:
+    async def run_command(command: str, shell: str | None = None, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """通用命令入口：遵循面板 enabled_shells，未指定 shell 时用 default_shell。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd, "timeout_sec": timeout_sec}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "run_command", arguments, "high_risk",
             lambda: run_shell(deps, shell, command, cwd, timeout_sec),
             dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd),
-        )
+        ))
 
     @server.tool(
         name="start_background_task",
@@ -202,14 +203,14 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=True,
         ),
     )
-    async def tool_start_background_task(command: str, shell: str | None = None, cwd: str | None = None) -> dict:
+    async def tool_start_background_task(command: str, shell: str | None = None, cwd: str | None = None) -> TextContent:
         """异步拉起耗时命令，立即返回 task_id；输出保留最近 500 行。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "start_background_task", arguments, "high_risk",
             lambda: start_background_task(deps, command, shell, cwd),
             dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd, allow_readonly=False),
-        )
+        ))
 
     @server.tool(
         annotations=ToolAnnotations(
@@ -220,13 +221,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def get_task_status(task_id: str | None = None, tail_lines: int = 80) -> dict:
+    async def get_task_status(task_id: str | None = None, tail_lines: int = 80) -> TextContent:
         """不传 task_id 时列出全部后台任务；传入时返回状态、退出码与尾部日志。"""
         arguments = {"task_id": task_id, "tail_lines": tail_lines}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "get_task_status", arguments, "read_only",
             lambda: asyncio.to_thread(task_status, deps, task_id, tail_lines),
-        )
+        ))
 
     @server.tool(
         annotations=ToolAnnotations(
@@ -237,10 +238,10 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def stop_background_task(task_id: str) -> dict:
+    async def stop_background_task(task_id: str) -> TextContent:
         """终止指定后台任务及其整个子进程树（taskkill /F /T）。"""
         arguments = {"task_id": task_id}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "stop_background_task", arguments, "high_risk",
             lambda: stop_task(deps, task_id),
-        )
+        ))

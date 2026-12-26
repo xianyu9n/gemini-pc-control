@@ -276,34 +276,57 @@ class BackgroundTaskManager:
         return record.summary()
 
     async def stop_all(self) -> int:
-        stopped = 0
         records = list(self._tasks.values())
-        for record in records:
-            if record.process.returncode is None:
-                record.status = "stopped"
+        active = [record for record in records if record.process.returncode is None]
+
+        async def _stop_one(record: TaskRecord) -> None:
+            record.status = "stopped"
+            try:
                 record.release_job(terminate=True)
                 await terminate_process_tree(record.process)
+            finally:
                 record.exit_code = record.process.returncode
                 record.finished_at = time.time()
-                stopped += 1
+
+        if active:
+            results = await asyncio.gather(*(_stop_one(record) for record in active), return_exceptions=True)
+            for record, result in zip(active, results, strict=True):
+                if isinstance(result, BaseException):
+                    logger.warning("停止后台任务 %s 失败: %s", record.id, result, exc_info=result)
         await self._cancel_tasks(records)
-        return stopped
+        return len(active)
 
     def kill_all_sync(self) -> int:
         """Best-effort synchronous kill used during window close / shutdown."""
         killed = 0
         tk = taskkill_executable()
+        killers: list[subprocess.Popen[Any]] = []
         for record in self._tasks.values():
             if record.process.returncode is None:
                 record.release_job(terminate=True)
-                try:
-                    spawn_hidden_subprocess(
-                        [tk, "/F", "/T", "/PID", str(record.process.pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    ).wait(timeout=5)
-                except Exception:  # pragma: no cover - best effort  # noqa: S110
-                    pass
                 record.status = "stopped"
                 killed += 1
+                try:
+                    killers.append(
+                        spawn_hidden_subprocess(
+                            [tk, "/F", "/T", "/PID", str(record.process.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    )
+                except Exception:  # pragma: no cover - best effort  # noqa: S110
+                    pass
+        if killers:
+            deadline = time.monotonic() + 5.0
+            for killer in killers:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    killer.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    try:
+                        killer.terminate()
+                    except Exception:  # pragma: no cover - best effort  # noqa: S110
+                        pass
+                except Exception:  # pragma: no cover - best effort  # noqa: S110
+                    pass
         return killed
