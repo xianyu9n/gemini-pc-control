@@ -2,26 +2,41 @@
 from __future__ import annotations
 
 import re
-from array import array
-from io import StringIO
 from typing import Any
 
 MAX_HUNKS = 64
+_HSPACE_RE = re.compile(r"[ \t]+")
 
 
-def _collapse(text: str) -> tuple[str, array[int]]:
-    # Fold horizontal whitespace ONLY. Do not span lines or discard indentation.
-    points: array[int] = array("I")
-    out = StringIO()
-    for pos, char in enumerate(text):
-        if char in " \t":
-            if pos and text[pos - 1] in " \t":
-                continue
-            char = " "
-        out.write(char)
-        points.append(pos)
-    points.append(len(text))
-    return out.getvalue(), points
+def _compile_flexible_pattern(needle: str) -> tuple[re.Pattern[str], bool]:
+    # Fold horizontal whitespace ONLY. Strip leading [ \t]+ so CPython keeps a
+    # non-whitespace literal prefix for fast scanning even on indented hunks.
+    core = needle.lstrip(" \t")
+    has_leading = len(core) != len(needle)
+    parts = _HSPACE_RE.split(core)
+    return re.compile(r"[ \t]+".join(re.escape(part) for part in parts)), has_leading
+
+
+def _find_flexible_match(
+    text: str,
+    pattern: re.Pattern[str],
+    has_leading: bool,
+    pos: int = 0,
+) -> tuple[int, int, int] | None:
+    """Return (span_start, span_end, core_start) for the next valid match, or None."""
+    while True:
+        match = pattern.search(text, pos)
+        if match is None:
+            return None
+        core_start = match.start()
+        if not has_leading:
+            return core_start, match.end(), core_start
+        if core_start > 0 and text[core_start - 1] in " \t":
+            span_start = core_start - 1
+            while span_start > 0 and text[span_start - 1] in " \t":
+                span_start -= 1
+            return span_start, match.end(), core_start
+        pos = core_start + 1
 
 
 def replace_hunks(text: str, params: dict[str, Any]) -> str:
@@ -36,7 +51,6 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
     flexible = params.get("ignore_whitespace", False)
     if not isinstance(flexible, bool):
         raise ValueError("ignore_whitespace must be a boolean")
-    source, points = _collapse(text) if flexible else (text, [])
     spans: list[tuple[int, int, str]] = []
     for number, hunk in enumerate(chunks, 1):
         if not isinstance(hunk, dict) or set(hunk) != {"old_text", "new_text"}:
@@ -46,17 +60,22 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
             raise ValueError("old_text must be nonempty and new_text must be text")
         needle = old.replace("\r\n", "\n").replace("\r", "\n")
         if flexible:
-            needle = re.sub(r"[ \t]+", " ", needle)
             if not needle.strip():
                 raise ValueError("whitespace-only old_text is ambiguous")
-        start = source.find(needle)
-        if start < 0:
-            raise ValueError(f"hunk {number}: 未找到 old_text")
-        if source.find(needle, start + 1) >= 0:
-            raise ValueError(f"hunk {number}: old_text 重复，请提供更长上下文以唯一匹配")
-        end = start + len(needle)
-        if flexible:
-            start, end = points[start], points[end]
+            pattern, has_leading = _compile_flexible_pattern(needle)
+            first = _find_flexible_match(text, pattern, has_leading)
+            if first is None:
+                raise ValueError(f"hunk {number}: 未找到 old_text")
+            start, end, core_start = first
+            if _find_flexible_match(text, pattern, has_leading, core_start + 1) is not None:
+                raise ValueError(f"hunk {number}: old_text 重复，请提供更长上下文以唯一匹配")
+        else:
+            start = text.find(needle)
+            if start < 0:
+                raise ValueError(f"hunk {number}: 未找到 old_text")
+            if text.find(needle, start + 1) >= 0:
+                raise ValueError(f"hunk {number}: old_text 重复，请提供更长上下文以唯一匹配")
+            end = start + len(needle)
         spans.append((start, end, new.replace("\r\n", "\n").replace("\r", "\n")))
     prev = 0
     parts: list[str] = []
