@@ -183,12 +183,13 @@ async def _run_codemode_script(
         if bridge.journal is not None:
             if result.ok:
                 # No pending writes after the runner's successful return.
-                transaction = bridge.journal.finish(rollback=False)
+                transaction = await asyncio.shield(asyncio.to_thread(bridge.journal.finish, rollback=False))
             else:
                 transaction = await asyncio.shield(asyncio.to_thread(bridge.journal.finish, rollback=True))
 
         runs_dir = _runs_dir_for_deps(deps)
-        guarded_stdout = guard_output(
+        guarded_stdout = await asyncio.to_thread(
+            guard_output,
             result.stdout,
             run_id=run_id,
             max_output_chars=clamped_output,
@@ -198,7 +199,8 @@ async def _run_codemode_script(
         stderr_preview = result.stderr
         stderr_log_ref: str | None = None
         if result.stderr and len(result.stderr) > min(2000, clamped_output):
-            guarded_stderr = guard_output(
+            guarded_stderr = await asyncio.to_thread(
+                guard_output,
                 result.stderr,
                 run_id=run_id,
                 max_output_chars=min(2000, clamped_output),

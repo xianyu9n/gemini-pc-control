@@ -10,8 +10,10 @@ Prevents context-window overflow when scripts produce large stdout/stderr logs:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,10 +31,20 @@ MAX_OUTPUT_CHARS_LIMIT = 12_000
 
 DEFAULT_LOG_TTL_SECONDS = 24 * 3600.0
 DEFAULT_MAX_SAVED_RUNS = 100
+DEFAULT_CLEANUP_COOLDOWN_SECONDS = 60.0
+
+_CLEANUP_COOLDOWN_LOCK = threading.Lock()
+_LAST_CLEANUP_MONOTONIC: dict[str, float] = {}
+_MAX_COOLDOWN_ENTRIES = 256
 
 _ERROR_LINE_RE = re.compile(
     r"(?:traceback|error|exception|failed|fatal|errno|permissionerror|assertionerror)",
     re.IGNORECASE,
+)
+# Case-sensitive lowercase pattern avoids per-character Unicode case-folding in re.IGNORECASE;
+# permissionerror and assertionerror are already matched by "error".
+_ERROR_LINE_LOWER_RE = re.compile(
+    r"(?:traceback|error|exception|failed|fatal|errno)",
 )
 
 
@@ -82,36 +94,54 @@ def cleanup_expired_runs(
     now: float | None = None,
 ) -> int:
     """Remove expired or excess run directories under *base_dir*."""
-    if not base_dir.exists() or not base_dir.is_dir():
-        return 0
     current = time.time() if now is None else now
     removed = 0
-    surviving: list[tuple[float, Path]] = []
+    surviving: list[tuple[float, str]] = []
     try:
-        children = list(base_dir.iterdir())
+        with os.scandir(base_dir) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if ttl_seconds >= 0 and (current - mtime) > ttl_seconds:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                    removed += 1
+                else:
+                    surviving.append((mtime, entry.path))
     except OSError:
         return 0
-
-    for child in children:
-        if not child.is_dir():
-            continue
-        try:
-            mtime = child.stat().st_mtime
-        except OSError:
-            continue
-        if ttl_seconds >= 0 and (current - mtime) > ttl_seconds:
-            shutil.rmtree(child, ignore_errors=True)
-            removed += 1
-        else:
-            surviving.append((mtime, child))
 
     if max_runs > 0 and len(surviving) > max_runs:
         surviving.sort(key=lambda item: item[0])
         excess = len(surviving) - max_runs
-        for _mtime, child in surviving[:excess]:
-            shutil.rmtree(child, ignore_errors=True)
+        for _mtime, child_path in surviving[:excess]:
+            shutil.rmtree(child_path, ignore_errors=True)
             removed += 1
     return removed
+
+
+def _should_run_cleanup(
+    base_dir: Path,
+    *,
+    cooldown_seconds: float = DEFAULT_CLEANUP_COOLDOWN_SECONDS,
+) -> bool:
+    if cooldown_seconds <= 0:
+        return True
+    key = os.path.normcase(os.path.abspath(os.fspath(base_dir)))
+    now = time.monotonic()
+    with _CLEANUP_COOLDOWN_LOCK:
+        last = _LAST_CLEANUP_MONOTONIC.get(key)
+        if last is not None and (now - last) < cooldown_seconds:
+            return False
+        if len(_LAST_CLEANUP_MONOTONIC) >= _MAX_COOLDOWN_ENTRIES:
+            expired = [k for k, ts in _LAST_CLEANUP_MONOTONIC.items() if (now - ts) >= cooldown_seconds]
+            for k in expired:
+                _LAST_CLEANUP_MONOTONIC.pop(k, None)
+        _LAST_CLEANUP_MONOTONIC[key] = now
+        return True
 
 
 def _cap_utf8_bytes(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -131,7 +161,8 @@ def _write_run_log(
     ttl_seconds: float,
     max_runs: int,
 ) -> Path:
-    cleanup_expired_runs(base_dir, ttl_seconds=ttl_seconds, max_runs=max_runs)
+    if _should_run_cleanup(base_dir):
+        cleanup_expired_runs(base_dir, ttl_seconds=ttl_seconds, max_runs=max_runs)
     safe_run_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_id).strip("._") or "run"
     run_dir = base_dir / safe_run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -143,14 +174,32 @@ def _write_run_log(
 def _count_error_lines(text: str, *, max_samples: int = 3) -> tuple[int, tuple[str, ...]]:
     count = 0
     samples: list[str] = []
-    for raw_line in text.splitlines():
-        if _ERROR_LINE_RE.search(raw_line):
-            count += 1
-            if len(samples) < max_samples:
-                trimmed = raw_line.strip()
-                if len(trimmed) > 120:
-                    trimmed = trimmed[:119] + "…"
-                samples.append(trimmed)
+    last_line_end = -1
+    text_len = len(text)
+    lowered = text.lower()
+    if len(lowered) == text_len:
+        matches = _ERROR_LINE_LOWER_RE.finditer(lowered)
+    else:
+        matches = _ERROR_LINE_RE.finditer(text)
+    for match in matches:
+        start = match.start()
+        if start < last_line_end:
+            continue
+        end = match.end()
+        nl_after = text.find("\n", end)
+        limit = text_len if nl_after == -1 else nl_after
+        cr_after = text.find("\r", end, limit)
+        line_end = cr_after if cr_after != -1 else limit
+        last_line_end = line_end
+        count += 1
+        if len(samples) < max_samples:
+            nl_before = text.rfind("\n", 0, start)
+            cr_before = text.rfind("\r", nl_before + 1, start)
+            line_start = (cr_before if cr_before != -1 else nl_before) + 1
+            trimmed = text[line_start:line_end].strip()
+            if len(trimmed) > 120:
+                trimmed = trimmed[:119] + "…"
+            samples.append(trimmed)
     return count, tuple(samples)
 
 
