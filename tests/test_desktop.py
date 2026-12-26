@@ -657,4 +657,121 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_shell_engine_checkbox_target_markup_and_styles(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    # Shared .chk target size floor (WCAG 2.2 SC 2.5.8 / Technique C42) and compact inline modifiers.
+    assert ".chk {" in html and "min-height:24px;" in html
+    assert ".chk.inline {" in html
+    assert "display:inline-flex;" in html
+    assert "min-height:28px;" in html
+    assert "white-space:nowrap;" in html
+    assert ".chk-group {" in html
+    assert "flex-wrap:wrap;" in html
+    assert "gap:8px 10px;" in html
+    assert "word-break:normal;" in html
+
+    # Shell Engine row must use shared classes rather than inline styles, keeping checkbox IDs intact.
+    assert '<span class="v chk-group">' in html
+    assert '<label class="chk inline"><input id="chk-git-bash" type="checkbox"> Git Bash</label>' in html
+    assert '<label class="chk inline"><input id="chk-pwsh" type="checkbox"> PowerShell 7</label>' in html
+
+
+def _find_chromium_binary() -> str | None:
+    import os
+    import shutil
+
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in (
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def test_shell_engine_checkbox_target_size_and_spacing_layout(tmp_path: Path) -> None:
+    """Render index.html in headless Chromium at 1280x800 and 320x568 and verify WCAG 2.5.8 target size and gap."""
+    import html as html_lib
+    import re
+    import subprocess
+    import sys
+
+    browser = _find_chromium_binary()
+    if browser is None:
+        pytest.skip("No Chromium/Chrome/Edge binary available for headless layout check")
+
+    index_path = Path(__file__).resolve().parents[1] / "src" / "desktop" / "static" / "index.html"
+    source = index_path.read_text(encoding="utf-8")
+    # Strip the live app script so static layout measurement does not open SSE or poll /api/*.
+    static_html = re.sub(r"<script>[\s\S]*?</script>", "", source)
+    probe_script = """
+<script>
+(function () {
+  var gitLabel = document.getElementById('chk-git-bash').closest('label');
+  var pwshLabel = document.getElementById('chk-pwsh').closest('label');
+  var r1 = gitLabel.getBoundingClientRect();
+  var r2 = pwshLabel.getBoundingClientRect();
+  var out = document.createElement('pre');
+  out.id = 'layout-metrics';
+  out.textContent = JSON.stringify({
+    git: { left: r1.left, top: r1.top, right: r1.right, bottom: r1.bottom, width: r1.width, height: r1.height },
+    pwsh: { left: r2.left, top: r2.top, right: r2.right, bottom: r2.bottom, width: r2.width, height: r2.height }
+  });
+  document.body.appendChild(out);
+})();
+</script>
+"""
+    probe_file = tmp_path / "index_probe.html"
+    probe_file.write_text(static_html.replace("</body>", probe_script + "</body>"), encoding="utf-8")
+    probe_url = probe_file.as_uri()
+
+    def measure(width: int, height: int) -> dict[str, dict[str, float]]:
+        cmd = [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            f"--window-size={width},{height}",
+            "--dump-dom",
+            probe_url,
+        ]
+        if sys.platform != "win32":
+            cmd.insert(2, "--no-sandbox")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True)
+        match = re.search(r'<pre id="layout-metrics">(.*?)</pre>', proc.stdout, re.DOTALL)
+        assert match is not None, f"Missing layout-metrics output at {width}x{height}"
+        return json.loads(html_lib.unescape(match.group(1)))
+
+    desktop_metrics = measure(1280, 800)
+    for key in ("git", "pwsh"):
+        assert desktop_metrics[key]["width"] >= 24.0, f"Desktop {key} width < 24px: {desktop_metrics[key]}"
+        assert desktop_metrics[key]["height"] >= 24.0, f"Desktop {key} height < 24px: {desktop_metrics[key]}"
+
+    narrow_metrics = measure(320, 568)
+    for key in ("git", "pwsh"):
+        assert narrow_metrics[key]["width"] >= 24.0, f"Narrow {key} width < 24px: {narrow_metrics[key]}"
+        assert narrow_metrics[key]["height"] >= 24.0, f"Narrow {key} height < 24px: {narrow_metrics[key]}"
+
+    git_rect = narrow_metrics["git"]
+    pwsh_rect = narrow_metrics["pwsh"]
+    if pwsh_rect["top"] >= git_rect["bottom"] - 0.5:
+        vertical_gap = pwsh_rect["top"] - git_rect["bottom"]
+        assert vertical_gap >= 7.5, f"Wrapped vertical gap < 8px at 320x568: {vertical_gap:.2f}px ({narrow_metrics})"
+    else:
+        horizontal_gap = pwsh_rect["left"] - git_rect["right"]
+        assert horizontal_gap >= 9.5, f"Horizontal gap < 10px at 320x568: {horizontal_gap:.2f}px ({narrow_metrics})"
+
+
+
 

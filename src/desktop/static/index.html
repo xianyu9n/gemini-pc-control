@@ -44,7 +44,9 @@ label.opt:has(input:checked) { border-color:#0ea5a4; background:#08211f; }
 label.opt input { accent-color:#14b8a6; }
 .opt-note { color:var(--muted); font-size:11.5px; margin-top:-2px; }
 .toggle-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:8px; }
-.chk { display:flex; align-items:center; gap:9px; background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:8px 10px; font-size:12.5px; cursor:pointer; }
+.chk { display:flex; align-items:center; gap:9px; min-height:24px; background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:8px 10px; font-size:12.5px; cursor:pointer; }
+.chk.inline { display:inline-flex; align-items:center; gap:6px; padding:4px 10px; min-height:28px; white-space:nowrap; }
+.chk-group { display:inline-flex; flex-wrap:wrap; justify-content:flex-end; gap:8px 10px; word-break:normal; }
 .chk input { accent-color:#14b8a6; }
 .chk span.name { font-family:Consolas,monospace; font-size:12px; }
 .chk span.label { color:var(--muted); margin-left:auto; font-size:11px; }
@@ -154,9 +156,9 @@ td.right { text-align:right; }
       <label class="opt"><input type="radio" name="sandbox" value="whitelist"><span>白名单沙盒（推荐）</span></label>
       <label class="opt"><input type="radio" name="sandbox" value="full_disk"><span>全盘访问（仍硬保护凭证与系统目录）</span></label>
       <div class="opt-note" style="margin:8px 0 10px">审批策略：常规操作由沙盒白名单与写前快照兜底自动放行；极高危操作固定在 Gemini 对话内验证审批 PIN。</div>
-      <div class="row"><span class="k">Shell 引擎</span><span class="v">
-        <label style="display:inline-flex;gap:6px;margin-right:10px"><input id="chk-git-bash" type="checkbox"> Git Bash</label>
-        <label style="display:inline-flex;gap:6px"><input id="chk-pwsh" type="checkbox"> PowerShell 7</label>
+      <div class="row"><span class="k">Shell 引擎</span><span class="v chk-group">
+        <label class="chk inline"><input id="chk-git-bash" type="checkbox"> Git Bash</label>
+        <label class="chk inline"><input id="chk-pwsh" type="checkbox"> PowerShell 7</label>
       </span></div>
       <div class="row"><span class="k">默认 Shell</span><span class="v">
         <select id="select-shell" style="background:#0b1524;color:#e6edf7;border:1px solid #1f2c45;border-radius:8px;padding:5px 8px">
