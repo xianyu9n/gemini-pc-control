@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from src.codemode import output_guard as output_guard_mod
 from src.codemode.bridge import WorkspaceBridge
 from src.codemode.output_guard import (
+    DEFAULT_CLEANUP_COOLDOWN_SECONDS,
     TIER1_MAX_CHARS,
     TIER2_MAX_CHARS,
+    _count_error_lines,
+    _write_run_log,
     cleanup_expired_runs,
     guard_output,
 )
+from src.codemode.runner import IsolatedRunner, RunResult
+from src.codemode.transaction import WriteJournal
+from src.mcp_server import tools_codemode as tools_codemode_mod
 from tests.test_tools import McpEnv, call_tool, mcp, text_of  # noqa: F401
 
 
@@ -687,4 +696,251 @@ ws.emit("json_ok", json.loads('{"ok": true}')["ok"])
         "has_diff": True,
         "json_ok": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# 6. Output guard optimization & async offloading regression tests
+# ---------------------------------------------------------------------------
+
+
+def _reference_count_error_lines(text: str, *, max_samples: int = 3) -> tuple[int, tuple[str, ...]]:
+    count = 0
+    samples: list[str] = []
+    for raw_line in text.splitlines():
+        if output_guard_mod._ERROR_LINE_RE.search(raw_line):
+            count += 1
+            if len(samples) < max_samples:
+                trimmed = raw_line.strip()
+                if len(trimmed) > 120:
+                    trimmed = trimmed[:119] + "…"
+                samples.append(trimmed)
+    return count, tuple(samples)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "all good\nstill good\n",
+        "ERROR: first\ninfo\nFAILED: second\nFATAL: third\nException: fourth\n",
+        "  ERROR: crlf line 1  \r\nok\r\nTraceback (most recent call last):\r\nAssertionError: boom\r\n",
+        "bare cr error 1\rok line\rbare cr fatal 2\rPermissionError denied\rerrno=13",
+        "ERROR failed fatal exception traceback on one line\nnext line ok\nerror twice error",
+        "   " + ("ERROR " + "x" * 150) + "   \r\n" + ("   " + "FAILED " + "y" * 130 + "   "),
+        "error",
+        "prefix\r\n\r\nerror\r\rFAILED\n\nerrno",
+        "İstanbul\nERROR after dotted I\nFAILED again\r\n",
+    ],
+)
+@pytest.mark.parametrize("max_samples", [0, 1, 3, 5])
+def test_count_error_lines_matches_splitlines_parity(text: str, max_samples: int) -> None:
+    expected = _reference_count_error_lines(text, max_samples=max_samples)
+    actual = _count_error_lines(text, max_samples=max_samples)
+    assert actual == expected
+
+
+def test_write_run_log_cleanup_throttling_and_direct_cleanup_unthrottled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "runs_a"
+    dir_b = tmp_path / "runs_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / "not_a_dir.txt").write_text("keep", encoding="utf-8")
+
+    # Seed expired runs in both directories
+    old_ts = time.time() - 7200
+    stale_a = dir_a / "stale_a"
+    stale_a.mkdir()
+    os.utime(stale_a, (old_ts, old_ts))
+    stale_b = dir_b / "stale_b"
+    stale_b.mkdir()
+    os.utime(stale_b, (old_ts, old_ts))
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(output_guard_mod.time, "monotonic", lambda: fake_now[0])
+    cleanup_calls: list[Path] = []
+    real_cleanup = output_guard_mod.cleanup_expired_runs
+
+    def spy_cleanup(
+        base_dir: Path,
+        *,
+        ttl_seconds: float = output_guard_mod.DEFAULT_LOG_TTL_SECONDS,
+        max_runs: int = output_guard_mod.DEFAULT_MAX_SAVED_RUNS,
+        now: float | None = None,
+    ) -> int:
+        cleanup_calls.append(base_dir)
+        return real_cleanup(base_dir, ttl_seconds=ttl_seconds, max_runs=max_runs, now=now)
+
+    monkeypatch.setattr(output_guard_mod, "cleanup_expired_runs", spy_cleanup)
+
+    # First write to dir_a triggers cleanup.
+    _write_run_log("log1", run_id="r1", base_dir=dir_a, filename="stdout.log", ttl_seconds=3600, max_runs=100)
+    assert cleanup_calls == [dir_a]
+    assert not stale_a.exists()
+    assert (dir_a / "not_a_dir.txt").exists()
+
+    # Immediate second write to dir_a within cooldown skips cleanup.
+    fake_now[0] += 10.0
+    _write_run_log("log2", run_id="r2", base_dir=dir_a, filename="stdout.log", ttl_seconds=3600, max_runs=100)
+    assert cleanup_calls == [dir_a]
+
+    # Write to a different directory dir_b has an independent cooldown and runs cleanup.
+    _write_run_log("log3", run_id="r3", base_dir=dir_b, filename="stdout.log", ttl_seconds=3600, max_runs=100)
+    assert cleanup_calls == [dir_a, dir_b]
+    assert not stale_b.exists()
+
+    # Advancing monotonic clock past cooldown allows dir_a cleanup again.
+    fake_now[0] += DEFAULT_CLEANUP_COOLDOWN_SECONDS
+    _write_run_log("log4", run_id="r4", base_dir=dir_a, filename="stdout.log", ttl_seconds=3600, max_runs=100)
+    assert cleanup_calls == [dir_a, dir_b, dir_a]
+
+    # Direct cleanup_expired_runs is always unthrottled (even immediately after _write_run_log).
+    stale_a2 = dir_a / "stale_a2"
+    stale_a2.mkdir()
+    os.utime(stale_a2, (old_ts, old_ts))
+    removed = cleanup_expired_runs(dir_a, ttl_seconds=3600)
+    assert removed >= 1
+    assert not stale_a2.exists()
+    assert cleanup_expired_runs(tmp_path / "does_not_exist", ttl_seconds=3600) == 0
+
+
+async def test_journal_finish_commit_runs_off_event_loop_thread(
+    mcp: McpEnv,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lease = mcp.deps.approvals.grant_scoped_lease(
+        minutes=10,
+        workspaces=[str(mcp.workspace)],
+        capabilities={"workspace_script"},
+        client_id="pytest-client",
+    )
+    loop_thread_id = threading.get_ident()
+    finish_calls: list[tuple[bool, int]] = []
+    real_finish = WriteJournal.finish
+
+    def spy_finish(self: WriteJournal, *, rollback: bool) -> dict[str, Any]:
+        finish_calls.append((rollback, threading.get_ident()))
+        return real_finish(self, rollback=rollback)
+
+    monkeypatch.setattr(WriteJournal, "finish", spy_finish)
+
+    res = await call_tool(
+        mcp,
+        "run_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "access_mode": "read_write",
+            "atomic": True,
+            "lease_id": lease.lease_id,
+            "intent_summary": "验证事务提交在后台线程执行",
+            "script": "ws.write_text('atomic_ok.txt', 'committed\\n')\nws.emit('ok', True)\n",
+        },
+    )
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    assert payload["transaction"]["status"] == "committed"
+    assert (mcp.workspace / "atomic_ok.txt").read_text(encoding="utf-8") == "committed\n"
+    assert len(finish_calls) == 1
+    rollback_flag, finish_thread_id = finish_calls[0]
+    assert rollback_flag is False
+    assert finish_thread_id != loop_thread_id
+
+
+async def test_tier3_stdout_and_stderr_offloaded_with_low_event_loop_lag(
+    mcp: McpEnv,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runs_dir = mcp.deps.settings.data_dir.parent / ".runtime" / "codemode_runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    for idx in range(110):
+        d = runs_dir / f"existing_run_{idx:03d}"
+        d.mkdir(exist_ok=True)
+        (d / "stdout.log").write_text("seed\n", encoding="utf-8")
+
+    loop_thread_id = threading.get_ident()
+    guard_threads: list[tuple[str, int]] = []
+    real_guard_output = tools_codemode_mod.guard_output
+
+    def spy_guard_output(*args: Any, **kwargs: Any) -> Any:
+        guard_threads.append((str(kwargs.get("filename", "")), threading.get_ident()))
+        return real_guard_output(*args, **kwargs)
+
+    monkeypatch.setattr(tools_codemode_mod, "guard_output", spy_guard_output)
+
+    # Run a real guest script that emits Tier 3 stdout, and attach Tier 3 stderr
+    # to the returned RunResult so both stdout and stderr Tier 3 guard paths run.
+    real_runner_run = IsolatedRunner.run
+    tier3_stderr = "\n".join(
+        f"STDERR ERROR line {i}: " + ("e" * 70) if i % 250 == 0 else f"stderr trace {i}: " + ("s" * 70)
+        for i in range(4000)
+    )
+
+    async def runner_with_tier3_stderr(self: IsolatedRunner, *args: Any, **kwargs: Any) -> RunResult:
+        res = await real_runner_run(self, *args, **kwargs)
+        res.stderr = tier3_stderr
+        return res
+
+    monkeypatch.setattr(IsolatedRunner, "run", runner_with_tier3_stderr)
+
+    script = (
+        "lines = [\n"
+        "    f'ERROR line {i}: ' + ('x' * 70) if i % 500 == 0 else f'INFO line {i}: ' + ('y' * 70)\n"
+        "    for i in range(4000)\n"
+        "]\n"
+        "print('\\n'.join(lines))\n"
+        "ws.emit('generated', len(lines))\n"
+    )
+
+    tick_interval = 0.005
+    max_lag_ms = 0.0
+    ticks = 0
+    stop_ticker = asyncio.Event()
+
+    async def ticker() -> None:
+        nonlocal max_lag_ms, ticks
+        prev = time.perf_counter()
+        while not stop_ticker.is_set():
+            await asyncio.sleep(tick_interval)
+            now = time.perf_counter()
+            lag_ms = max(0.0, (now - prev - tick_interval) * 1000.0)
+            if lag_ms > max_lag_ms:
+                max_lag_ms = lag_ms
+            ticks += 1
+            prev = now
+
+    ticker_task = asyncio.create_task(ticker())
+    try:
+        res = await call_tool(
+            mcp,
+            "run_readonly_workspace_script",
+            {
+                "workspace_root": str(mcp.workspace),
+                "intent_summary": "验证 Tier 3 stdout/stderr 后台线程卸载与事件循环低延迟",
+                "max_output_chars": 2000,
+                "script": script,
+            },
+        )
+    finally:
+        stop_ticker.set()
+        await ticker_task
+
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    assert payload["stdout_tier"] == 3
+    assert payload["error_line_count"] == 8
+    assert payload["log_ref"] is not None
+    assert payload["stderr_log_ref"] is not None
+    assert Path(payload["log_ref"]).exists()
+    assert Path(payload["stderr_log_ref"]).exists()
+    assert payload["emitted"] == {"generated": 4000}
+
+    assert [name for name, _tid in guard_threads] == ["stdout.log", "stderr.log"]
+    assert all(tid != loop_thread_id for _name, tid in guard_threads)
+    assert ticks >= 3
+    assert max_lag_ms < 120.0, f"Event loop stalled for {max_lag_ms:.2f} ms"
+
 

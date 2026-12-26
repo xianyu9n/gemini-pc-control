@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import types
 from pathlib import Path
 from typing import Any
@@ -410,3 +414,61 @@ async def test_background_task_manager_attaches_and_releases_job_object(tmp_path
     await mgr.stop(record.id)
     assert record.job is None
     assert not psutil.pid_exists(pid)
+
+
+async def test_runner_offloads_temp_dir_and_cleans_up_on_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    loop_thread_id = threading.get_ident()
+    created_dirs: list[tuple[Path, int]] = []
+    removed_dirs: list[tuple[Path, int]] = []
+
+    real_mkdtemp = tempfile.mkdtemp
+    real_rmtree = shutil.rmtree
+
+    def spy_mkdtemp(*args: Any, **kwargs: Any) -> str:
+        path_str = real_mkdtemp(*args, **kwargs)
+        created_dirs.append((Path(path_str), threading.get_ident()))
+        return path_str
+
+    def spy_rmtree(path: Any, *args: Any, **kwargs: Any) -> Any:
+        removed_dirs.append((Path(path), threading.get_ident()))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", spy_mkdtemp)
+    monkeypatch.setattr(shutil, "rmtree", spy_rmtree)
+
+    rpc_started = asyncio.Event()
+    never_finish = asyncio.Event()
+
+    async def blocking_rpc(method: str, params: dict[str, Any]) -> Any:
+        rpc_started.set()
+        await never_finish.wait()
+        return None
+
+    runner = IsolatedRunner(RunnerConfig(timeout_sec=10.0, memory_limit_mb=256))
+    task = asyncio.create_task(
+        runner.run(
+            "host_rpc('ws.block', {})",
+            workspace_root=workspace,
+            rpc_handler=blocking_rpc,
+        )
+    )
+
+    await asyncio.wait_for(rpc_started.wait(), timeout=10.0)
+    assert len(created_dirs) == 1
+    temp_dir, mkdtemp_tid = created_dirs[0]
+    assert temp_dir.exists()
+    assert mkdtemp_tid != loop_thread_id
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not temp_dir.exists()
+    assert any(path == temp_dir and tid != loop_thread_id for path, tid in removed_dirs)
+

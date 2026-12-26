@@ -220,7 +220,7 @@ class IsolatedRunner:
         effective_timeout = effective_config.clamped_timeout()
         memory_limit_bytes = effective_config.clamped_memory_bytes()
 
-        temp_dir = Path(tempfile.mkdtemp(prefix="codemode_run_"))
+        temp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="codemode_run_"))
         process: asyncio.subprocess.Process | None = None
         job = WindowsJobObject(
             memory_limit_bytes=memory_limit_bytes,
@@ -293,24 +293,26 @@ class IsolatedRunner:
                 temp_dir=str(temp_dir),
             )
         finally:
-            if process is not None:
-                if process.stdin is not None and not process.stdin.is_closing():
-                    try:
-                        process.stdin.close()
-                    except OSError:
-                        pass
-                if process.returncode is None:
-                    job.terminate(1)
-                job.close()
-                if process.returncode is None:
-                    try:
-                        await asyncio.wait_for(process.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        await terminate_process_tree(process)
-                close_subprocess_transport(process)
-            else:
-                job.close()
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            try:
+                if process is not None:
+                    if process.stdin is not None and not process.stdin.is_closing():
+                        try:
+                            process.stdin.close()
+                        except OSError:
+                            pass
+                    if process.returncode is None:
+                        job.terminate(1)
+                    job.close()
+                    if process.returncode is None:
+                        try:
+                            await asyncio.wait_for(process.wait(), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            await terminate_process_tree(process)
+                    close_subprocess_transport(process)
+                else:
+                    job.close()
+            finally:
+                await asyncio.shield(asyncio.to_thread(shutil.rmtree, temp_dir, ignore_errors=True))
 
     async def _communicate(
         self,
