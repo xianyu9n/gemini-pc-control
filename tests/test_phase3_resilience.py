@@ -389,6 +389,219 @@ async def test_background_task_handles_over_64kb_single_line_and_concurrency_cap
         await mgr.stop_all()
 
 
+async def test_background_task_stop_all_runs_concurrently_and_isolates_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.mcp_server import tasks as tasks_mod
+
+    class _FakeJob:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProcess:
+        def __init__(self, pid: int, returncode: int | None = None) -> None:
+            self.pid = pid
+            self.returncode = returncode
+            self._transport = None
+
+    mgr = BackgroundTaskManager(max_concurrent=8, max_stored=16)
+    active_records: list[tasks_mod.TaskRecord] = []
+    jobs: list[_FakeJob] = []
+
+    for idx in range(5):
+        job = _FakeJob()
+        jobs.append(job)
+        rec = tasks_mod.TaskRecord(
+            id=f"active-{idx}",
+            command=f"cmd-{idx}",
+            shell="python",
+            cwd=None,
+            process=_FakeProcess(pid=1000 + idx),  # type: ignore[arg-type]
+            job=job,  # type: ignore[arg-type]
+        )
+        rec.reader_task = asyncio.create_task(asyncio.sleep(60))
+        rec.waiter_task = asyncio.create_task(asyncio.sleep(60))
+        mgr._tasks[rec.id] = rec
+        active_records.append(rec)
+
+    exited_rec = tasks_mod.TaskRecord(
+        id="already-exited",
+        command="done",
+        shell="python",
+        cwd=None,
+        process=_FakeProcess(pid=2000, returncode=0),  # type: ignore[arg-type]
+        status="exited",
+        exit_code=0,
+        finished_at=123.0,
+    )
+    mgr._tasks[exited_rec.id] = exited_rec
+
+    in_flight = 0
+    max_in_flight = 0
+    failing_pid = active_records[2].process.pid
+
+    async def _fake_terminate(process: Any, grace: float = 5.0) -> None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.2)
+            if process.pid == failing_pid:
+                raise RuntimeError("simulated terminate failure")
+            process.returncode = -9
+        finally:
+            in_flight -= 1
+
+    monkeypatch.setattr(tasks_mod, "terminate_process_tree", _fake_terminate)
+
+    t0 = time.monotonic()
+    stopped = await mgr.stop_all()
+    elapsed = time.monotonic() - t0
+
+    assert stopped == 5
+    assert max_in_flight == 5
+    assert elapsed < 0.75, f"stop_all should run concurrently, took {elapsed:.3f}s"
+
+    for idx, (rec, job) in enumerate(zip(active_records, jobs, strict=True)):
+        assert rec.status == "stopped"
+        assert rec.finished_at is not None
+        assert rec.job is None
+        assert job.terminated is True
+        assert job.closed is True
+        assert rec.reader_task is not None and rec.reader_task.done()
+        assert rec.waiter_task is not None and rec.waiter_task.done()
+        if idx == 2:
+            assert rec.exit_code is None
+        else:
+            assert rec.exit_code == -9
+
+    assert exited_rec.status == "exited"
+    assert exited_rec.exit_code == 0
+    assert exited_rec.finished_at == 123.0
+
+
+def test_background_task_kill_all_sync_spawns_concurrently_with_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.mcp_server import tasks as tasks_mod
+
+    class _FakeJob:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProcess:
+        def __init__(self, pid: int, returncode: int | None = None) -> None:
+            self.pid = pid
+            self.returncode = returncode
+
+    now = [100.0]
+    events: list[str] = []
+    wait_timeouts: list[tuple[int, float]] = []
+    spawned: list[Any] = []
+
+    class _FakeKiller:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert timeout is not None
+            events.append(f"wait:{self.pid}")
+            wait_timeouts.append((self.pid, timeout))
+            if self.pid == 101:
+                now[0] += 3.0
+                return 0
+            if self.pid == 102:
+                now[0] += 2.5
+                raise subprocess.TimeoutExpired(cmd=["taskkill", str(self.pid)], timeout=timeout)
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+            events.append(f"terminate:{self.pid}")
+
+    def _fake_spawn(args: list[str], **kwargs: Any) -> _FakeKiller:
+        pid = int(args[-1])
+        events.append(f"spawn:{pid}")
+        killer = _FakeKiller(pid)
+        spawned.append(killer)
+        return killer
+
+    monkeypatch.setattr(tasks_mod, "spawn_hidden_subprocess", _fake_spawn)
+    monkeypatch.setattr(tasks_mod.time, "monotonic", lambda: now[0])
+
+    mgr = BackgroundTaskManager(max_concurrent=8, max_stored=16)
+    jobs: list[_FakeJob] = []
+    active_records: list[tasks_mod.TaskRecord] = []
+    for pid in (101, 102, 103):
+        job = _FakeJob()
+        jobs.append(job)
+        rec = tasks_mod.TaskRecord(
+            id=f"sync-{pid}",
+            command=f"cmd-{pid}",
+            shell="python",
+            cwd=None,
+            process=_FakeProcess(pid=pid),  # type: ignore[arg-type]
+            job=job,  # type: ignore[arg-type]
+        )
+        mgr._tasks[rec.id] = rec
+        active_records.append(rec)
+
+    exited_rec = tasks_mod.TaskRecord(
+        id="sync-exited",
+        command="done",
+        shell="python",
+        cwd=None,
+        process=_FakeProcess(pid=999, returncode=0),  # type: ignore[arg-type]
+        status="exited",
+        exit_code=0,
+    )
+    mgr._tasks[exited_rec.id] = exited_rec
+
+    killed = mgr.kill_all_sync()
+
+    assert killed == 3
+    assert events == [
+        "spawn:101",
+        "spawn:102",
+        "spawn:103",
+        "wait:101",
+        "wait:102",
+        "terminate:102",
+        "wait:103",
+    ]
+    assert wait_timeouts == [
+        (101, pytest.approx(5.0)),
+        (102, pytest.approx(2.0)),
+        (103, pytest.approx(0.0)),
+    ]
+    assert spawned[0].terminated is False
+    assert spawned[1].terminated is True
+    assert spawned[2].terminated is False
+
+    for rec, job in zip(active_records, jobs, strict=True):
+        assert rec.status == "stopped"
+        assert rec.job is None
+        assert job.terminated is True
+        assert job.closed is True
+
+    assert exited_rec.status == "exited"
+
+
 def test_oauth_store_blocks_refresh_scope_escalation_and_evicts_stale_dcr(tmp_path: Path) -> None:
     store = OAuthStore(tmp_path / "oauth.json", "s" * 64, "http://127.0.0.1:18765")
     code = store.issue_authorization_code(
