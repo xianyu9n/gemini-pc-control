@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ..mcp_server.proc import decode_console, hidden_subprocess_kwargs, terminate_process_tree
 from ..mcp_server.tools_fs import (
+    _READ_CHUNK_BYTES,
     MAX_SEARCH_FILE_BYTES,
     MAX_SEARCH_FILES,
     MAX_SEARCH_QUERY_CHARS,
@@ -33,11 +34,13 @@ from ..mcp_server.tools_fs import (
     MAX_SEARCH_TOTAL_BYTES,
     SKIP_DIRS,
     _atomic_write_text,
+    _count_chunk_line_breaks,
     _decode_text,
     _default_newline,
     _detect_newline,
     _encode_normalized_text,
     _is_reparse_or_symlink,
+    _next_line_break_end,
     _read_bytes_with_stat,
     _validate_staged_write,
     _written_sha256,
@@ -60,6 +63,105 @@ DEFAULT_MAX_WRITE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
+_NUL_CHECK_BYTES = 1_000_000
+_UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def _read_sliced_text(target: Path, start_line: int, end_line: int | None) -> str:
+    """Stream 64 KiB chunks to read an inclusive 1-based line slice with early stop."""
+    bytes_seen = 0
+    line_breaks_seen = 0
+    prev_ended_cr = False
+    slice_chunks: list[bytes] = []
+    collecting = start_line == 1
+    invalid_range = end_line is not None and end_line < start_line
+
+    with target.open("rb") as handle:
+        while True:
+            chunk = handle.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            if bytes_seen < _NUL_CHECK_BYTES:
+                if b"\x00" in chunk[: _NUL_CHECK_BYTES - bytes_seen]:
+                    raise ValueError("检测到 NUL 字节，文件为二进制格式，无法作为文本读取")
+            bytes_seen += len(chunk)
+
+            if not collecting:
+                chunk_breaks, next_ended_cr = _count_chunk_line_breaks(chunk, prev_ended_cr)
+                if line_breaks_seen + chunk_breaks < start_line - 1:
+                    line_breaks_seen += chunk_breaks
+                    prev_ended_cr = next_ended_cr
+                    continue
+
+            chunk_len = len(chunk)
+            pos = 1 if (prev_ended_cr and chunk[0] == 0x0A) else 0
+
+            if not collecting:
+                has_cr = b"\r" in chunk
+                while pos < chunk_len:
+                    next_pos = _next_line_break_end(chunk, pos, has_cr)
+                    if next_pos == -1:
+                        pos = chunk_len
+                        break
+                    line_breaks_seen += 1
+                    pos = next_pos
+                    if line_breaks_seen == start_line - 1:
+                        collecting = True
+                        break
+                if not collecting:
+                    prev_ended_cr = chunk[-1] == 0x0D
+                    continue
+            else:
+                has_cr = b"\r" in chunk if end_line is not None else False
+
+            if invalid_range:
+                if pos < chunk_len:
+                    if start_line > 1 or bytes_seen > len(_UTF8_BOM):
+                        raise ValueError("end_line 必须大于等于 start_line")
+                    slice_chunks.append(chunk[pos:])
+                    if not _UTF8_BOM.startswith(b"".join(slice_chunks)):
+                        raise ValueError("end_line 必须大于等于 start_line")
+                prev_ended_cr = chunk[-1] == 0x0D
+                continue
+
+            if end_line is None:
+                if pos < chunk_len:
+                    slice_chunks.append(chunk[pos:])
+                prev_ended_cr = chunk[-1] == 0x0D
+                continue
+
+            slice_start = pos
+            while pos < chunk_len and line_breaks_seen < end_line:
+                next_pos = _next_line_break_end(chunk, pos, has_cr)
+                if next_pos == -1:
+                    pos = chunk_len
+                    break
+                line_breaks_seen += 1
+                pos = next_pos
+
+            if pos > slice_start:
+                slice_chunks.append(chunk[slice_start:pos])
+
+            if line_breaks_seen == end_line:
+                break
+            prev_ended_cr = chunk[-1] == 0x0D
+
+    slice_bytes = b"".join(slice_chunks)
+    if not slice_bytes or (start_line == 1 and bytes_seen == len(_UTF8_BOM) and slice_bytes == _UTF8_BOM):
+        return ""
+    if invalid_range:
+        raise ValueError("end_line 必须大于等于 start_line")
+
+    if slice_bytes.endswith(b"\r\n"):
+        slice_bytes = slice_bytes[:-2]
+    elif slice_bytes.endswith((b"\n", b"\r")):
+        slice_bytes = slice_bytes[:-1]
+
+    encodings = ("utf-8-sig", "utf-8", "gbk") if start_line == 1 else ("utf-8", "gbk")
+    text = _decode_text(slice_bytes, encodings)
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
 
 
 def _normalize_rel(target: Path, root: Path) -> str:
@@ -437,23 +539,20 @@ class WorkspaceBridge:
         if size > limit_bytes:
             raise ValueError(f"文件过大 ({size} 字节)，超过读取上限 ({limit_bytes} 字节)")
 
-        raw = target.read_bytes()
-        if b"\x00" in raw[:1_000_000]:
-            raise ValueError("检测到 NUL 字节，文件为二进制格式，无法作为文本读取")
-        text = _decode_text(raw).replace("\r\n", "\n").replace("\r", "\n")
-
         start_line = params.get("start_line")
         end_line = params.get("end_line")
         if start_line is None and end_line is None:
+            raw = target.read_bytes()
+            if b"\x00" in raw[:_NUL_CHECK_BYTES]:
+                raise ValueError("检测到 NUL 字节，文件为二进制格式，无法作为文本读取")
+            text = _decode_text(raw)
+            if "\r" in text:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
             return text
-        lines = text.splitlines()
+
         start = max(1, int(start_line)) if start_line is not None else 1
-        end = min(len(lines), int(end_line)) if end_line is not None else len(lines)
-        if start > len(lines):
-            return ""
-        if end < start:
-            raise ValueError("end_line 必须大于等于 start_line")
-        return "\n".join(lines[start - 1 : end])
+        end = int(end_line) if end_line is not None else None
+        return _read_sliced_text(target, start, end)
 
     def _op_grep(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         pattern = str(params.get("pattern") or "")

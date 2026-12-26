@@ -688,3 +688,166 @@ ws.emit("json_ok", json.loads('{"ok": true}')["ok"])
         "json_ok": True,
     }
 
+
+# ---------------------------------------------------------------------------
+# 6. Streamed sliced read_text parity, edge cases, and early stop
+# ---------------------------------------------------------------------------
+
+
+async def test_bridge_read_text_sliced_line_endings_encodings_and_ranges(mcp: McpEnv) -> None:  # noqa: F811
+    from src.codemode import bridge as bridge_mod
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    # 1. LF, CRLF, lone CR, and mixed line endings match full-file splitlines() parity
+    for name, raw in [
+        ("lf.txt", b"a\nb\nc\nd\n"),
+        ("lf_no_trail.txt", b"a\nb\nc\nd"),
+        ("crlf.txt", b"a\r\nb\r\nc\r\nd\r\n"),
+        ("lone_cr.txt", b"a\rb\rc\rd\r"),
+        ("mixed.txt", b"a\r\nb\nc\rd\n\n"),
+    ]:
+        (mcp.workspace / name).write_bytes(raw)
+        full = await bridge.dispatch("ws.read_text", {"path": name})
+        lines = full.splitlines()
+        for start, end in [(1, 1), (1, 2), (2, 3), (3, 10), (2, None), (None, 2), (0, 2), (99, 100)]:
+            params: dict[str, Any] = {"path": name}
+            if start is not None:
+                params["start_line"] = start
+            if end is not None:
+                params["end_line"] = end
+            got = await bridge.dispatch("ws.read_text", params)
+            s = max(1, start) if start is not None else 1
+            e = min(len(lines), end) if end is not None else len(lines)
+            expected = "" if s > len(lines) else "\n".join(lines[s - 1 : e])
+            assert got == expected, f"{name} [{start}:{end}] mismatch: {got!r} != {expected!r}"
+
+    # 2. Cross-chunk CRLF boundary (\r at 64 KiB boundary, \n at start of next chunk)
+    chunk_sz = bridge_mod._READ_CHUNK_BYTES
+    first_line = "A" * (chunk_sz - 1)
+    (mcp.workspace / "crlf_boundary.txt").write_bytes(
+        first_line.encode("utf-8") + b"\r\nsecond\r\nthird\r\n"
+    )
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_boundary.txt", "start_line": 1, "end_line": 1}) == first_line
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_boundary.txt", "start_line": 1, "end_line": 2}) == f"{first_line}\nsecond"
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_boundary.txt", "start_line": 2, "end_line": 3}) == "second\nthird"
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_boundary.txt", "start_line": 2}) == "second\nthird"
+
+    # Cross-chunk CRLF as final line break: start_line=2 must see EOF and return ""
+    (mcp.workspace / "crlf_eof_boundary.txt").write_bytes(first_line.encode("utf-8") + b"\r\n")
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_eof_boundary.txt", "start_line": 2, "end_line": 3}) == ""
+    assert await bridge.dispatch("ws.read_text", {"path": "crlf_eof_boundary.txt", "start_line": 2, "end_line": 1}) == ""
+
+    # 3. Empty file & 3-byte UTF-8 BOM-only file
+    (mcp.workspace / "empty.txt").write_bytes(b"")
+    assert await bridge.dispatch("ws.read_text", {"path": "empty.txt", "start_line": 1, "end_line": 5}) == ""
+    assert await bridge.dispatch("ws.read_text", {"path": "empty.txt", "start_line": 1, "end_line": 0}) == ""
+
+    (mcp.workspace / "bom_only.txt").write_bytes(b"\xef\xbb\xbf")
+    assert await bridge.dispatch("ws.read_text", {"path": "bom_only.txt"}) == ""
+    assert await bridge.dispatch("ws.read_text", {"path": "bom_only.txt", "start_line": 1, "end_line": 1}) == ""
+    assert await bridge.dispatch("ws.read_text", {"path": "bom_only.txt", "start_line": 1, "end_line": 0}) == ""
+
+    # UTF-8 BOM stripped only when start_line == 1; in-body BOM preserved on later lines
+    (mcp.workspace / "bom.txt").write_bytes(b"\xef\xbb\xbfhello\n\xef\xbb\xbfworld\n")
+    assert await bridge.dispatch("ws.read_text", {"path": "bom.txt", "start_line": 1, "end_line": 1}) == "hello"
+    assert await bridge.dispatch("ws.read_text", {"path": "bom.txt", "start_line": 2, "end_line": 2}) == "\ufeffworld"
+
+    # 4. GBK encoding fallback
+    (mcp.workspace / "gbk.txt").write_bytes("第一行\n第二行\n第三行\n".encode("gbk"))
+    assert await bridge.dispatch("ws.read_text", {"path": "gbk.txt", "start_line": 1, "end_line": 2}) == "第一行\n第二行"
+    assert await bridge.dispatch("ws.read_text", {"path": "gbk.txt", "start_line": 2, "end_line": 3}) == "第二行\n第三行"
+
+    # 5. end_line < start_line raises when file has >= start lines, returns "" when < start lines
+    with pytest.raises(ValueError, match="end_line 必须大于等于 start_line"):
+        await bridge.dispatch("ws.read_text", {"path": "lf.txt", "start_line": 3, "end_line": 2})
+    with pytest.raises(ValueError, match="end_line 必须大于等于 start_line"):
+        await bridge.dispatch("ws.read_text", {"path": "lf.txt", "start_line": 1, "end_line": 0})
+    assert await bridge.dispatch("ws.read_text", {"path": "lf.txt", "start_line": 10, "end_line": 2}) == ""
+
+    # 6. Binary NUL rejection in header / streamed chunks and size limit check before opening
+    (mcp.workspace / "header.bin").write_bytes(b"line1\n\x00binary\nline3\n")
+    with pytest.raises(ValueError, match="NUL"):
+        await bridge.dispatch("ws.read_text", {"path": "header.bin", "start_line": 1, "end_line": 1})
+
+    (mcp.workspace / "too_big.txt").write_bytes(b"x\n" * 1024)
+    with pytest.raises(ValueError, match="超过读取上限"):
+        await bridge.dispatch("ws.read_text", {"path": "too_big.txt", "start_line": 1, "end_line": 5, "max_bytes": 1024})
+
+
+async def test_bridge_read_text_sliced_early_stop_read_count(mcp: McpEnv, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    from src.codemode import bridge as bridge_mod
+
+    # Build a ~300 KiB file (~5 chunks of 64 KiB)
+    big_file = mcp.workspace / "big.txt"
+    total_lines = 6000
+    line_template = "line_{idx:05d}_" + ("x" * 40)
+    big_file.write_text(
+        "\n".join(line_template.format(idx=i) for i in range(1, total_lines + 1)) + "\n",
+        encoding="utf-8",
+    )
+
+    read_calls = 0
+    bytes_read = 0
+    real_open = Path.open
+
+    class CountingReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            nonlocal read_calls, bytes_read
+            data = self._inner.read(size)
+            read_calls += 1
+            bytes_read += len(data)
+            return data
+
+        def __enter__(self) -> CountingReader:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._inner.__exit__(*exc)
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, mode, *args, **kwargs)
+        if self == big_file and "b" in mode:
+            return CountingReader(handle)
+        return handle
+
+    decoded_sizes: list[int] = []
+    real_decode = bridge_mod._decode_text
+
+    def spy_decode(raw: bytes, encodings: tuple[str, ...] = ("utf-8-sig", "utf-8", "gbk")) -> str:
+        decoded_sizes.append(len(raw))
+        return real_decode(raw, encodings)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    monkeypatch.setattr(bridge_mod, "_decode_text", spy_decode)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    # Lines 1..50 fit in the first 64 KiB chunk -> must stop after 1 read call
+    head = await bridge.dispatch("ws.read_text", {"path": "big.txt", "start_line": 1, "end_line": 50})
+    head_lines = head.splitlines()
+    assert len(head_lines) == 50
+    assert head_lines[0] == line_template.format(idx=1)
+    assert head_lines[-1] == line_template.format(idx=50)
+    assert read_calls == 1
+    assert bytes_read == bridge_mod._READ_CHUNK_BYTES
+    assert decoded_sizes[-1] < 4096
+
+    # Mid-file slice stops before reading the tail of the file
+    read_calls = 0
+    bytes_read = 0
+    mid = await bridge.dispatch("ws.read_text", {"path": "big.txt", "start_line": 2000, "end_line": 2002})
+    assert mid.splitlines() == [
+        line_template.format(idx=2000),
+        line_template.format(idx=2001),
+        line_template.format(idx=2002),
+    ]
+    assert read_calls == 2
+    assert bytes_read < big_file.stat().st_size
+    assert decoded_sizes[-1] < 512
+
+
