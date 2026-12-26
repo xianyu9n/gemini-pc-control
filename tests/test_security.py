@@ -1470,3 +1470,169 @@ def test_trailing_dots_and_spaces_rejected_in_sandbox(settings: Settings, store:
         assert is_critical_write_target(critical_target) is not None, critical_target
 
 
+# ---------------------------------------------------------------------------
+# POSIX control keywords, leading redirections, eval, and source hardening
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("command", [
+    "! rm -rf /",
+    "! ! rm -rf /",
+    "if true; then rm -rf /; fi",
+    "if rm -rf /; then echo ok; fi",
+    "if false; then echo ok; elif rm -rf /; then echo ok; fi",
+    "if false; then echo ok; else rm -rf /; fi",
+    "while rm -rf /; do echo ok; done",
+    "until rm -rf /; do echo ok; done",
+    "while true; do rm -rf /; done",
+    "coproc rm -rf /",
+    "2>/dev/null rm -rf /",
+    "2> /dev/null rm -rf /",
+    ">/tmp/out rm -rf /",
+    "> /tmp/out rm -rf /",
+    "</dev/null rm -rf /",
+    "< input.txt rm -rf /",
+    "&>/dev/null rm -rf /",
+    "2>&1 rm -rf /",
+    "<<<word rm -rf /",
+    "2>'/dev/null' rm -rf /",
+    "if ! 2>/dev/null rm -rf /; then echo ok; fi",
+    'eval "rm -rf /"',
+    'eval -- "rm -rf /"',
+    "eval rm -rf /",
+    '! eval "rm -rf /"',
+    '2>/dev/null eval "rm -rf /"',
+    'if true; then eval "rm -rf /"; fi',
+])
+def test_command_guard_blocks_posix_prefix_redirection_and_eval_bypasses(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="git_bash")
+    with pytest.raises(SecurityError):
+        check_command(command)
+
+
+@pytest.mark.parametrize("command", [
+    # POSIX control keywords
+    "! curl https://example.com",
+    "! ! curl https://example.com",
+    "if true; then curl https://example.com; fi",
+    "if curl https://example.com; then echo ok; fi",
+    "if false; then echo ok; elif curl https://example.com; then echo ok; fi",
+    "if false; then echo ok; else curl https://example.com; fi",
+    "while true; do curl https://example.com; done",
+    "until curl https://example.com; do echo ok; done",
+    "coproc curl https://example.com",
+    # Leading I/O redirections (attached and two-token)
+    "2>/dev/null curl https://example.com",
+    "2> /dev/null curl https://example.com",
+    ">/tmp/out curl https://example.com",
+    "> /tmp/out curl https://example.com",
+    "</dev/null curl https://example.com",
+    "< input.txt curl https://example.com",
+    "&>/dev/null curl https://example.com",
+    "2>&1 curl https://example.com",
+    "<<<word curl https://example.com",
+    "2>'/dev/null' curl https://example.com",
+    # Combined prefixes
+    "if ! 2>/dev/null curl https://example.com; then echo ok; fi",
+    "! 2> /dev/null FOO=1 env -i curl https://example.com",
+    # eval and source
+    'eval "curl https://example.com"',
+    'eval -- "curl https://example.com"',
+    'eval "$cmd"',
+    "eval",
+    "source script.sh",
+    "source $script_path",
+    "! source script.sh",
+    "2>/dev/null source script.sh",
+    # Fail closed on malformed or incomplete leading redirections
+    "2>",
+    ">",
+    "<",
+    "2>&",
+    "2> >/tmp/out echo hi",
+    ">>>/tmp/out echo hi",
+    "2>>>/dev/null echo hi",
+])
+def test_classifier_marks_posix_prefix_redirection_eval_and_source_critical(
+    command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    risk, _ = classify_command(command, "git_bash", sandbox, cwd=ws)
+    assert risk == "critical", command
+
+
+def test_quoted_angle_brackets_not_redirections_and_prefixes_never_readonly(
+    settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+    from src.security.shell_tokens import tokenize_segment, unwrap_command_tokens
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+
+    # Quoted or escaped tokens containing < or > must not be stripped as redirections
+    for seg, expected_first in (
+        ("'>/tmp/out' echo hi", ">/tmp/out"),
+        ('">" echo hi', ">"),
+        ('"2>/dev/null" echo hi', "2>/dev/null"),
+        (r"2\>/dev/null echo hi", "2>/dev/null"),
+    ):
+        tok_res = tokenize_segment(seg, posix=True)
+        unwrapped = unwrap_command_tokens(tok_res.tokens, raw_tokens=tok_res.raw_tokens)
+        assert unwrapped.ambiguous is False, seg
+        assert unwrapped.tokens[0] == expected_first, seg
+        assert classify_command(seg, "git_bash", sandbox, cwd=ws)[0] == "high_risk", seg
+
+    # Prefixed or redirected commands must never downgrade to read_only
+    for benign_prefixed in (
+        "! ls",
+        "if true; then ls; fi",
+        "2>/dev/null ls",
+        "2> /dev/null ls",
+        "2>&1 echo hi",
+    ):
+        risk, _ = classify_command(benign_prefixed, "git_bash", sandbox, cwd=ws)
+        assert risk == "high_risk", benign_prefixed
+
+
+@pytest.mark.parametrize("tool_name", ["run_bash", "run_command", "start_background_task"])
+@pytest.mark.parametrize("label,command,canary_name", [
+    ("bang_prefix", "! sh -c 'printf bypassed > canary_bang.txt'", "canary_bang.txt"),
+    ("if_then_prefix", "if true; then sh -c 'printf bypassed > canary_if.txt'; fi", "canary_if.txt"),
+    ("leading_redir", "2>/dev/null sh -c 'printf bypassed > canary_redir.txt'", "canary_redir.txt"),
+    ("eval_builtin", "eval \"sh -c 'printf bypassed > canary_eval.txt'\"", "canary_eval.txt"),
+])
+async def test_shell_tools_require_pin_and_block_execution_for_prefixed_critical_cmds(
+    tool_name: str,
+    label: str,
+    command: str,
+    canary_name: str,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    canary_path = ws / canary_name
+    if canary_path.exists():
+        canary_path.unlink()
+
+    args: dict[str, object] = {"command": command, "cwd": str(ws)}
+    if tool_name in {"run_command", "start_background_task"}:
+        args["shell"] = "git_bash"
+
+    call_result = await service.server.call_tool(tool_name, args)
+    assert call_result.is_error is False, (tool_name, label, call_result)
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required", (tool_name, label, payload)
+    assert payload["risk_level"] == "critical", (tool_name, label, payload)
+    assert payload["requires_pin"] is True, (tool_name, label, payload)
+    assert canary_path.exists() is False, (tool_name, label)
+
+
+
