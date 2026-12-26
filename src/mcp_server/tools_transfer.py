@@ -80,6 +80,7 @@ def read_binary_file(
     path: str,
     chunk_index: int = 0,
     chunk_size: int = 524288,
+    include_base64: bool = False,
 ) -> list[Any] | dict[str, Any]:
     target = deps.sandbox.check_read(path)
     if not target.exists() or not target.is_file():
@@ -105,8 +106,7 @@ def read_binary_file(
                 deps.hash_cache.put_read_digest(target, sig, sha256)
         except OSError:
             pass
-        first_chunk = raw_bytes[:chunk_size]
-        meta = {
+        meta: dict[str, Any] = {
             "path": str(target),
             "mime_type": f"image/{IMAGE_FORMATS[suffix]}",
             "chunk_index": 0,
@@ -116,8 +116,9 @@ def read_binary_file(
             "is_last": total_chunks <= 1,
             "next_chunk_index": None if total_chunks <= 1 else 1,
             "sha256": sha256,
-            "base64": base64.b64encode(first_chunk).decode("ascii"),
         }
+        if include_base64:
+            meta["base64"] = base64.b64encode(raw_bytes[:chunk_size]).decode("ascii")
         return [
             Image(data=raw_bytes, format=IMAGE_FORMATS[suffix]),
             TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
@@ -384,12 +385,22 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_read_binary_file(path: str, chunk_index: int = 0, chunk_size: int = 524288) -> Any:
-        """读取图片同时返回原生 Image 与 Base64 JSON 文本兜底（支持 chunk_index 续传大图）；其他二进制返回 Base64 分片与整文件 sha256。"""
-        arguments = {"path": path, "chunk_index": chunk_index, "chunk_size": chunk_size}
+    async def tool_read_binary_file(
+        path: str,
+        chunk_index: int = 0,
+        chunk_size: int = 524288,
+        include_base64: bool = False,
+    ) -> Any:
+        """读取图片默认返回原生 Image 与元信息 JSON（非多模态客户端需传 include_base64=True 获取首片 Base64 文本兜底，并支持 chunk_index 续传大图）；其他二进制返回 Base64 分片与整文件 sha256。"""
+        arguments = {
+            "path": path,
+            "chunk_index": chunk_index,
+            "chunk_size": chunk_size,
+            "include_base64": include_base64,
+        }
         return await deps.guard.run(
             "read_binary_file", arguments, "read_only",
-            lambda: asyncio.to_thread(read_binary_file, deps, path, chunk_index, chunk_size),
+            lambda: asyncio.to_thread(read_binary_file, deps, path, chunk_index, chunk_size, include_base64),
         )
 
     def _binary_write_risk(path: str):
