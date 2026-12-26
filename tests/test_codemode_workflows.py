@@ -620,3 +620,296 @@ async def test_same_size_same_tick_concurrent_edit_is_rejected(
         bridge.journal.finish(rollback=True)
     assert target.read_text(encoding="utf-8") == "INITIAL"
 
+
+class _FakePipeWriter:
+    def __init__(self, on_drain=None) -> None:
+        self.chunks: list[bytes] = []
+        self.closed = False
+        self._on_drain = on_drain
+
+    def write(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        if self._on_drain is not None:
+            self._on_drain()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakePipeReader:
+    def __init__(self, payload: bytes = b"", gate: asyncio.Event | None = None) -> None:
+        self._payload = payload
+        self._pos = 0
+        self._gate = gate
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._gate is not None:
+            await self._gate.wait()
+        if self._pos >= len(self._payload):
+            return b""
+        if n < 0:
+            chunk = self._payload[self._pos :]
+            self._pos = len(self._payload)
+            return chunk
+        chunk = self._payload[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
+class _FakeCheckProcess:
+    def __init__(
+        self,
+        *,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        block_until_killed: bool = False,
+        on_drain=None,
+        events: list[str] | None = None,
+    ) -> None:
+        self.pid = 42424
+        self.returncode: int | None = None
+        self._done = asyncio.Event()
+        self._events = events if events is not None else []
+        if not block_until_killed:
+            self._done.set()
+        self.stdin = _FakePipeWriter(on_drain=on_drain)
+        self.stdout = _FakePipeReader(stdout, gate=self._done if block_until_killed else None)
+        self.stderr = _FakePipeReader(stderr, gate=self._done if block_until_killed else None)
+
+    def terminate_from_job(self) -> None:
+        if self.returncode is None:
+            self.returncode = -1
+        self._done.set()
+
+    def kill(self) -> None:
+        self._events.append("process.kill")
+        self.terminate_from_job()
+
+    async def wait(self) -> int:
+        await self._done.wait()
+        if self.returncode is None:
+            self.returncode = 0
+        self._events.append("process.wait")
+        return self.returncode
+
+
+@pytest.mark.parametrize("check_name", ["ruff", "mypy"])
+async def test_run_check_offloads_filesystem_work_and_cleanup_to_worker_threads(
+    mcp: McpEnv, monkeypatch, check_name: str,
+) -> None:
+    import tempfile
+    import threading
+    from pathlib import Path
+
+    from src.codemode import checks
+
+    lease = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=(check_name,))
+    (mcp.workspace / "sample.py").write_text("x = 1\n", encoding="utf-8")
+
+    loop_thread = threading.get_ident()
+    thread_ids: dict[str, int] = {}
+    events: list[str] = []
+    staged_snapshot: list[str] = []
+    created_paths: list[Path] = []
+
+    real_checked_targets = checks._checked_targets
+    real_snapshot = checks._snapshot
+    real_stage_sources = checks._stage_sources
+    real_temp_dir = tempfile.TemporaryDirectory
+    active_proc: list[_FakeCheckProcess] = []
+
+    def fake_toolchain(root: Path, name: str) -> tuple[Path, Path]:
+        thread_ids["toolchain"] = threading.get_ident()
+        return Path(sys.executable), Path(sys.executable)
+
+    def wrapped_checked_targets(deps, root, targets):
+        thread_ids["checked_targets"] = threading.get_ident()
+        return real_checked_targets(deps, root, targets)
+
+    def wrapped_snapshot(deps, root, paths):
+        thread_ids["snapshot"] = threading.get_ident()
+        return real_snapshot(deps, root, paths)
+
+    def wrapped_stage_sources(tmp: Path, name: str, sources: dict[str, tuple[str, bytes]]) -> None:
+        thread_ids["stage_sources"] = threading.get_ident()
+        real_stage_sources(tmp, name, sources)
+
+    class TrackingTempDir:
+        def __init__(self, *args, **kwargs) -> None:
+            thread_ids["scratch_create"] = threading.get_ident()
+            self._inner = real_temp_dir(*args, **kwargs)
+            self.name = self._inner.name
+            created_paths.append(Path(self.name))
+
+        def cleanup(self) -> None:
+            thread_ids["scratch_cleanup"] = threading.get_ident()
+            events.append("scratch.cleanup")
+            self._inner.cleanup()
+
+    class FakeJobObject:
+        def __init__(self, **kwargs) -> None:
+            self.is_active = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            self.close()
+
+        def assign_pid(self, pid: int) -> None:
+            events.append("job.assign_pid")
+
+        def close(self) -> None:
+            if "job.close" not in events:
+                events.append("job.close")
+            if active_proc:
+                active_proc[0].terminate_from_job()
+
+    async def fake_spawn(*cmd, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        assert not list(cwd.iterdir())
+        events.append("spawn")
+
+        def capture_staged() -> None:
+            staged_snapshot.extend(sorted(p.name for p in cwd.iterdir()))
+
+        proc = _FakeCheckProcess(stdout=b"ok\n", on_drain=capture_staged, events=events)
+        active_proc.append(proc)
+        return proc
+
+    def fake_close_transport(proc) -> None:
+        events.append("close_transport")
+
+    monkeypatch.setattr(checks, "_toolchain", fake_toolchain)
+    monkeypatch.setattr(checks, "_checked_targets", wrapped_checked_targets)
+    monkeypatch.setattr(checks, "_snapshot", wrapped_snapshot)
+    monkeypatch.setattr(checks, "_stage_sources", wrapped_stage_sources)
+    monkeypatch.setattr(checks.tempfile, "TemporaryDirectory", TrackingTempDir)
+    monkeypatch.setattr(checks, "WindowsJobObject", FakeJobObject)
+    monkeypatch.setattr(checks.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(checks, "close_subprocess_transport", fake_close_transport)
+
+    result = await checks.run_check(
+        mcp.deps, mcp.workspace, check_name, ["sample.py"], lease_id=lease.lease_id, client="pytest-client",
+    )
+    assert result["exit_code"] == 0 and result["timed_out"] is False
+    assert result["stdout"] == "ok\n"
+    expected_staged = ["check.ini", "source_000.py"] if check_name == "mypy" else ["source_000.py"]
+    assert staged_snapshot == expected_staged
+    assert len(created_paths) == 1 and not created_paths[0].exists()
+    assert set(thread_ids) == {
+        "toolchain", "checked_targets", "snapshot", "scratch_create", "stage_sources", "scratch_cleanup",
+    }
+    assert all(tid != loop_thread for tid in thread_ids.values())
+    assert events.index("job.close") < events.index("scratch.cleanup")
+    assert events.index("process.wait") < events.index("scratch.cleanup")
+    assert events.index("close_transport") < events.index("scratch.cleanup")
+
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "cancel_wait", "cancel_cleanup", "job_attach"])
+async def test_run_check_cleans_up_scratch_on_timeout_cancellation_and_attach_failure(
+    mcp: McpEnv, monkeypatch, failure_mode: str,
+) -> None:
+    import tempfile
+    from pathlib import Path
+
+    from src.codemode import checks
+
+    lease = _lease(mcp, caps=("workspace_script", "dev_commands"), prefixes=("ruff",))
+    (mcp.workspace / "sample.py").write_text("x = 1\n", encoding="utf-8")
+
+    real_temp_dir = tempfile.TemporaryDirectory
+    real_to_thread = asyncio.to_thread
+    created_paths: list[Path] = []
+    events: list[str] = []
+    active_proc: list[_FakeCheckProcess] = []
+    spawned = asyncio.Event()
+
+    class TrackingTempDir:
+        def __init__(self, *args, **kwargs) -> None:
+            self._inner = real_temp_dir(*args, **kwargs)
+            self.name = self._inner.name
+            created_paths.append(Path(self.name))
+
+        def cleanup(self) -> None:
+            events.append("scratch.cleanup")
+            self._inner.cleanup()
+
+    class FakeJobObject:
+        def __init__(self, **kwargs) -> None:
+            self.is_active = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            self.close()
+
+        def assign_pid(self, pid: int) -> None:
+            if failure_mode == "job_attach":
+                raise OSError("simulated job attach failure")
+
+        def close(self) -> None:
+            if "job.close" not in events:
+                events.append("job.close")
+            if active_proc:
+                active_proc[0].terminate_from_job()
+
+    async def fake_spawn(*cmd, **kwargs):
+        proc = _FakeCheckProcess(
+            block_until_killed=failure_mode in ("timeout", "cancel_wait"),
+            events=events,
+        )
+        active_proc.append(proc)
+        spawned.set()
+        return proc
+
+    async def wrapped_to_thread(func, *args, **kwargs):
+        if failure_mode == "cancel_cleanup" and getattr(func, "__name__", "") == "cleanup":
+            raise asyncio.CancelledError()
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(checks, "_toolchain", lambda root, name: (Path(sys.executable), Path(sys.executable)))
+    monkeypatch.setattr(checks.tempfile, "TemporaryDirectory", TrackingTempDir)
+    monkeypatch.setattr(checks, "WindowsJobObject", FakeJobObject)
+    monkeypatch.setattr(checks.asyncio, "create_subprocess_exec", fake_spawn)
+    monkeypatch.setattr(checks, "close_subprocess_transport", lambda proc: events.append("close_transport"))
+    if failure_mode == "timeout":
+        monkeypatch.setattr(checks, "CHECK_TIMEOUT", 0.05)
+    if failure_mode == "cancel_cleanup":
+        monkeypatch.setattr(checks.asyncio, "to_thread", wrapped_to_thread)
+
+    if failure_mode == "timeout":
+        result = await checks.run_check(
+            mcp.deps, mcp.workspace, "ruff", ["sample.py"], lease_id=lease.lease_id, client="pytest-client",
+        )
+        assert result == {"exit_code": None, "timed_out": True, "stdout": "", "stderr": "", "truncated": True}
+    elif failure_mode == "job_attach":
+        with pytest.raises(OSError, match="simulated job attach failure"):
+            await checks.run_check(
+                mcp.deps, mcp.workspace, "ruff", ["sample.py"], lease_id=lease.lease_id, client="pytest-client",
+            )
+    elif failure_mode == "cancel_wait":
+        task = asyncio.create_task(
+            checks.run_check(
+                mcp.deps, mcp.workspace, "ruff", ["sample.py"], lease_id=lease.lease_id, client="pytest-client",
+            )
+        )
+        await spawned.wait()
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await checks.run_check(
+                mcp.deps, mcp.workspace, "ruff", ["sample.py"], lease_id=lease.lease_id, client="pytest-client",
+            )
+
+    assert len(created_paths) == 1 and not created_paths[0].exists()
+    assert events.index("job.close") < events.index("scratch.cleanup")
+    assert events.index("close_transport") < events.index("scratch.cleanup")
+
+

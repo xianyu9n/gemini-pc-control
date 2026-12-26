@@ -127,17 +127,42 @@ def _snapshot(deps: ToolDeps, root: Path, paths: list[str]) -> dict[str, tuple[s
     return copied
 
 
+def _prepare_check(
+    deps: ToolDeps, root: Path, name: str, targets: Any,
+) -> tuple[Path, Path, dict[str, tuple[str, bytes]]]:
+    python, install = _toolchain(root, name)
+    paths = _checked_targets(deps, root, targets)
+    sources = _snapshot(deps, root, paths)
+    return python, install, sources
+
+
+def _create_scratch_dir(root: Path) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+    scratch_dir = tempfile.TemporaryDirectory(prefix="cm-check-")
+    try:
+        tmp = Path(scratch_dir.name).resolve(strict=True)
+        if is_within(tmp, root):
+            raise PermissionError("static checks require a separate temporary directory")
+    except BaseException:
+        scratch_dir.cleanup()
+        raise
+    return scratch_dir, tmp
+
+
+def _stage_sources(tmp: Path, name: str, sources: dict[str, tuple[str, bytes]]) -> None:
+    for file, (_, raw) in sources.items():
+        with (tmp / file).open("xb") as handle:
+            handle.write(raw)
+    if name == "mypy":
+        (tmp / "check.ini").write_text("[mypy]\nplugins =\n", encoding="utf-8")
+
+
 async def run_check(
     deps: ToolDeps, root: Path, name: Any, targets: Any, *, lease_id: str | None, client: str | None,
 ) -> dict[str, Any]:
     _authorize(deps, root, name, lease_id, client)
-    python, install = _toolchain(root, name)
-    paths = _checked_targets(deps, root, targets)
-    sources = await asyncio.to_thread(_snapshot, deps, root, paths)
-    with tempfile.TemporaryDirectory(prefix="cm-check-") as scratch:
-        tmp = Path(scratch).resolve(strict=True)
-        if is_within(tmp, root):
-            raise PermissionError("static checks require a separate temporary directory")
+    python, install, sources = await asyncio.to_thread(_prepare_check, deps, root, name, targets)
+    scratch_dir, tmp = await asyncio.to_thread(_create_scratch_dir, root)
+    try:
         with WindowsJobObject(memory_limit_bytes=768 << 20, active_process_limit=2 if name == "ruff" else 1) as job:
             if not job.is_active:
                 raise PermissionError("static checks require a Windows Job Object")
@@ -152,11 +177,7 @@ async def run_check(
                 job.assign_pid(process.pid)
                 if process.stdin is None or process.returncode is not None:
                     raise PermissionError("static check gate unavailable")
-                for file, (_, raw) in sources.items():
-                    with (tmp / file).open("xb") as handle:
-                        handle.write(raw)
-                if name == "mypy":
-                    (tmp / "check.ini").write_text("[mypy]\nplugins =\n", encoding="utf-8")
+                await asyncio.to_thread(_stage_sources, tmp, name, sources)
                 _authorize(deps, root, name, lease_id, client)
                 request = json.dumps([name, str(install), list(sources)], ensure_ascii=True)
                 process.stdin.write((request + "\n").encode("ascii"))
@@ -189,3 +210,12 @@ async def run_check(
                         process.kill()
                 finally:
                     close_subprocess_transport(process)
+    finally:
+        try:
+            await asyncio.to_thread(scratch_dir.cleanup)
+        except asyncio.CancelledError:
+            try:
+                scratch_dir.cleanup()
+            except FileNotFoundError:
+                pass
+            raise
