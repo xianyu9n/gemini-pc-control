@@ -1162,7 +1162,6 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
         pid = 12345
 
         def __init__(self, stdout: bytes, returncode: int = 0) -> None:
-            self._stdout = stdout
             self.returncode = returncode
             self.stdout = asyncio.StreamReader()
             self.stdout.feed_data(stdout)
@@ -1170,9 +1169,6 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
             self.stderr = asyncio.StreamReader()
             self.stderr.feed_eof()
             self._transport = _FakeTransport()
-
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return self._stdout, b""
 
         async def wait(self) -> int:
             return self.returncode
@@ -1640,16 +1636,27 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
             return self.returncode
 
     class _EmptyConfigProc:
+        pid = 11111
         returncode = 1
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"", b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
 
     nz_proc = _NonZeroProc()
+    cfg_procs: list[_EmptyConfigProc] = []
 
     async def _spawn_nz(*cmd: str, **_kwargs: Any) -> Any:
         if cmd[:3] == ("git", "--no-pager", "config"):
-            return _EmptyConfigProc()
+            proc = _EmptyConfigProc()
+            cfg_procs.append(proc)
+            return proc
         return nz_proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_nz)
@@ -1661,10 +1668,14 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
     assert truncated is True
     assert nz_proc.waited is True
     assert nz_proc._transport.closed is True
-    assert len(jobs) == 1
-    assert jobs[0].pid == 22222
+    assert cfg_procs[0]._transport.closed is True
+    assert len(jobs) == 2
+    assert jobs[0].pid == 11111
     assert jobs[0].terminated == []
     assert jobs[0].closed is True
+    assert jobs[1].pid == 22222
+    assert jobs[1].terminated == []
+    assert jobs[1].closed is True
 
     # 2. Timeout must terminate process tree, raise TimeoutError, and close transport in finally.
     terminated: list[Any] = []
@@ -1686,7 +1697,9 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
 
     async def _spawn_hang(*cmd: str, **_kwargs: Any) -> Any:
         if cmd[:3] == ("git", "--no-pager", "config"):
-            return _EmptyConfigProc()
+            proc = _EmptyConfigProc()
+            cfg_procs.append(proc)
+            return proc
         return hang_proc
 
     async def _fake_terminate(proc: Any) -> None:
@@ -1701,10 +1714,14 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
 
     assert terminated == [hang_proc]
     assert hang_proc._transport.closed is True
-    assert len(jobs) == 2
-    assert jobs[1].pid == 33333
-    assert jobs[1].terminated == [1]
-    assert jobs[1].closed is True
+    assert cfg_procs[1]._transport.closed is True
+    assert len(jobs) == 4
+    assert jobs[2].pid == 11111
+    assert jobs[2].terminated == []
+    assert jobs[2].closed is True
+    assert jobs[3].pid == 33333
+    assert jobs[3].terminated == [1]
+    assert jobs[3].closed is True
 
 
 async def test_op_git_status_truncation_drops_partial_trailing_line(
@@ -1736,10 +1753,18 @@ async def test_op_git_status_truncation_drops_partial_trailing_line(
             return self.returncode
 
     class _EmptyConfigProc:
+        pid = 44443
         returncode = 1
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"", b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
 
     async def _spawn_status(*cmd: str, **_kwargs: Any) -> Any:
         if cmd[:3] == ("git", "--no-pager", "config"):
@@ -1761,6 +1786,114 @@ async def test_op_git_status_truncation_drops_partial_trailing_line(
         {"status": " M", "path": "beta.py"},
     ]
     assert "gam" not in result["raw"]
+
+
+async def test_git_readonly_config_overrides_bounded_read_truncation_and_timeout_cleanup(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeJob:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated: list[int] = []
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated.append(exit_code)
+
+        def close(self) -> None:
+            self.closed = True
+
+    jobs: list[_FakeJob] = []
+
+    def _fake_attach_job(pid: int) -> _FakeJob:
+        job = _FakeJob(pid)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", _fake_attach_job)
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    # 1. Truncated git config output must fail closed rather than partially neutralizing filters.
+    class _OverCapConfigProc:
+        pid = 55551
+        returncode = 0
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"filter.a.clean\n" * 64)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    overcap_proc = _OverCapConfigProc()
+
+    async def _spawn_overcap(*_cmd: str, **_kwargs: Any) -> _OverCapConfigProc:
+        return overcap_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_overcap)
+    monkeypatch.setattr(bridge_mod, "MAX_GIT_CONFIG_BYTES", 32)
+
+    with pytest.raises(RuntimeError, match="git config 枚举输出过长"):
+        await bridge._git_readonly_config_overrides({})
+
+    assert overcap_proc._transport.closed is True
+    assert len(jobs) == 1
+    assert jobs[0].pid == 55551
+    assert jobs[0].terminated == []
+    assert jobs[0].closed is True
+
+    # 2. Timeout during git config enumeration must terminate job + process tree and close transport.
+    terminated: list[Any] = []
+
+    class _HangingConfigProc:
+        pid = 55552
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            await asyncio.sleep(60)
+            return 0
+
+    hang_proc = _HangingConfigProc()
+
+    async def _spawn_hang(*_cmd: str, **_kwargs: Any) -> _HangingConfigProc:
+        return hang_proc
+
+    async def _fake_terminate(proc: Any) -> None:
+        terminated.append(proc)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_hang)
+    monkeypatch.setattr(bridge_mod, "terminate_process_tree", _fake_terminate)
+    monkeypatch.setattr(bridge_mod, "DEFAULT_GIT_TIMEOUT_SEC", 0.05)
+
+    with pytest.raises(TimeoutError, match="git config 枚举超时"):
+        await bridge._git_readonly_config_overrides({})
+
+    assert terminated == [hang_proc]
+    assert hang_proc._transport.closed is True
+    assert len(jobs) == 2
+    assert jobs[1].pid == 55552
+    assert jobs[1].terminated == [1]
+    assert jobs[1].closed is True
 
 
 

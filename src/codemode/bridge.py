@@ -77,6 +77,7 @@ DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
 MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
 MAX_GIT_STATUS_BYTES = 512 * 1024
+MAX_GIT_CONFIG_BYTES = 256 * 1024
 MAX_GIT_STDERR_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1_000_000
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -770,16 +771,17 @@ class WorkspaceBridge:
                     continue
         return matches
 
-    async def _git_readonly_config_overrides(self, env: dict[str, str]) -> list[str]:
-        """Enumerate local/included filter.* and diff.* keys and build -c neutralization flags."""
+    async def _run_bounded_git_proc(
+        self,
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        max_stdout_bytes: int,
+        max_stderr_bytes: int,
+        timeout_message: str,
+    ) -> tuple[int, bytes, bool, bytes, bool]:
         proc = await asyncio.create_subprocess_exec(
-            "git",
-            "--no-pager",
-            "config",
-            "--includes",
-            "--name-only",
-            "--get-regexp",
-            r"^(filter|diff)\.",
+            *argv,
             cwd=str(self.workspace_root),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
@@ -787,20 +789,58 @@ class WorkspaceBridge:
             env=env,
             **hidden_subprocess_kwargs(),
         )
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SEC)
-        except asyncio.TimeoutError:
-            await terminate_process_tree(proc)
-            raise TimeoutError("git config 枚举超时") from None
-        finally:
-            close_subprocess_transport(proc)
+        job = attach_cleanup_job(proc.pid)
 
-        rc = proc.returncode or 0
+        async def _collect() -> tuple[bytes, bool, bytes, bool]:
+            (out_b, out_t), (err_b, err_t) = await asyncio.gather(
+                read_stream_head_bounded(proc.stdout, max_stdout_bytes),
+                read_stream_head_bounded(proc.stderr, max_stderr_bytes),
+            )
+            await proc.wait()
+            return out_b, out_t, err_b, err_t
+
+        try:
+            stdout_b, stdout_truncated, stderr_b, stderr_truncated = await asyncio.wait_for(
+                _collect(),
+                timeout=DEFAULT_GIT_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            if job is not None:
+                job.terminate(1)
+                job.close()
+                job = None
+            await terminate_process_tree(proc)
+            raise TimeoutError(timeout_message) from None
+        finally:
+            if job is not None:
+                job.close()
+            close_subprocess_transport(proc)
+        return proc.returncode or 0, stdout_b, stdout_truncated, stderr_b, stderr_truncated
+
+    async def _git_readonly_config_overrides(self, env: dict[str, str]) -> list[str]:
+        """Enumerate local/included filter.* and diff.* keys and build -c neutralization flags."""
+        rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
+            [
+                "git",
+                "--no-pager",
+                "config",
+                "--includes",
+                "--name-only",
+                "--get-regexp",
+                r"^(filter|diff)\.",
+            ],
+            env=env,
+            max_stdout_bytes=MAX_GIT_CONFIG_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+            timeout_message="git config 枚举超时",
+        )
         if rc == 1:
             return []
         if rc != 0:
-            err = decode_console(stderr_b).strip()
+            err = decode_console(stderr_b, truncated=stderr_truncated).strip()
             raise RuntimeError(err or f"git config 枚举失败 (exit={rc})")
+        if stdout_truncated:
+            raise RuntimeError("git config 枚举输出过长，无法安全禁用全部 filter/diff 配置")
 
         overrides: list[str] = []
         seen_keys: set[str] = set()
@@ -862,60 +902,34 @@ class WorkspaceBridge:
         env["GIT_CONFIG_GLOBAL"] = os.devnull
         env["GIT_TERMINAL_PROMPT"] = "0"
         dynamic_overrides = await self._git_readonly_config_overrides(env)
-        proc = await asyncio.create_subprocess_exec(
-            "git",
-            "--no-pager",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "diff.external=",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.sshCommand=",
-            "-c",
-            f"core.hooksPath={os.devnull}",
-            "-c",
-            f"core.attributesFile={os.devnull}",
-            "-c",
-            "protocol.ext.allow=never",
-            *dynamic_overrides,
-            *args,
-            cwd=str(self.workspace_root),
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
+            [
+                "git",
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "diff.external=",
+                "-c",
+                "core.pager=cat",
+                "-c",
+                "core.sshCommand=",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                f"core.attributesFile={os.devnull}",
+                "-c",
+                "protocol.ext.allow=never",
+                *dynamic_overrides,
+                *args,
+            ],
             env=env,
-            **hidden_subprocess_kwargs(),
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+            timeout_message="git 只读命令执行超时",
         )
-        job = attach_cleanup_job(proc.pid)
-
-        async def _collect() -> tuple[bytes, bool, bytes, bool]:
-            (out_b, out_t), (err_b, err_t) = await asyncio.gather(
-                read_stream_head_bounded(proc.stdout, max_stdout_bytes),
-                read_stream_head_bounded(proc.stderr, max_stderr_bytes),
-            )
-            await proc.wait()
-            return out_b, out_t, err_b, err_t
-
-        try:
-            stdout_b, stdout_truncated, stderr_b, stderr_truncated = await asyncio.wait_for(
-                _collect(),
-                timeout=DEFAULT_GIT_TIMEOUT_SEC,
-            )
-        except asyncio.TimeoutError:
-            if job is not None:
-                job.terminate(1)
-                job.close()
-                job = None
-            await terminate_process_tree(proc)
-            raise TimeoutError("git 只读命令执行超时") from None
-        finally:
-            if job is not None:
-                job.close()
-            close_subprocess_transport(proc)
         return (
-            proc.returncode or 0,
+            rc,
             decode_console(stdout_b, truncated=stdout_truncated),
             decode_console(stderr_b, truncated=stderr_truncated),
             stdout_truncated,
