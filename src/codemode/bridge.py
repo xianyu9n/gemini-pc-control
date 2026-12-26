@@ -538,10 +538,12 @@ class WorkspaceBridge:
         max_results = max(1, min(int(params.get("max_results", 500)), 1000))
 
         matches: list[str] = []
-        queue: deque[Path] = deque([root])
+        root_rel = _normalize_rel(root, self.workspace_root)
+        ws_root_prefix = "" if root_rel == "." else f"{root_rel}/"
+        queue: deque[tuple[Path, str, str]] = deque([(root, "", ws_root_prefix)])
         scanned = 0
         while queue and len(matches) < max_results and scanned < MAX_SEARCH_FILES:
-            current = queue.popleft()
+            current, root_prefix, ws_prefix = queue.popleft()
             try:
                 with os.scandir(current) as it:
                     items = sorted(it, key=lambda entry: entry.name.lower())
@@ -551,19 +553,28 @@ class WorkspaceBridge:
                 if len(matches) >= max_results or scanned >= MAX_SEARCH_FILES:
                     break
                 try:
-                    st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                    if item.is_symlink():
                         continue
-                    is_dir = stat_mod.S_ISDIR(st.st_mode)
-                    if is_dir:
-                        if item.name not in SKIP_DIRS:
-                            queue.append(Path(item.path))
-                        continue
-                    scanned += 1
-                    rel = os.path.relpath(item.path, root).replace(os.sep, "/")
-                    if _matches_glob(rel, pattern, normalized=True):
-                        ws_rel = os.path.relpath(item.path, self.workspace_root).replace(os.sep, "/")
-                        matches.append(ws_rel)
+                    if item.is_dir(follow_symlinks=False):
+                        if item.name in SKIP_DIRS:
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
+                            continue
+                        queue.append((Path(item.path), f"{root_prefix}{item.name}/", f"{ws_prefix}{item.name}/"))
+                    else:
+                        scanned += 1
+                        rel = f"{root_prefix}{item.name}"
+                        if not _matches_glob(rel, pattern, normalized=True):
+                            continue
+                        st = item.stat(follow_symlinks=False)
+                        if (
+                            _is_reparse_or_symlink(item.path, st=st)
+                            or self.deps.sandbox.is_protected_resolved(item.path)
+                            or stat_mod.S_ISDIR(st.st_mode)
+                        ):
+                            continue
+                        matches.append(f"{ws_prefix}{item.name}")
                 except OSError:
                     continue
         return matches

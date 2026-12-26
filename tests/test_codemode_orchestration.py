@@ -94,6 +94,103 @@ ws.emit("alpha_head", snippet)
     assert audits[0]["detail"]["ops_count"]["read"] == 4
 
 
+def test_op_glob_output_parity_root_and_nested_zero_relpath(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    ws = mcp.workspace
+    (ws / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "root.txt").write_text("ignore\n", encoding="utf-8")
+
+    pkg = ws / "pkg"
+    pkg.mkdir()
+    (pkg / "alpha.py").write_text("a = 1\n", encoding="utf-8")
+    (pkg / "notes.md").write_text("# notes\n", encoding="utf-8")
+
+    sub = pkg / "sub"
+    sub.mkdir()
+    (sub / "beta.py").write_text("b = 2\n", encoding="utf-8")
+    (sub / "data.json").write_text("{}\n", encoding="utf-8")
+
+    pycache = pkg / "__pycache__"
+    pycache.mkdir()
+    (pycache / "cached.py").write_text("c = 3\n", encoding="utf-8")
+
+    other = ws / "other"
+    other.mkdir()
+    (other / "gamma.py").write_text("g = 4\n", encoding="utf-8")
+
+    bridge = WorkspaceBridge(mcp.deps, ws, access_mode="read_only")
+
+    counts = {"stat": 0, "relpath": 0}
+    orig_scandir = os.scandir
+    orig_relpath = os.path.relpath
+
+    class _EntryProxy:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            counts["stat"] += 1
+            return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    class _ScandirProxy:
+        def __init__(self, path: os.PathLike[str] | str) -> None:
+            self._cm = orig_scandir(path)
+
+        def __enter__(self) -> list[_EntryProxy]:
+            return [_EntryProxy(e) for e in self._cm.__enter__()]
+
+        def __exit__(self, *args: object) -> None:
+            self._cm.__exit__(*args)
+
+    def spy_relpath(*args: object, **kwargs: object) -> str:
+        counts["relpath"] += 1
+        return orig_relpath(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _ScandirProxy)
+    monkeypatch.setattr(os.path, "relpath", spy_relpath)
+
+    # root="." returns POSIX paths relative to workspace root in BFS + case-insensitive order
+    root_matches = bridge._op_glob({"pattern": "**/*.py", "root": "."})
+    assert root_matches == ["root.py", "other/gamma.py", "pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 3 non-skipped dirs (other, pkg, pkg/sub) + 4 matching .py files = 7 stat() calls
+    assert counts["stat"] == 7
+
+    # Nested root="pkg" matches against root_prefix while returning workspace-relative paths
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    pkg_matches = bridge._op_glob({"pattern": "**/*.py", "root": "pkg"})
+    assert pkg_matches == ["pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 1 non-skipped dir (pkg/sub) + 2 matching .py files = 3 stat() calls
+    assert counts["stat"] == 3
+
+    # Relative pattern under nested root="pkg" matches against root_prefix ("sub/*.py"), not "pkg/sub/*.py"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    sub_matches = bridge._op_glob({"pattern": "sub/*.py", "root": "pkg"})
+    assert sub_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 2  # 1 dir (pkg/sub) + 1 matching file (pkg/sub/beta.py)
+
+    # Deeper nested root="pkg/sub"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    deep_matches = bridge._op_glob({"pattern": "*.py", "root": "pkg/sub"})
+    assert deep_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 1
+
+
 async def test_git_status_and_git_diff_readonly(mcp: McpEnv) -> None:  # noqa: F811
     subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
