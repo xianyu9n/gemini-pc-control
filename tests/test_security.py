@@ -2510,5 +2510,85 @@ def test_per_line_deadline_honored_in_search_and_grep(
     assert res_grep == []
 
 
+# ---------------------------------------------------------------------------
+# Hardened command_guard lexical checks & wrapper extraction regression tests
+# ---------------------------------------------------------------------------
+def _encode_pwsh_utf16le(command: str) -> str:
+    import base64
+
+    return base64.b64encode(command.encode("utf-16le")).decode("ascii")
+
+
+@pytest.mark.parametrize("command,shell", [
+    # All 12 verified destructive bypass variants
+    ("rm -rf //", "git_bash"),
+    ("rm -rf /.", "git_bash"),
+    ("rm -rf ~/*", "git_bash"),
+    (r"rm -rf C:\.", "git_bash"),
+    ("format /Q C:", "pwsh"),
+    (r"reg delete HKEY_LOCAL_MACHINE\Software\Test /f", "pwsh"),
+    (r"reg delete \\localhost\HKLM\Software\Test /f", "pwsh"),
+    (r"Remove-Item C:\ -Recurse", "pwsh"),
+    (r"Remove-Item C:\ -Recurse:$true -Force:$true", "pwsh"),
+    ("pwsh -com 'rm -rf /'", "pwsh"),
+    (f"pwsh -ec {_encode_pwsh_utf16le('rm -rf /')}", "pwsh"),
+    ('cmd /r "rm -rf /"', "pwsh"),
+    # Additional normalized root, home, flag, and wrapper variants
+    ("rm -rf /./*", "git_bash"),
+    ("rm -rf /..", "git_bash"),
+    ("rm -rf /tmp/..", "git_bash"),
+    ("rm -rf /c/.", "git_bash"),
+    ("rm -rf C:/./", "git_bash"),
+    ("rm -rf $HOME/*", "git_bash"),
+    ("rm -rf ${HOME}/*", "git_bash"),
+    (r"rm -rf %USERPROFILE%\*", "pwsh"),
+    (r"rm -rf $env:USERPROFILE\*", "pwsh"),
+    ("format /FS:NTFS /Q D:", "pwsh"),
+    (r"reg delete HKEY_CURRENT_USER\Software\Test /f", "pwsh"),
+    (r"reg delete \\127.0.0.1\HKEY_LOCAL_MACHINE\Software\Test /f", "pwsh"),
+    (r"ri C:\ -rec:true", "pwsh"),
+    (r"Remove-Item C:\ -r:1", "pwsh"),
+    ("pwsh -co 'rm -rf /'", "pwsh"),
+    ("powershell -comm 'rm -rf /'", "pwsh"),
+    (f"pwsh -e {_encode_pwsh_utf16le('rm -rf /')}", "pwsh"),
+    (f"pwsh -enc {_encode_pwsh_utf16le('rm -rf /')}", "pwsh"),
+    (f"powershell -EncodedCommand {_encode_pwsh_utf16le('rm -rf /')}", "git_bash"),
+    ('cmd /t:0a /r "rm -rf /"', "pwsh"),
+    ("cmd /q /t:1f /r format /Q C:", "pwsh"),
+    # Undecodable or missing -EncodedCommand payloads fail closed
+    ("pwsh -ec !!!not-base64!!!", "pwsh"),
+    ("pwsh -enc YWJj", "pwsh"),
+    ("pwsh -EncodedCommand", "pwsh"),
+])
+def test_command_guard_and_classifier_block_hardened_variants(
+    command: str,
+    shell: str,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+
+    with pytest.raises(SecurityError):
+        check_command(command, shell=shell)
+    with pytest.raises(SecurityError):
+        classify_command(command, shell, sandbox, cwd=ws)
+
+
+@pytest.mark.parametrize("command,shell", [
+    ("rm -rf /tmp/sub/..", "git_bash"),
+    ("rm -rf /tmp/build-cache", "git_bash"),
+    ("Remove-Item -Recurse ./build", "pwsh"),
+    (r"Remove-Item C:\ -Recurse:$false", "pwsh"),
+    (r"Remove-Item C:\ -Recurse:false -Force:$false", "pwsh"),
+    (f"pwsh -ec {_encode_pwsh_utf16le('Get-Date')}", "pwsh"),
+])
+def test_command_guard_allows_non_root_and_false_switch_variants(command: str, shell: str) -> None:
+    check_command(command, shell=shell)
+
+
+
 
 
