@@ -2599,6 +2599,28 @@ async def test_shutdown_paths_close_audit_log(
     assert captured_audit[0]._handle is None
 
 
+def test_benchmark_fixture_closes_audit_log_on_exit() -> None:
+    from benchmarks._perf import fixture
+
+    captured: list[AuditLog] = []
+    with fixture() as (_ws, deps):
+        deps.audit.record("bench_fixture_normal", ok=True)
+        captured.append(deps.audit)
+    assert captured[0]._closed is True
+    assert captured[0]._handle is None
+    assert not captured[0]._writer_thread.is_alive()
+
+    captured_err: list[AuditLog] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        with fixture() as (_ws, deps):
+            deps.audit.record("bench_fixture_error", ok=True)
+            captured_err.append(deps.audit)
+            raise RuntimeError("boom")
+    assert captured_err[0]._closed is True
+    assert captured_err[0]._handle is None
+    assert not captured_err[0]._writer_thread.is_alive()
+
+
 
 
 
