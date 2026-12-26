@@ -92,6 +92,10 @@ _FIND_FORBIDDEN_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
     "-fls", "-fprint", "-fprint0", "-fprintf", "-follow",
 })
+_FIND_CRITICAL_FLAGS = frozenset({
+    "-exec", "-execdir", "-ok", "-okdir", "-delete",
+    "-fls", "-fprint", "-fprint0", "-fprintf",
+})
 _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS = frozenset({"-L", "-H"})
 
 _RG_FORBIDDEN_PREFIXES = ("--pre", "-f", "--file", "--ignore-file", "--follow")
@@ -147,6 +151,9 @@ _CRITICAL_PWSH_CMDS = frozenset({
     "invoke-expression", "iex", "remove-itemproperty", "set-itemproperty",
     "new-scheduledtask", "register-scheduledtask", "unregister-scheduledtask",
     "start-process", "saps", "start",
+    "invoke-command", "icm", "start-job", "sajb", "start-threadjob",
+    "new-object", "add-type", "register-objectevent",
+    "invoke-wmimethod", "invoke-cimmethod",
 })
 
 
@@ -560,6 +567,10 @@ def _split_critical_segments(command: str, *, is_pwsh: bool) -> list[str] | None
                 buf.append(ch)
                 i += 1
                 continue
+            if ch == "{" and i + 1 < n and command[i + 1] == "}":
+                buf.append("{}")
+                i += 2
+                continue
             if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
                 seg = "".join(buf).strip()
                 if seg:
@@ -891,6 +902,38 @@ def _is_safe_tmp_delete(cmd: str, rest: list[str], sandbox: Sandbox, *, cwd: Pat
 
 _PWSH_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PYTHON_CMD_RE = re.compile(r"^(?:python(?:3(?:\.\d+)?)?|py)$")
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_CRITICAL_PYTHON_MODULES = frozenset({
+    "ensurepip",
+    "easy_install",
+    "http.server",
+    "smtpd",
+    "xmlrpc.server",
+    "webbrowser",
+    "ftplib",
+    "telnetlib",
+})
+_GIT_CRITICAL_LONG_FLAGS = (
+    "--config-env",
+    "--exec-path",
+    "--upload-pack",
+    "--receive-pack",
+    "--ext-diff",
+)
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--list-cmds",
+})
+_AWK_CMDS = frozenset({"awk", "gawk", "mawk", "nawk"})
+_AWK_VALUE_FLAGS = frozenset({
+    "-F", "-v", "-i", "-l", "-W",
+    "--field-separator", "--assign", "--include", "--load",
+})
+_AWK_SCRIPT_FILE_FLAGS = frozenset({"-f", "-E", "--file", "--exec"})
+_AWK_INLINE_FLAGS = frozenset({"-e", "--source"})
 _PIP_GLOBAL_VALUE_FLAGS = frozenset({
     "--python", "--log", "--proxy", "--retries", "--timeout",
     "--exists-action", "--trusted-host", "--cert", "--client-cert",
@@ -898,6 +941,211 @@ _PIP_GLOBAL_VALUE_FLAGS = frozenset({
     "--config-settings",
 })
 _MAX_CRITICAL_NESTED_DEPTH = 4
+
+
+def _is_safe_find_tmp_delete(rest: list[str], sandbox: Sandbox, *, cwd: Path | None) -> bool:
+    """Allow ``find <tmp_roots...> ... -delete`` only when strictly scoped inside ``.ai/tmp/`` or ``.tmp/``."""
+    has_delete = False
+    for tok in rest:
+        low = tok.lower()
+        if tok in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or low == "-follow":
+            return False
+        if low == "-delete":
+            has_delete = True
+            continue
+        if low in _FIND_CRITICAL_FLAGS:
+            return False
+    if not has_delete:
+        return False
+
+    # Collect explicit search root paths before the first predicate/expression token.
+    roots: list[str] = []
+    for tok in rest:
+        if not tok:
+            return False
+        if tok == "--":
+            continue
+        if tok.startswith("-") or tok in {"(", ")", "!", ","}:
+            break
+        roots.append(tok)
+    if not roots:
+        return False
+
+    for raw in roots:
+        cleaned = raw.strip().strip('"').strip("'")
+        if not cleaned or any(ch in cleaned for ch in _TMP_DELETE_UNSAFE_CHARS):
+            return False
+        translated = translate_msys_path(cleaned)
+        raw_path = Path(translated)
+        if not raw_path.is_absolute():
+            if cwd is None:
+                return False
+            raw_path = cwd / raw_path
+        if raw_path.is_symlink():
+            return False
+        try:
+            resolved = sandbox.check_write(str(raw_path))
+        except SecurityError:
+            return False
+        if not _is_inside_tmp_dir(resolved, sandbox):
+            return False
+    return True
+
+
+def _has_git_critical_flag(args: list[str]) -> bool:
+    """Return True if ``git`` args contain config or execution-override flags."""
+    idx = 0
+    n = len(args)
+    seen_subcommand = False
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            break
+        low = tok.lower()
+        if any(low == flag or low.startswith(flag + "=") for flag in _GIT_CRITICAL_LONG_FLAGS):
+            return True
+        if not seen_subcommand:
+            if tok == "-C" or low in _GIT_GLOBAL_VALUE_FLAGS:
+                idx += 2
+                continue
+            if tok == "-c" or tok.startswith("-c"):
+                return True
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            seen_subcommand = True
+        idx += 1
+    return False
+
+
+def _extract_python_module(args: list[str]) -> tuple[str, list[str]] | None:
+    """Return ``(module_name, module_args)`` for ``python ... -m <module> ...`` invocations."""
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            return None
+        if tok == "-m":
+            if idx + 1 >= n:
+                return None
+            return args[idx + 1].lower(), args[idx + 2 :]
+        if tok.startswith("-m") and len(tok) > 2:
+            return tok[2:].lower(), args[idx + 1 :]
+        if tok in _PYTHON_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("--"):
+            idx += 1
+            continue
+        if tok.startswith("-") and len(tok) >= 2:
+            pos = 1
+            while pos < len(tok):
+                ch = tok[pos]
+                if ch == "m":
+                    attached = tok[pos + 1 :]
+                    if attached:
+                        return attached.lower(), args[idx + 1 :]
+                    if idx + 1 >= n:
+                        return None
+                    return args[idx + 1].lower(), args[idx + 2 :]
+                if ch in {"c", "W", "X"} or not ch.isalpha():
+                    break
+                pos += 1
+            idx += 1
+            continue
+        return None
+    return None
+
+
+def _has_awk_inline_program(args: list[str]) -> bool:
+    """Return True if ``awk``/``gawk``/``mawk``/``nawk`` executes an inline program."""
+    has_script_file = False
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        low = tok.lower()
+        if tok == "--":
+            return not has_script_file and idx + 1 < n
+        if tok in _AWK_INLINE_FLAGS or low.startswith("--source=") or (tok.startswith("-e") and len(tok) > 2):
+            return True
+        if tok in _AWK_SCRIPT_FILE_FLAGS:
+            has_script_file = True
+            idx += 2
+            continue
+        if low.startswith(("--file=", "--exec=")) or (tok.startswith(("-f", "-E")) and len(tok) > 2):
+            has_script_file = True
+            idx += 1
+            continue
+        if tok in _AWK_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return not has_script_file
+    return False
+
+
+def _has_perl_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-e", "-E"} or arg.startswith(("-e", "-E")):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch in ("e", "E"):
+                    return True
+                if ch in {"I", "M", "m", "f", "x"} or not ch.isalpha():
+                    break
+    return False
+
+
+def _has_ruby_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg == "-e" or arg.startswith("-e"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch == "e":
+                    return True
+                if ch in {"I", "r", "C", "E", "F"} or not ch.isalpha():
+                    break
+    return False
+
+
+def _has_php_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-r", "-R", "-B", "-E", "-a"} or arg.startswith(("-r", "-R", "-B", "-E")):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch in ("r", "R", "B", "E", "a"):
+                    return True
+                if ch in {"c", "d", "f", "z"} or not ch.isalpha():
+                    break
+    return False
+
+
+def _has_lua_inline_flag(args: list[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"-e", "-i"} or arg.startswith("-e"):
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            for ch in arg[1:]:
+                if ch in ("e", "i"):
+                    return True
+                if ch == "l" or not ch.isalpha():
+                    break
+    return False
 
 
 def _has_python_inline_flag(args: list[str]) -> bool:
@@ -1021,10 +1269,34 @@ def _is_critical_segment(
         return None
     if cmd in _CRITICAL_BASH_CMDS or cmd in _CRITICAL_PWSH_CMDS:
         return f"极高危命令 ({cmd})，需要 PIN 确认"
-    if _PYTHON_CMD_RE.fullmatch(cmd) and _has_python_inline_flag(rest):
-        return "内联 Python 代码执行 (python -c)，需要 PIN 确认"
+    if cmd == "find" and any(a.lower() in _FIND_CRITICAL_FLAGS for a in rest):
+        if sandbox is not None and _is_safe_find_tmp_delete(rest, sandbox, cwd=cwd):
+            return None
+        return "高危 find 执行/删除/写文件操作，需要 PIN 确认"
+    if cmd == "git" and _has_git_critical_flag(rest):
+        return "高危 git 配置/执行覆盖参数，需要 PIN 确认"
+    if _PYTHON_CMD_RE.fullmatch(cmd):
+        if _has_python_inline_flag(rest):
+            return "内联 Python 代码执行 (python -c)，需要 PIN 确认"
+        py_mod = _extract_python_module(rest)
+        if py_mod is not None:
+            mod_name, mod_args = py_mod
+            if mod_name in {"pip", "pip3"} and _pip_subcommand(mod_args) in {"install", "uninstall"}:
+                return "包安装/卸载命令 (python -m pip)，需要 PIN 确认"
+            if mod_name in _CRITICAL_PYTHON_MODULES:
+                return f"高危 Python 模块执行 (python -m {mod_name})，需要 PIN 确认"
     if cmd == "node" and _has_node_inline_flag(rest):
         return "内联 Node 代码执行 (node -e)，需要 PIN 确认"
+    if cmd in _AWK_CMDS and _has_awk_inline_program(rest):
+        return f"内联脚本执行 ({cmd})，需要 PIN 确认"
+    if cmd == "perl" and _has_perl_inline_flag(rest):
+        return "内联脚本执行 (perl -e)，需要 PIN 确认"
+    if cmd == "ruby" and _has_ruby_inline_flag(rest):
+        return "内联脚本执行 (ruby -e)，需要 PIN 确认"
+    if cmd == "php" and _has_php_inline_flag(rest):
+        return "内联脚本执行 (php -r)，需要 PIN 确认"
+    if cmd == "lua" and _has_lua_inline_flag(rest):
+        return "内联脚本执行 (lua -e)，需要 PIN 确认"
     if cmd in {"pip", "pip3"} and _pip_subcommand(rest) in {"install", "uninstall"}:
         return "包安装/卸载命令，需要 PIN 确认"
     if cmd in {"npm", "pnpm"} and any(a.lower() in {"-g", "--global"} for a in rest):
