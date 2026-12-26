@@ -146,6 +146,10 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "当前 TUNNEL_PROVIDER=none（本地模式）" in html
     assert "token-stats-card" in html
     assert "/audit/stats" in html
+    # Wrapping-safe CSS: no single-line ellipsis clipping on operational text.
+    assert "text-overflow:ellipsis" not in html
+    assert "overflow-wrap:anywhere" in html
+    assert ".split-grid > div { min-width:0; }" in html
 
 
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:

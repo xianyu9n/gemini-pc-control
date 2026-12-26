@@ -33,8 +33,8 @@ main { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
 .card.span2 { grid-column:1 / -1; }
 .card h2 { font-size:13px; margin:0 0 12px; color:var(--muted); font-weight:600; letter-spacing:.04em; text-transform:uppercase; display:flex; align-items:center; gap:8px; }
 .card h2 .dot { width:7px; height:7px; border-radius:50%; background:var(--accent); }
-.addr { display:flex; gap:10px; align-items:center; background:#0b1524; border:1px solid var(--line); border-radius:10px; padding:11px 13px; }
-.addr code { font-family:Consolas,monospace; font-size:13px; color:#7dd3fc; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+.addr { display:flex; gap:10px; align-items:flex-start; flex-wrap:wrap; background:#0b1524; border:1px solid var(--line); border-radius:10px; padding:11px 13px; }
+.addr code { font-family:Consolas,monospace; font-size:13px; color:#7dd3fc; flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
 .row { display:flex; justify-content:space-between; gap:12px; align-items:center; padding:7px 0; border-bottom:1px dashed #18253c; font-size:13px; }
 .row:last-child { border-bottom:0; }
 .k { color:var(--muted); }
@@ -50,8 +50,8 @@ label.opt input { accent-color:#14b8a6; }
 .chk span.label { color:var(--muted); margin-left:auto; font-size:11px; }
 .chk.privacy { border-color:#78350f; background:#1f1608; }
 .ws-list { display:flex; flex-direction:column; gap:6px; margin-bottom:10px; max-height:150px; overflow:auto; }
-.ws-item { display:flex; align-items:center; gap:8px; background:#0b1524; border:1px solid var(--line); border-radius:8px; padding:7px 10px; font-family:Consolas,monospace; font-size:12px; }
-.ws-item span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ws-item { display:flex; align-items:flex-start; flex-wrap:wrap; gap:8px; background:#0b1524; border:1px solid var(--line); border-radius:8px; padding:7px 10px; font-family:Consolas,monospace; font-size:12px; }
+.ws-item span { flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
 .ws-add { display:flex; gap:8px; }
 .ws-add input { flex:1; padding:9px 11px; border-radius:9px; border:1px solid var(--line); background:#0b1524; color:var(--text); font-family:Consolas,monospace; font-size:12px; }
 .metric { margin-bottom:12px; }
@@ -64,20 +64,22 @@ table { width:100%; border-collapse:collapse; font-size:12px; }
 th { text-align:left; color:var(--muted); font-weight:500; padding:6px 4px; border-bottom:1px solid var(--line); }
 td { padding:5px 4px; border-bottom:1px dashed #16233a; font-family:Consolas,monospace; }
 td.right { text-align:right; }
+.split-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.split-grid > div { min-width:0; }
 .list { display:flex; flex-direction:column; gap:7px; }
 .empty { color:var(--muted); font-size:12.5px; padding:10px 0; }
 .task { background:#0b1524; border:1px solid var(--line); border-radius:10px; padding:9px 12px; }
-.task .line { display:flex; align-items:center; gap:10px; font-size:12.5px; }
-.task .cmd { font-family:Consolas,monospace; color:#cbd5e1; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.task .line { display:flex; align-items:flex-start; flex-wrap:wrap; gap:10px; font-size:12.5px; }
+.task .cmd { font-family:Consolas,monospace; color:#cbd5e1; flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
 .task pre { margin:8px 0 0; padding:10px; background:#070d16; border:1px solid #142035; border-radius:8px; max-height:180px; overflow:auto; font-size:11.5px; color:#9fb3cc; white-space:pre-wrap; }
 .audit { display:flex; flex-direction:column; gap:5px; max-height:280px; overflow:auto; }
-.audit .item { display:flex; gap:9px; align-items:baseline; font-size:11.8px; border-bottom:1px dashed #16233a; padding:5px 0; }
+.audit .item { display:flex; gap:9px; align-items:flex-start; flex-wrap:wrap; font-size:11.8px; border-bottom:1px dashed #16233a; padding:5px 0; }
 .audit .t { color:#6f83a0; font-family:Consolas,monospace; }
 .audit .tool { font-family:Consolas,monospace; color:#93c5fd; }
 .audit .ok { color:var(--ok); }
 .audit .bad { color:var(--bad); }
 .audit .tok { font-family:Consolas,monospace; font-size:11px; color:#5eead4; background:#082625; border:1px solid #134e4a; border-radius:6px; padding:1px 6px; white-space:nowrap; }
-.audit .msg { color:var(--muted); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.audit .msg { color:var(--muted); flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
 .tok-head { display:flex; align-items:center; gap:8px; margin-left:auto; }
 .seg { display:inline-flex; background:#0b1524; border:1px solid var(--line); border-radius:8px; padding:2px; gap:2px; }
 .seg button { padding:4px 9px; font-size:11.5px; border:0; background:transparent; color:var(--muted); border-radius:6px; }
@@ -86,7 +88,7 @@ td.right { text-align:right; }
 .kpi { background:#0b1524; border:1px solid var(--line); border-radius:10px; padding:10px 12px; min-width:0; }
 .kpi .label { font-size:11.5px; color:var(--muted); margin-bottom:4px; }
 .kpi .num { font-family:Consolas,monospace; font-size:18px; font-weight:700; color:#e6edf7; }
-.kpi .sub { font-family:Consolas,monospace; font-size:11px; color:var(--muted); margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.kpi .sub { font-family:Consolas,monospace; font-size:11px; color:var(--muted); margin-top:4px; min-width:0; white-space:normal; overflow-wrap:anywhere; word-break:break-word; }
 .tok-trend { display:flex; align-items:flex-end; gap:3px; height:58px; padding:8px 8px 4px; background:#070d16; border:1px solid #142035; border-radius:10px; margin-bottom:12px; }
 .tok-bar { flex:1; min-width:4px; max-width:22px; border-radius:3px 3px 0 0; background:#38bdf8; opacity:.85; transition:opacity .15s; }
 .tok-bar.cm { background:#2dd4bf; }
@@ -200,7 +202,7 @@ td.right { text-align:right; }
 
     <section class="card span2">
       <h2><span class="dot"></span>活跃作用域租约与一键撤销快照</h2>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="split-grid">
         <div>
           <div class="opt-note" style="margin-bottom:6px">生效中的免确认租约（急停可一键清空）</div>
           <div id="lease-list" class="list"><div class="empty">暂无生效租约</div></div>
