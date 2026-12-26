@@ -15,7 +15,6 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import json
 import math
 import os
 import secrets
@@ -31,7 +30,7 @@ from mcp.types import TextContent, ToolAnnotations
 
 from ..security.command_guard import validate_public_url
 from ..security.sandbox import is_critical_write_target, is_within
-from .common import ToolDeps, stat_signature
+from .common import ToolDeps, compact_json_text, compact_tool_result, stat_signature
 
 IMAGE_FORMATS = {
     ".png": "png",
@@ -121,7 +120,7 @@ def read_binary_file(
             meta["base64"] = base64.b64encode(raw_bytes[:chunk_size]).decode("ascii")
         return [
             Image(data=raw_bytes, format=IMAGE_FORMATS[suffix]),
-            TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+            compact_json_text(meta),
         ]
 
     start = chunk_index * chunk_size
@@ -398,10 +397,10 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             "chunk_size": chunk_size,
             "include_base64": include_base64,
         }
-        return await deps.guard.run(
+        return compact_tool_result(await deps.guard.run(
             "read_binary_file", arguments, "read_only",
             lambda: asyncio.to_thread(read_binary_file, deps, path, chunk_index, chunk_size, include_base64),
-        )
+        ))
 
     def _binary_write_risk(path: str):
         target = deps.sandbox.check_write(path)
@@ -428,7 +427,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         base64_data: str,
         append: bool = False,
         expected_sha256: str | None = None,
-    ) -> dict:
+    ) -> TextContent:
         """把云端生成的图表/PDF/压缩包落盘；append=True 可分片续传并校验 sha256。"""
         arguments = {
             "path": path,
@@ -436,11 +435,11 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             "append": append,
             "expected_sha256": expected_sha256,
         }
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "write_binary_file", arguments, "high_risk",
             lambda: asyncio.to_thread(write_binary_file, deps, path, base64_data, append, expected_sha256),
             dynamic_risk_fn=lambda: _binary_write_risk(path),
-        )
+        ))
 
     @server.tool(
         name="download_url_to_workspace",
@@ -452,10 +451,10 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=True,
         ),
     )
-    async def tool_download_url_to_workspace(url: str, dest_path: str, max_mb: int = 200) -> dict:
+    async def tool_download_url_to_workspace(url: str, dest_path: str, max_mb: int = 200) -> TextContent:
         """流式下载公网直链到工作区；每次重定向都做 SSRF 校验。"""
         arguments = {"url": url, "dest_path": dest_path, "max_mb": max_mb}
-        return await deps.guard.run(
+        return compact_json_text(await deps.guard.run(
             "download_url_to_workspace", arguments, "critical",
             lambda: download_url_to_workspace(deps, url, dest_path, max_mb),
-        )
+        ))

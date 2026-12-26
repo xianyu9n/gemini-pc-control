@@ -99,6 +99,66 @@ def test_hunks_refuse_ambiguous_or_invalid_input(text, args) -> None:
         replace_hunks(text, args)
 
 
+@pytest.mark.parametrize(("text", "args", "expected"), [
+    # Maximal leading and trailing horizontal whitespace runs (spaces + tabs)
+    (
+        "prefix\n \t  target \t  suffix",
+        {"old_text": " target ", "new_text": "REPLACED", "ignore_whitespace": True},
+        "prefix\nREPLACEDsuffix",
+    ),
+    # Indented hunk skips earlier unindented occurrence and consumes full leading run
+    (
+        "def foo():\n\t   def foo():\n    pass\n",
+        {"old_text": " def foo():", "new_text": "  def bar():", "ignore_whitespace": True},
+        "def foo():\n  def bar():\n    pass\n",
+    ),
+    # Leading whitespace on repeated characters does not false-positive as duplicate
+    (
+        "  aaa",
+        {"old_text": " aa", "new_text": "X", "ignore_whitespace": True},
+        "Xa",
+    ),
+    # Multi-line hunk folds horizontal whitespace per line without spanning newlines
+    (
+        "header\n  a \t b\n\tc   d \t\nfooter",
+        {"old_text": " a b\n c d ", "new_text": "  x\n  y", "ignore_whitespace": True},
+        "header\n  x\n  y\nfooter",
+    ),
+    # Regex metacharacters in old_text are matched literally
+    (
+        "val = [1] + (a.b*?) \t # note",
+        {"old_text": "[1] + (a.b*?) # note", "new_text": "ok", "ignore_whitespace": True},
+        "val = ok",
+    ),
+])
+def test_hunks_ignore_whitespace_edge_cases(text, args, expected) -> None:
+    assert replace_hunks(text, args) == expected
+
+
+@pytest.mark.parametrize(("text", "args", "match"), [
+    # Shared-whitespace duplicate match
+    ("  a   a  ", {"old_text": " a ", "new_text": "x", "ignore_whitespace": True}, "重复"),
+    # Overlapping duplicate match
+    ("a  a  a", {"old_text": "a a", "new_text": "x", "ignore_whitespace": True}, "重复"),
+    # Adjacent hunks sharing a maximal whitespace run must fail with overlap
+    (
+        "x   y",
+        {
+            "hunks": [{"old_text": "x ", "new_text": "X"}, {"old_text": " y", "new_text": "Y"}],
+            "ignore_whitespace": True,
+        },
+        "hunks overlap",
+    ),
+    # Whitespace-only hunks (spaces/tabs/newlines)
+    ("  \n\t ", {"old_text": " \t\n ", "new_text": "x", "ignore_whitespace": True}, "whitespace-only"),
+    # Indented hunk not found when only unindented text exists
+    ("foo", {"old_text": " foo", "new_text": "bar", "ignore_whitespace": True}, "未找到"),
+])
+def test_hunks_ignore_whitespace_rejects_duplicates_overlaps_and_missing(text, args, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        replace_hunks(text, args)
+
+
 async def test_atomic_caught_failure_and_dry_scratch(mcp: McpEnv) -> None:
     out = await _write(mcp, """
 ws.write_text("a.txt", "first")

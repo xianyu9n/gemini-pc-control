@@ -43,9 +43,13 @@ _DISK_CMD_BLOCKERS = {
 }
 
 _PWSH_REMOVE_CMDS = frozenset({"remove-item", "ri", "rm", "del", "rd", "rmdir", "erase"})
-_ROOT_DRIVE_RE = re.compile(r"^(?:[a-zA-Z]:[/\\]+\*?|[a-zA-Z]:)$")
-_MSYS_ROOT_RE = re.compile(r"^/(?:[a-zA-Z](?:/\*?)?|\*)?$")
-_REG_HIVES = frozenset({"hklm", "hkcu", "hkcr", "hku", "hkcc"})
+_HOME_ROOT_PREFIXES = ("~", "$home", "${home}", "$env:userprofile", "%userprofile%")
+_PWSH_TRUE_SWITCH_VALUES = frozenset({"$true", "true", "1"})
+_REG_HIVES = frozenset({
+    "hklm", "hkcu", "hkcr", "hku", "hkcc",
+    "hkey_local_machine", "hkey_current_user", "hkey_classes_root",
+    "hkey_users", "hkey_current_config",
+})
 
 
 def _strip_exe_name(token: str) -> str:
@@ -61,20 +65,71 @@ def _unwrap_tokens(tokens: list[str], *, is_pwsh: bool = False) -> list[str]:
     return unwrap_command_tokens(tokens, is_pwsh=is_pwsh).tokens
 
 
+def _resolve_relative_parts(rel_path: str) -> list[str]:
+    """Resolve ``.`` and ``..`` segments (clamping at root) and strip a trailing ``*`` wildcard."""
+    parts: list[str] = []
+    for seg in rel_path.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(seg)
+    if parts and parts[-1] == "*":
+        parts.pop()
+    return parts
+
+
 def _is_root_target(token: str) -> bool:
     t = token.strip().strip('"').strip("'")
     if not t:
         return False
-    low = t.lower()
-    if low in {"/", "/*", "~", "~/", "$home", "${home}", "$env:userprofile", "%userprofile%"}:
-        return True
-    if _ROOT_DRIVE_RE.match(t) or _MSYS_ROOT_RE.match(t):
-        return True
+    norm = re.sub(r"/+", "/", t.replace("\\", "/"))
+    low = norm.lower()
+
+    # Home directory expansions: ~, ~/*, $HOME/*, ${HOME}/*, %USERPROFILE%\*, $env:USERPROFILE\*
+    for prefix in _HOME_ROOT_PREFIXES:
+        if low == prefix:
+            return True
+        if low.startswith(prefix + "/"):
+            return len(_resolve_relative_parts(low[len(prefix) + 1 :])) == 0
+
+    # Windows drive roots: C:, C:\, C:\*, C:\., C:/./, C:\tmp\..
+    if len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":":
+        if len(norm) == 2:
+            return True
+        if norm[2] == "/":
+            return len(_resolve_relative_parts(norm[3:])) == 0
+        return False
+
+    # POSIX roots (/, //, /., /./*, /.., /tmp/..) and MSYS drive roots (/c, /c/, /c/., /c/*)
+    if norm.startswith("/"):
+        parts = _resolve_relative_parts(norm[1:])
+        if not parts:
+            return True
+        if len(parts) == 1 and len(parts[0]) == 1 and parts[0].isalpha():
+            return True
+        return False
+
     return False
 
 
-def _is_recursive_flag(token: str) -> bool:
+def _strip_pwsh_true_switch(token: str) -> str | None:
+    """Strip truthy PowerShell switch suffixes (:$true, :true, :1); return None for falsy values."""
     low = token.lower()
+    if ":" not in low:
+        return low
+    flag, val = low.split(":", 1)
+    if val in _PWSH_TRUE_SWITCH_VALUES:
+        return flag
+    return None
+
+
+def _is_recursive_flag(token: str) -> bool:
+    low = _strip_pwsh_true_switch(token)
+    if low is None:
+        return False
     if low in {"/s", "--recursive"}:
         return True
     if low.startswith("-") and not low.startswith("--") and len(low) >= 2:
@@ -87,7 +142,9 @@ def _is_recursive_flag(token: str) -> bool:
 
 
 def _is_force_flag(token: str) -> bool:
-    low = token.lower()
+    low = _strip_pwsh_true_switch(token)
+    if low is None:
+        return False
     if low in {"/f", "/q", "--force"}:
         return True
     if low.startswith("-") and not low.startswith("--") and len(low) >= 2:
@@ -96,6 +153,14 @@ def _is_force_flag(token: str) -> bool:
         if "f" in low[1:] and low[1:].isalpha():
             return True
     return False
+
+
+def _extract_reg_hive(key_token: str) -> str:
+    key_path = key_token.strip().strip('"').strip("'").replace("\\", "/")
+    if key_path.startswith("//"):
+        rest = key_path.lstrip("/")
+        key_path = rest.split("/", 1)[1] if "/" in rest else ""
+    return key_path.split("/", 1)[0].lower()
 
 
 def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
@@ -108,13 +173,16 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
     if cmd in _DISK_CMD_BLOCKERS:
         raise SecurityError("已拦截高危命令: " + _DISK_CMD_BLOCKERS[cmd] + " -> " + raw_segment[:120])
 
-    # format C: / format.com C:
-    if cmd == "format" and args and re.match(r"^[a-zA-Z]:", args[0]):
-        raise SecurityError("已拦截高危命令: 格式化磁盘（format " + args[0] + "）")
+    # format C: / format.com C: / format /Q C:
+    if cmd == "format":
+        for arg in args:
+            cleaned = arg.strip().strip('"').strip("'")
+            if re.match(r"^[a-zA-Z]:", cleaned):
+                raise SecurityError("已拦截高危命令: 格式化磁盘（format " + cleaned + "）")
 
-    # reg delete HKLM/HKCU/...
+    # reg delete HKLM/HKCU/HKEY_LOCAL_MACHINE/\\host\HKLM/...
     if cmd == "reg" and len(args) >= 2 and args[0].lower() == "delete":
-        hive = args[1].split("\\", 1)[0].split("/", 1)[0].lower()
+        hive = _extract_reg_hive(args[1])
         if hive in _REG_HIVES:
             raise SecurityError("已拦截高危命令: 破坏性注册表删除 -> " + raw_segment[:120])
 
@@ -129,7 +197,6 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
     # Destructive root deletion: rm / rd / rmdir / del / erase / Remove-Item / ri
     if cmd in _PWSH_REMOVE_CMDS:
         has_recurse = any(_is_recursive_flag(a) for a in args)
-        has_force = any(_is_force_flag(a) for a in args)
         has_root = any(_is_root_target(a) for a in args)
         # Skip flag values only if a flag explicitly takes a path: check every arg token for root target
         if cmd == "rm":
@@ -142,8 +209,8 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
             if has_root:
                 raise SecurityError("已拦截高危命令: 毁灭性删除（del/erase 盘符根目录）")
         elif cmd in {"remove-item", "ri"}:
-            if has_recurse and has_force and has_root:
-                raise SecurityError("已拦截高危命令: 毁灭性删除（Remove-Item 根目录 -Recurse -Force）")
+            if has_recurse and has_root:
+                raise SecurityError("已拦截高危命令: 毁灭性删除（Remove-Item 根目录 -Recurse）")
 
 
 def _check_segment_tokens(
@@ -155,6 +222,8 @@ def _check_segment_tokens(
     raw_tokens: Sequence[str] | None = None,
 ) -> None:
     unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh, raw_tokens=raw_tokens)
+    if unwrapped.unverifiable_encoded:
+        raise SecurityError("已拦截高危命令: 无法解码 PowerShell 编码命令（-EncodedCommand）")
     _check_unwrapped_tokens(unwrapped.tokens, raw_segment)
     if unwrapped.ambiguous:
         # Defense in depth: even when a wrapper receives an unrecognized flag,
@@ -164,6 +233,8 @@ def _check_segment_tokens(
             scan += 1
         if scan < len(unwrapped.tokens):
             fallback = unwrap_command_tokens(unwrapped.tokens[scan:], is_pwsh=is_pwsh)
+            if fallback.unverifiable_encoded:
+                raise SecurityError("已拦截高危命令: 无法解码 PowerShell 编码命令（-EncodedCommand）")
             _check_unwrapped_tokens(fallback.tokens, raw_segment)
             for nested in fallback.nested_commands:
                 _check_command_recursive(nested, shell=None, depth=depth + 1)

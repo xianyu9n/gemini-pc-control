@@ -29,12 +29,12 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..config import project_root
 from ..security.gate import Risk, _current_client
 from ..security.sandbox import Sandbox, is_reparse_or_symlink
-from .common import ToolDeps
+from .common import ToolDeps, compact_json_text
 from .proc import hidden_subprocess_kwargs, run_process, truncate_text
 from .tools_fs import SKIP_DIRS
 
@@ -612,13 +612,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         distro: Literal["none", "alpine"] = "none",
         timeout_sec: int = DEFAULT_SANDBOX_TIMEOUT_SEC,
         memory_mib: int = DEFAULT_SANDBOX_MEMORY_MIB,
-    ) -> dict[str, Any]:
+    ) -> TextContent:
         """离线、无持久化、只读挂载 /work 的 Wasm Linux 沙箱（readOnlyHint 免确认）。distro='none' 为 BusyBox，'alpine' 为 Alpine。"""
-        return await run_linux_sandbox(
+        return compact_json_text(await run_linux_sandbox(
             deps,
             command=command,
             workspace_root=workspace_root,
             distro=distro,
             timeout_sec=timeout_sec,
             memory_mib=memory_mib,
-        )
+        ))
