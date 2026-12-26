@@ -37,6 +37,7 @@ from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import BaseRoute, Route
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .config import TOOL_NAMES, Settings, StateStore, load_settings, resource_path
 from .oauth.middleware import BearerAuthGate
@@ -773,12 +774,17 @@ def create_apps(
 # ---------------------------------------------------------------------------
 # Dual-port server lifecycle
 # ---------------------------------------------------------------------------
+def _enable_tcp_nodelay(sock: socket.socket) -> None:
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 def _bind_loopback_socket(host: str, port: int) -> socket.socket:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     sock = socket.socket(family, socket.SOCK_STREAM)
     if sys.platform != "win32":
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
+        _enable_tcp_nodelay(sock)
         sock.bind((host, port))
         sock.listen(128)
         sock.setblocking(False)
@@ -786,6 +792,19 @@ def _bind_loopback_socket(host: str, port: int) -> socket.socket:
     except OSError:
         sock.close()
         raise
+
+
+class _NoDelayH11Protocol(H11Protocol):
+    """Uvicorn H11 protocol that explicitly sets TCP_NODELAY on accepted sockets."""
+
+    def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
+        sock = transport.get_extra_info("socket")
+        if sock is not None:
+            try:
+                _enable_tcp_nodelay(sock)
+            except OSError:
+                pass
+        super().connection_made(transport)
 
 
 def _find_admin_guard(app: Any) -> AdminHostGuard | None:
@@ -833,6 +852,7 @@ class DualPortServer:
             app,
             host=host,
             port=port,
+            http=_NoDelayH11Protocol,
             log_config=None,
             log_level="info",
             access_log=False,

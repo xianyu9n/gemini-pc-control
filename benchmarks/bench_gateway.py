@@ -254,10 +254,12 @@ async def run_gateway_async(config: Workload) -> dict[str, Any]:
             rpc = _McpRpcClient(client, g.token)
             for i in range(config.samples + 1):
                 one = await rpc_sample(rpc, "read_file", args)
-                two = await rpc_sample(g.rpc, "read_file", args)
-                if i:  # drop connection setup for both paths
+                if i:  # drop connection setup for direct path
                     direct.append(one)
-                    proxy.append(two)
+        for i in range(config.samples + 1):
+            two = await rpc_sample(g.rpc, "read_file", args)
+            if i:  # drop connection setup for proxy path
+                proxy.append(two)
         components = await _component_costs(g, config.samples)
         switches = [await _switch(g) for _ in range(config.reloads)]
     failures = sum(s["failed_requests"] for s in switches)
