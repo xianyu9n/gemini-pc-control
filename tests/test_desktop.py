@@ -139,7 +139,12 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "EventSource" in html
     assert "btn-reload" in html
     assert "btn-reload-pull" in html
-    assert "reload-modal" in html
+    assert '<dialog id="reload-modal" class="modal-dialog"' in html
+    assert 'aria-labelledby="reload-modal-title"' in html
+    assert 'aria-describedby="reload-modal-lead reload-modal-detail"' in html
+    assert 'id="reload-modal-title"' in html
+    assert "openModalDialog" in html
+    assert "closeModalDialog" in html
     assert "btn-reload-force" in html
     assert "pendingReloadGitPull" in html
     # A "none" tunnel must explain itself instead of pretending to start.

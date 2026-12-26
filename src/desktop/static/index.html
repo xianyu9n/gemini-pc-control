@@ -96,8 +96,11 @@ td.right { text-align:right; }
 .tag-reg { display:inline-block; padding:1px 6px; border-radius:6px; font-size:10.5px; color:#93c5fd; background:#0c1d36; border:1px solid #1e3a5f; }
 @media (max-width:860px) { .kpi-grid { grid-template-columns:1fr 1fr; } }
 .footer { margin-top:16px; display:flex; justify-content:space-between; color:var(--muted); font-size:11.5px; }
-.overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center; background:rgba(3,7,13,.72); backdrop-filter:blur(4px); z-index:50; }
-.overlay.show { display:flex; }
+dialog.modal-dialog { width:min(520px, calc(100vw - 32px)); max-width:520px; padding:0; border:0; border-radius:16px; background:transparent; color:var(--text); overflow:visible; margin:auto; }
+dialog.modal-dialog:not([open]) { display:none; }
+dialog.modal-dialog::backdrop { background:rgba(3,7,13,.72); backdrop-filter:blur(4px); }
+dialog.modal-dialog.overlay.show { position:fixed; inset:0; width:auto; max-width:none; height:auto; margin:0; border-radius:0; display:flex; align-items:center; justify-content:center; background:rgba(3,7,13,.72); backdrop-filter:blur(4px); z-index:50; padding:16px; }
+dialog.modal-dialog button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .modal { width:100%; max-width:520px; background:#0f1a29; border:1px solid #233450; border-radius:16px; padding:22px; box-shadow:0 30px 80px rgba(0,0,0,.55); }
 .modal h3 { margin:0 0 6px; font-size:16px; }
 .modal .lead { color:#a9bad3; font-size:13px; line-height:1.7; margin:0 0 14px; }
@@ -291,17 +294,17 @@ td.right { text-align:right; }
 
 <div id="toast" class="toast"></div>
 
-<div id="reload-modal" class="overlay">
+<dialog id="reload-modal" class="modal-dialog" aria-labelledby="reload-modal-title" aria-describedby="reload-modal-lead reload-modal-detail">
   <div class="modal">
-    <h3>热更新被阻止</h3>
+    <h3 id="reload-modal-title">热更新被阻止</h3>
     <p class="lead" id="reload-modal-lead">存在活跃后台任务或待确认提案，热更新已跳过。</p>
     <pre id="reload-modal-detail"></pre>
     <div class="actions">
-      <button class="deny" id="btn-reload-cancel">取消</button>
-      <button class="approve" id="btn-reload-force">强制切流</button>
+      <button type="button" class="deny" id="btn-reload-cancel">取消</button>
+      <button type="button" class="approve" id="btn-reload-force">强制切流</button>
     </div>
   </div>
-</div>
+</dialog>
 
 <script>
 (function () {
@@ -325,6 +328,133 @@ td.right { text-align:right; }
     node.className = 'toast show';
     clearTimeout(node._timer);
     node._timer = setTimeout(function () { node.className = 'toast'; }, 2400);
+  }
+
+  // ---------- reusable native modal dialog helper ----------
+  function isModalOpen(dialog) {
+    return Boolean(dialog && (dialog.open || dialog.hasAttribute('open') || dialog.classList.contains('show')));
+  }
+
+  function canFocusElement(node) {
+    if (!node || !node.isConnected || typeof node.focus !== 'function') return false;
+    if (node.disabled) return false;
+    if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof node.closest === 'function' && node.closest('[hidden], [inert], dialog:not([open])')) return false;
+    return true;
+  }
+
+  function restoreFocusTarget(primary, fallback) {
+    var target = canFocusElement(primary) ? primary : (canFocusElement(fallback) ? fallback : null);
+    if (target) target.focus();
+    return Boolean(target);
+  }
+
+  function restoreModalFocus(dialog) {
+    var modalState = (dialog && dialog._modalState) || {};
+    var trigger = modalState.trigger || null;
+    var fallback = typeof modalState.fallbackFocus === 'function'
+      ? modalState.fallbackFocus()
+      : (modalState.fallbackFocus || null);
+    modalState.trigger = null;
+    restoreFocusTarget(trigger, fallback);
+  }
+
+  function getFocusableElements(container) {
+    if (!container) return [];
+    var nodes = container.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+    var result = [];
+    for (var i = 0; i < nodes.length; i++) {
+      if (canFocusElement(nodes[i])) result.push(nodes[i]);
+    }
+    return result;
+  }
+
+  function bindModalDialog(dialog) {
+    if (!dialog || dialog._modalBound) return;
+    dialog._modalBound = true;
+    dialog.addEventListener('cancel', function () {
+      var modalState = dialog._modalState || {};
+      if (typeof modalState.onCancel === 'function') modalState.onCancel();
+    });
+    dialog.addEventListener('close', function () {
+      dialog.classList.remove('overlay', 'show');
+      restoreModalFocus(dialog);
+    });
+    dialog.addEventListener('click', function (event) {
+      if (event.target !== dialog || event.detail === 0) return;
+      var modalState = dialog._modalState || {};
+      if (typeof modalState.onCancel === 'function') modalState.onCancel();
+      closeModalDialog(dialog, 'backdrop');
+    });
+    dialog.addEventListener('keydown', function (event) {
+      if (event.key === 'Tab' && isModalOpen(dialog)) {
+        var focusables = getFocusableElements(dialog);
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (event.shiftKey) {
+          if (document.activeElement === first || !dialog.contains(document.activeElement)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !dialog.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key !== 'Escape') return;
+      if (!dialog.classList.contains('overlay') || !dialog.classList.contains('show')) return;
+      event.preventDefault();
+      var modalState = dialog._modalState || {};
+      if (typeof modalState.onCancel === 'function') modalState.onCancel();
+      closeModalDialog(dialog, 'cancel');
+    });
+  }
+
+  function openModalDialog(dialog, options) {
+    if (!dialog) return;
+    bindModalDialog(dialog);
+    var opts = options || {};
+    var prevState = dialog._modalState || {};
+    var alreadyOpen = isModalOpen(dialog);
+    var trigger = opts.trigger;
+    if (!trigger && !alreadyOpen) {
+      var active = document.activeElement;
+      trigger = (active && active !== document.body && active !== document.documentElement) ? active : null;
+    } else if (!trigger && alreadyOpen) {
+      trigger = prevState.trigger || null;
+    }
+    dialog._modalState = {
+      trigger: trigger,
+      fallbackFocus: opts.fallbackFocus || null,
+      onCancel: opts.onCancel || null
+    };
+    if (!alreadyOpen) {
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+        dialog.classList.add('overlay', 'show');
+      }
+    }
+    var initialFocus = opts.initialFocus || null;
+    if (canFocusElement(initialFocus)) {
+      initialFocus.focus();
+    }
+  }
+
+  function closeModalDialog(dialog, returnValue) {
+    if (!dialog) return;
+    if (typeof dialog.close === 'function' && dialog.open) {
+      dialog.close(returnValue || '');
+      return;
+    }
+    if (dialog.hasAttribute('open') || dialog.classList.contains('show')) {
+      dialog.removeAttribute('open');
+      dialog.classList.remove('overlay', 'show');
+      restoreModalFocus(dialog);
+    }
   }
   function fetchJson(path, options) {
     var init = options || {};
@@ -681,13 +811,15 @@ td.right { text-align:right; }
     el('btn-reload-pull').addEventListener('click', function () { triggerReload(false, true); });
     el('btn-reload-cancel').addEventListener('click', function () {
       pendingReloadGitPull = false;
-      el('reload-modal').className = 'overlay';
+      closeModalDialog(el('reload-modal'), 'cancel');
     });
     el('btn-reload-force').addEventListener('click', function () {
+      var dialog = el('reload-modal');
       var shouldPull = pendingReloadGitPull;
+      var savedTrigger = dialog && dialog._modalState ? dialog._modalState.trigger : null;
       pendingReloadGitPull = false;
-      el('reload-modal').className = 'overlay';
-      triggerReload(true, shouldPull);
+      closeModalDialog(dialog, 'force');
+      triggerReload(true, shouldPull, savedTrigger);
     });
   }
 
@@ -812,10 +944,14 @@ td.right { text-align:right; }
     });
   }
 
-  function triggerReload(force, gitPull) {
+  function triggerReload(force, gitPull, focusReturnTarget) {
     if (reloading) return Promise.resolve();
-    reloading = true;
     var activeBtn = el(gitPull ? 'btn-reload-pull' : 'btn-reload');
+    var activeEl = document.activeElement;
+    var trigger = focusReturnTarget || (
+      (activeEl && activeEl !== document.body && activeEl !== document.documentElement) ? activeEl : activeBtn
+    );
+    reloading = true;
     var original = activeBtn.textContent;
     activeBtn.textContent = gitPull ? '拉取并切流中…' : '切流中…';
     syncReloadButtons();
@@ -823,7 +959,7 @@ td.right { text-align:right; }
       var data = result.body || {};
       if (data.blocked) {
         if (data.at) lastBlockedAt = data.at;
-        showReloadBlocked(data, gitPull);
+        showReloadBlocked(data, gitPull, trigger);
       } else if (data.ok) {
         toast('热更新完成 · gen ' + data.generation + (data.schema_changed ? ' · 工具集已变更' : ''));
       } else {
@@ -835,14 +971,23 @@ td.right { text-align:right; }
         reloading = false;
         activeBtn.textContent = original;
         syncReloadButtons();
+        var currentActive = document.activeElement;
+        if (!isModalOpen(el('reload-modal')) && (!currentActive || currentActive === document.body || currentActive === document.documentElement)) {
+          restoreFocusTarget(trigger, el('btn-reload'));
+        }
       });
   }
 
-  function showReloadBlocked(data, gitPull) {
+  function showReloadBlocked(data, gitPull, trigger) {
     pendingReloadGitPull = Boolean(gitPull);
     text('reload-modal-lead', data.detail || '热更新已跳过。');
     text('reload-modal-detail', '活跃后台任务: ' + (data.active_tasks || 0) + '\n待确认提案: ' + (data.pending_approvals || 0) + '\n强制切流会中断以上任务，请确认后继续。');
-    el('reload-modal').className = 'overlay show';
+    openModalDialog(el('reload-modal'), {
+      trigger: trigger || null,
+      initialFocus: el('btn-reload-cancel'),
+      fallbackFocus: el('btn-reload'),
+      onCancel: function () { pendingReloadGitPull = false; }
+    });
   }
 
   // ---------- system ----------
