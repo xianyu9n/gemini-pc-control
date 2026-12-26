@@ -1841,4 +1841,85 @@ async def test_codemode_git_readonly_ignores_malicious_git_config(
     assert not diff_marker.exists()
 
 
+def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
+    tmp_path: Path, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    canary = outside / "canary.txt"
+    canary.write_text("OUTSIDE_CANARY\n", encoding="utf-8")
+
+    sandbox = Sandbox(settings, store)
+
+    # Symlink-following flags must be rejected even before touching workspace symlinks
+    for shell, cmd in (
+        ("git_bash", "find -L ."),
+        ("git_bash", "find -L . -maxdepth 2"),
+        ("git_bash", "find -H ."),
+        ("git_bash", "find . -follow"),
+        ("git_bash", "find . -FOLLOW"),
+        ("git_bash", "rg -L pattern"),
+        ("git_bash", "rg --follow pattern"),
+        ("git_bash", "rg -nL pattern"),
+        ("git_bash", "rg -iL pattern"),
+        ("git_bash", "rg -L OUTSIDE_CANARY"),
+        ("git_bash", "grep -R pattern ."),
+        ("git_bash", "grep -iR pattern ."),
+        ("git_bash", "grep --dereference-recursive pattern ."),
+        ("git_bash", "egrep -R pattern ."),
+        ("git_bash", "fgrep -R pattern ."),
+        ("git_bash", "tree -l"),
+        ("git_bash", "tree -al"),
+        ("git_bash", "du -L ."),
+        ("git_bash", "du -sL ."),
+        ("git_bash", "du --dereference ."),
+    ):
+        risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
+        assert risk == "high_risk", (shell, cmd, risk)
+
+    # Normal non-symlink workspace files, search patterns, and safe flags remain read_only
+    for shell, cmd in (
+        ("git_bash", "cat app.py"),
+        ("pwsh", "Get-Content app.py"),
+        ("git_bash", "grep foo app.py"),
+        ("git_bash", "grep -rn pattern ."),
+        ("git_bash", "rg pattern"),
+        ("git_bash", "rg -l pattern"),
+        ("git_bash", "find . -maxdepth 2"),
+        ("git_bash", "find . -lname '*.txt'"),
+        ("git_bash", "tree -L 2"),
+        ("git_bash", "du -sh ."),
+    ):
+        risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
+        assert risk == "read_only", (shell, cmd, risk)
+
+    # Bare filenames in cwd that are symlinks to outside or protected targets must not be read_only
+    try:
+        os.symlink(canary, ws / "link_marker")
+        os.symlink(outside, ws / "link_dir")
+        os.symlink(ws / ".env", ws / "link_env")
+        os.symlink(outside / "missing_target.txt", ws / "broken_outside")
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+
+    for shell, cmd in (
+        ("git_bash", "cat link_marker"),
+        ("git_bash", "ls link_dir"),
+        ("git_bash", "cat link_env"),
+        ("git_bash", "cat broken_outside"),
+        ("pwsh", "Get-Content link_marker"),
+        ("pwsh", 'Get-Content "link_marker"'),
+        ("pwsh", "Get-Content -Path:link_marker"),
+    ):
+        risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
+        assert risk == "high_risk", (shell, cmd, risk)
+
+
 

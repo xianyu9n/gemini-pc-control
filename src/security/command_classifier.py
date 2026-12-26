@@ -12,6 +12,8 @@ Design rules:
 
 from __future__ import annotations
 
+import errno
+import os
 import re
 import shlex
 from pathlib import Path
@@ -87,10 +89,11 @@ _GIT_CONFIG_FORBIDDEN_FLAGS = frozenset({
 
 _FIND_FORBIDDEN_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
-    "-fls", "-fprint", "-fprint0", "-fprintf",
+    "-fls", "-fprint", "-fprint0", "-fprintf", "-follow",
 })
+_FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS = frozenset({"-L", "-H"})
 
-_RG_FORBIDDEN_PREFIXES = ("--pre", "-f", "--file", "--ignore-file")
+_RG_FORBIDDEN_PREFIXES = ("--pre", "-f", "--file", "--ignore-file", "--follow")
 _SORT_FORBIDDEN_PREFIXES = ("-o", "--output", "--compress-program", "--files0-from")
 
 _BASH_READONLY_CMDS = frozenset({
@@ -236,16 +239,30 @@ def _looks_like_path(token: str) -> bool:
     return False
 
 
+def _strip_wrapping_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
+
 def _extract_path_candidates(arg: str) -> list[str]:
     candidates: list[str] = []
     if arg.startswith("-"):
-        # Inspect value portion of --flag=value or -f=value
+        # Inspect value portion of --flag=value, -f=value, or PowerShell -Param:value
         if "=" in arg:
             _, val = arg.split("=", 1)
+            val = _strip_wrapping_quotes(val)
+            if val:
+                candidates.append(val)
+        elif ":" in arg:
+            _, val = arg.split(":", 1)
+            val = _strip_wrapping_quotes(val)
             if val:
                 candidates.append(val)
         return candidates
-    candidates.append(arg)
+    cleaned = _strip_wrapping_quotes(arg)
+    if cleaned:
+        candidates.append(cleaned)
     return candidates
 
 
@@ -260,15 +277,50 @@ def _args_safe_for_readonly(args: list[str], sandbox: Sandbox, *, cwd: Path | No
             return False
         for candidate in _extract_path_candidates(arg):
             translated = translate_msys_path(candidate)
+            if not translated:
+                continue
             if _looks_like_path(translated):
                 check_target = translated
                 if cwd is not None and not Path(translated).is_absolute() and not translated.startswith("~"):
                     check_target = str(cwd / translated)
                 try:
                     sandbox.check_read(check_target)
-                except SecurityError:
+                except (SecurityError, OSError):
+                    return False
+            elif cwd is not None:
+                local_path = cwd / translated
+                try:
+                    os.lstat(local_path)
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG, errno.EINVAL):
+                        continue
+                    return False
+                except ValueError:
+                    return False
+                try:
+                    sandbox.check_read(str(local_path))
+                except (SecurityError, OSError):
                     return False
     return True
+
+
+def _has_forbidden_flags(
+    args: list[str],
+    *,
+    short_chars: str = "",
+    long_flags: tuple[str, ...] = (),
+) -> bool:
+    """Return True if *args* (before ``--``) contain any forbidden short or long flags."""
+    for arg in args:
+        if arg == "--":
+            break
+        low = arg.lower()
+        if any(low == flag or low.startswith(flag + "=") for flag in long_flags):
+            return True
+        if short_chars and arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+            if any(ch in arg[1:] for ch in short_chars):
+                return True
+    return False
 
 
 def _is_git_readonly(args: list[str]) -> bool:
@@ -370,11 +422,25 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
         except (SecurityError, OSError, ValueError):
             return False
     if cmd == "find":
-        if any(a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
+        if any(a in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
             return False
         return True
     if cmd == "rg":
         if any(a.lower() == p or a.lower().startswith(p + "=") for a in args for p in _RG_FORBIDDEN_PREFIXES):
+            return False
+        if _has_forbidden_flags(args, short_chars="L"):
+            return False
+        return True
+    if cmd in {"grep", "egrep", "fgrep"}:
+        if _has_forbidden_flags(args, short_chars="R", long_flags=("--dereference-recursive",)):
+            return False
+        return True
+    if cmd == "tree":
+        if _has_forbidden_flags(args, short_chars="l"):
+            return False
+        return True
+    if cmd == "du":
+        if _has_forbidden_flags(args, short_chars="L", long_flags=("--dereference",)):
             return False
         return True
     if cmd == "sort":
