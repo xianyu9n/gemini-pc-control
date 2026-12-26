@@ -146,6 +146,18 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "当前 TUNNEL_PROVIDER=none（本地模式）" in html
     assert "token-stats-card" in html
     assert "/audit/stats" in html
+    assert 'id="tok-trend-detail"' in html
+    assert 'id="tok-trend-summary"' in html
+    assert 'id="tok-trend-live"' in html
+    assert 'role="group"' in html
+    assert "document.createElement('button')" in html
+    assert "bar.setAttribute('aria-label'" in html
+    assert "bar.title =" not in html
+    assert "ArrowLeft" in html and "ArrowRight" in html and "Home" in html and "End" in html
+    assert "repeating-linear-gradient" in html
+    assert "button.tok-bar:focus-visible" in html
+    assert "@media (forced-colors: active)" in html
+    assert "tok-swatch" in html
 
 
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
