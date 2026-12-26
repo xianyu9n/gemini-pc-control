@@ -24,8 +24,11 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..mcp_server.proc import (
+    attach_cleanup_job,
+    close_subprocess_transport,
     decode_console,
     hidden_subprocess_kwargs,
+    read_stream_head_bounded,
     sanitized_subprocess_env,
     terminate_process_tree,
 )
@@ -72,6 +75,9 @@ DEFAULT_MAX_WRITE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
+MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
+MAX_GIT_STATUS_BYTES = 512 * 1024
+MAX_GIT_STDERR_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1_000_000
 _UTF8_BOM = b"\xef\xbb\xbf"
 
@@ -764,7 +770,13 @@ class WorkspaceBridge:
                     continue
         return matches
 
-    async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+    async def _run_git_readonly(
+        self,
+        args: list[str],
+        *,
+        max_stdout_bytes: int = MAX_GIT_STATUS_BYTES,
+        max_stderr_bytes: int = MAX_GIT_STDERR_BYTES,
+    ) -> tuple[int, str, str, bool]:
         env = sanitized_subprocess_env()
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -790,18 +802,51 @@ class WorkspaceBridge:
             env=env,
             **hidden_subprocess_kwargs(),
         )
+        job = attach_cleanup_job(proc.pid)
+
+        async def _collect() -> tuple[bytes, bool, bytes, bool]:
+            (out_b, out_t), (err_b, err_t) = await asyncio.gather(
+                read_stream_head_bounded(proc.stdout, max_stdout_bytes),
+                read_stream_head_bounded(proc.stderr, max_stderr_bytes),
+            )
+            await proc.wait()
+            return out_b, out_t, err_b, err_t
+
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SEC)
+            stdout_b, stdout_truncated, stderr_b, stderr_truncated = await asyncio.wait_for(
+                _collect(),
+                timeout=DEFAULT_GIT_TIMEOUT_SEC,
+            )
         except asyncio.TimeoutError:
+            if job is not None:
+                job.terminate(1)
+                job.close()
+                job = None
             await terminate_process_tree(proc)
             raise TimeoutError("git 只读命令执行超时") from None
-        return proc.returncode or 0, decode_console(stdout_b), decode_console(stderr_b)
+        finally:
+            if job is not None:
+                job.close()
+            close_subprocess_transport(proc)
+        return (
+            proc.returncode or 0,
+            decode_console(stdout_b, truncated=stdout_truncated),
+            decode_console(stderr_b, truncated=stderr_truncated),
+            stdout_truncated,
+        )
 
     async def _op_git_status(self) -> dict[str, Any]:
         self._consume_read_quota("ws.git_status", ".")
-        rc, out, err = await self._run_git_readonly(["status", "--porcelain=v1", "-b"])
+        rc, out, err, truncated = await self._run_git_readonly(
+            ["status", "--porcelain=v1", "-b"],
+            max_stdout_bytes=MAX_GIT_STATUS_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+        )
         if rc != 0:
             raise RuntimeError(err.strip() or f"git status 失败 (exit={rc})")
+        if truncated:
+            last_nl = out.rfind("\n")
+            out = out[: last_nl + 1] if last_nl != -1 else ""
         lines = out.splitlines()
         branch = ""
         entries: list[dict[str, str]] = []
@@ -812,9 +857,10 @@ class WorkspaceBridge:
                 entries.append({"status": line[:2], "path": line[3:]})
         return {
             "branch": branch,
-            "clean": len(entries) == 0,
+            "clean": len(entries) == 0 and not truncated,
             "entries": entries,
             "raw": out,
+            "truncated": truncated,
         }
 
     async def _op_git_diff(self, params: dict[str, Any]) -> str:
@@ -826,10 +872,14 @@ class WorkspaceBridge:
         if raw_path:
             target = self._resolve_in_workspace("ws.git_diff", str(raw_path), for_write=False)
             args.extend(["--", _normalize_rel(target, self.workspace_root)])
-        rc, out, err = await self._run_git_readonly(args)
+        rc, out, err, truncated = await self._run_git_readonly(
+            args,
+            max_stdout_bytes=MAX_GIT_DIFF_BYTES,
+            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+        )
         if rc != 0:
             raise RuntimeError(err.strip() or f"git diff 失败 (exit={rc})")
-        if len(out) > MAX_GIT_DIFF_CHARS:
+        if truncated or len(out) > MAX_GIT_DIFF_CHARS:
             return out[:MAX_GIT_DIFF_CHARS] + "\n... [git diff 已截断]"
         return out
 

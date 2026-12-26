@@ -1143,6 +1143,7 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
 ) -> None:
     import asyncio
 
+    from src.codemode import bridge as bridge_mod
     from src.mcp_server.proc import _SENSITIVE_ENV_KEYS
 
     for key in _SENSITIVE_ENV_KEYS:
@@ -1150,24 +1151,45 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
 
     captured: dict[str, Any] = {}
 
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
     class _FakeProc:
+        pid = 12345
         returncode = 0
 
-        async def communicate(self) -> tuple[bytes, bytes]:
-            return b"## master\n", b""
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"## master\n")
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    fake_proc = _FakeProc()
 
     async def _fake_create_subprocess_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
         captured["cmd"] = list(cmd)
         captured["kwargs"] = kwargs
-        return _FakeProc()
+        return fake_proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
 
     bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
-    rc, out, err = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
+    rc, out, err, truncated = await bridge._run_git_readonly(["status", "--porcelain=v1", "-b"])
     assert rc == 0
     assert out == "## master\n"
     assert err == ""
+    assert truncated is False
+    assert fake_proc._transport.closed is True
 
     cmd = captured["cmd"]
     assert cmd[:13] == [
@@ -1439,6 +1461,256 @@ async def test_bridge_grep_probes_64kib_and_defers_budget_accounting(
     capped_hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
     # z_empty.txt (1st non-binary) + z_large.txt (2nd non-binary in alphabetical order)
     assert [h["path"] for h in capped_hits] == ["mixed_grep/z_large.txt"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Head-bounded git stream helper, large diff/status truncation, and cleanup
+# ---------------------------------------------------------------------------
+
+
+async def test_read_stream_head_bounded_drains_and_handles_utf8_boundaries() -> None:
+    import asyncio
+
+    from src.mcp_server.proc import decode_console, read_stream_head_bounded
+
+    # None stream
+    assert await read_stream_head_bounded(None, 64) == (b"", False)
+
+    # Under limit
+    r_under = asyncio.StreamReader()
+    r_under.feed_data(b"hello")
+    r_under.feed_eof()
+    assert await read_stream_head_bounded(r_under, 10) == (b"hello", False)
+
+    # Exact limit
+    r_exact = asyncio.StreamReader()
+    r_exact.feed_data(b"0123456789")
+    r_exact.feed_eof()
+    assert await read_stream_head_bounded(r_exact, 10) == (b"0123456789", False)
+
+    # Over limit across multiple chunks: drains all data while keeping only head
+    r_over = asyncio.StreamReader()
+    for _ in range(16):
+        r_over.feed_data(b"A" * 4096)
+    r_over.feed_eof()
+    data, truncated = await read_stream_head_bounded(r_over, 1024)
+    assert truncated is True
+    assert data == b"A" * 1024
+    assert r_over.at_eof()
+
+    # Zero cap still drains stream and marks truncated if any byte was present
+    r_zero = asyncio.StreamReader()
+    r_zero.feed_data(b"xyz")
+    r_zero.feed_eof()
+    assert await read_stream_head_bounded(r_zero, 0) == (b"", True)
+    assert r_zero.at_eof()
+
+    # Truncated multi-byte UTF-8 sequence at buffer tail decodes cleanly without mojibake
+    utf8_raw = "你好世界".encode("utf-8")
+    assert decode_console(utf8_raw[:-1], truncated=True) == "你好世"
+    assert decode_console(utf8_raw[:-2], truncated=True) == "你好世"
+
+
+async def test_op_git_diff_large_diff_truncation_parity_and_bounded_memory(mcp: McpEnv) -> None:  # noqa: F811
+    import tracemalloc
+
+    from src.codemode.bridge import MAX_GIT_DIFF_CHARS
+
+    subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(mcp.workspace), check=True)
+
+    target = mcp.workspace / "large.txt"
+    target.write_text("seed\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "large.txt"], cwd=str(mcp.workspace), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
+
+    # Generate a ~4 MiB working-tree diff (> 16x MAX_GIT_DIFF_CHARS)
+    payload_line = ("0123456789abcdef" * 8) + "\n"
+    target.write_text(payload_line * 32_768, encoding="utf-8", newline="\n")
+
+    raw_env = dict(os.environ)
+    raw_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    raw_env["GIT_TERMINAL_PROMPT"] = "0"
+    raw_git = subprocess.run(
+        ["git", "diff", "--no-ext-diff", "--no-textconv", "--", "large.txt"],
+        cwd=str(mcp.workspace),
+        env=raw_env,
+        check=True,
+        capture_output=True,
+    )
+    expected = raw_git.stdout.decode("utf-8")[:MAX_GIT_DIFF_CHARS] + "\n... [git diff 已截断]"
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    tracemalloc.start()
+    try:
+        diff_out = await bridge._op_git_diff({"path": "large.txt"})
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert diff_out == expected
+    assert peak < 3 * 1024 * 1024, f"Peak Python memory {peak / (1024 * 1024):.2f} MiB exceeded 3 MiB"
+
+
+async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeJob:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.terminated: list[int] = []
+            self.closed = False
+
+        def terminate(self, exit_code: int = 1) -> None:
+            self.terminated.append(exit_code)
+
+        def close(self) -> None:
+            self.closed = True
+
+    jobs: list[_FakeJob] = []
+
+    def _fake_attach_job(pid: int) -> _FakeJob:
+        job = _FakeJob(pid)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", _fake_attach_job)
+
+    # 1. Non-zero exit with over-cap stdout must drain to completion, preserve rc/stderr, and close transport.
+    class _NonZeroProc:
+        pid = 22222
+        returncode = 128
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(b"X" * 4096)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_data(b"fatal: bad revision\n")
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+            self.waited = False
+
+        async def wait(self) -> int:
+            self.waited = True
+            return self.returncode
+
+    nz_proc = _NonZeroProc()
+
+    async def _spawn_nz(*_cmd: str, **_kwargs: Any) -> _NonZeroProc:
+        return nz_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_nz)
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    rc, out, err, truncated = await bridge._run_git_readonly(["diff"], max_stdout_bytes=128)
+    assert rc == 128
+    assert out == "X" * 128
+    assert err == "fatal: bad revision\n"
+    assert truncated is True
+    assert nz_proc.waited is True
+    assert nz_proc._transport.closed is True
+    assert len(jobs) == 1
+    assert jobs[0].pid == 22222
+    assert jobs[0].terminated == []
+    assert jobs[0].closed is True
+
+    # 2. Timeout must terminate process tree, raise TimeoutError, and close transport in finally.
+    terminated: list[Any] = []
+
+    class _HangingProc:
+        pid = 33333
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()  # never receives EOF
+            self.stderr = asyncio.StreamReader()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            await asyncio.sleep(60)
+            return 0
+
+    hang_proc = _HangingProc()
+
+    async def _spawn_hang(*_cmd: str, **_kwargs: Any) -> _HangingProc:
+        return hang_proc
+
+    async def _fake_terminate(proc: Any) -> None:
+        terminated.append(proc)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_hang)
+    monkeypatch.setattr(bridge_mod, "terminate_process_tree", _fake_terminate)
+    monkeypatch.setattr(bridge_mod, "DEFAULT_GIT_TIMEOUT_SEC", 0.05)
+
+    with pytest.raises(TimeoutError, match="git 只读命令执行超时"):
+        await bridge._run_git_readonly(["status"])
+
+    assert terminated == [hang_proc]
+    assert hang_proc._transport.closed is True
+    assert len(jobs) == 2
+    assert jobs[1].pid == 33333
+    assert jobs[1].terminated == [1]
+    assert jobs[1].closed is True
+
+
+async def test_op_git_status_truncation_drops_partial_trailing_line(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    raw_status = b"## master\n M alpha.py\n M beta.py\n?? gamma_very_long_name.py\n"
+
+    class _TruncStatusProc:
+        pid = 44444
+        returncode = 0
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(raw_status)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    async def _spawn_status(*_cmd: str, **_kwargs: Any) -> _TruncStatusProc:
+        return _TruncStatusProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_status)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+    # Cut mid-way through "?? gamma_very_long_name.py\n"
+    monkeypatch.setattr(bridge_mod, "MAX_GIT_STATUS_BYTES", len(b"## master\n M alpha.py\n M beta.py\n?? gam"))
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    result = await bridge._op_git_status()
+    assert result["branch"] == "master"
+    assert result["clean"] is False
+    assert result["truncated"] is True
+    assert result["entries"] == [
+        {"status": " M", "path": "alpha.py"},
+        {"status": " M", "path": "beta.py"},
+    ]
+    assert "gam" not in result["raw"]
 
 
 
