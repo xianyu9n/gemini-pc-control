@@ -55,6 +55,7 @@ CRITICAL_WRITE_SUFFIXES: frozenset[str] = frozenset({
 #: Relative path markers / shell startup files whose modification is always L3 critical.
 CRITICAL_WRITE_FILENAMES: frozenset[str] = frozenset({
     ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
+    ".gitattributes", ".gitmodules",
     "authorized_keys", "tasks.json",
 })
 
@@ -234,9 +235,9 @@ def is_critical_write_target(path: Path) -> str | None:
     if name_lower in CRITICAL_WRITE_FILENAMES:
         return f"写入高敏启动/任务配置文件 ({norm_name})，需要 PIN 确认"
     parts_lower = [_strip_trailing_dots_and_space(part).lower() for part in path.parts]
+    if ".git" in parts_lower:
+        return "写入 Git 仓库元数据目录 (.git)，需要 PIN 确认"
     for idx in range(len(parts_lower) - 1):
-        if parts_lower[idx] == ".git" and parts_lower[idx + 1] == "hooks":
-            return "写入 Git Hook 脚本 (.git/hooks)，需要 PIN 确认"
         if parts_lower[idx] == ".vscode" and parts_lower[idx + 1] == "tasks.json":
             return "写入 VS Code 自动任务配置 (.vscode/tasks.json)，需要 PIN 确认"
     return None

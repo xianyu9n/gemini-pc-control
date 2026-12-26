@@ -554,8 +554,16 @@ class WorkspaceBridge:
         return matches
 
     async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+        safe_config_args = (
+            "-c", "core.fsmonitor=false",
+            "-c", "diff.external=",
+            "-c", "core.pager=cat",
+            "-c", "core.sshCommand=",
+            "-c", f"core.hooksPath={os.devnull}",
+        )
         proc = await asyncio.create_subprocess_exec(
             "git",
+            *safe_config_args,
             *args,
             cwd=str(self.workspace_root),
             stdin=asyncio.subprocess.DEVNULL,
@@ -593,7 +601,7 @@ class WorkspaceBridge:
     async def _op_git_diff(self, params: dict[str, Any]) -> str:
         raw_path = params.get("path")
         self._consume_read_quota("ws.git_diff", str(raw_path) if raw_path else ".")
-        args = ["diff"]
+        args = ["diff", "--no-ext-diff", "--no-textconv"]
         if bool(params.get("staged", False)):
             args.append("--cached")
         if raw_path:
