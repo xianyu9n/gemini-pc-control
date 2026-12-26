@@ -742,13 +742,24 @@ def test_shell_engine_checkbox_target_size_and_spacing_layout(tmp_path: Path) ->
             browser,
             "--headless=new",
             "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={tmp_path / f'profile_{width}x{height}'}",
             f"--window-size={width},{height}",
             "--dump-dom",
             probe_url,
         ]
         if sys.platform != "win32":
             cmd.insert(2, "--no-sandbox")
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=True,
+        )
         match = re.search(r'<pre id="layout-metrics">(.*?)</pre>', proc.stdout, re.DOTALL)
         assert match is not None, f"Missing layout-metrics output at {width}x{height}"
         return json.loads(html_lib.unescape(match.group(1)))
