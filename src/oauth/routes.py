@@ -104,7 +104,7 @@ def _page(title: str, body: str, *, status: int = 200, headers: dict[str, str] |
 """ + extra_head + """
 <title>""" + _esc(title) + """</title>
 <style>
-:root { color-scheme: dark; }
+:root { color-scheme: dark; --control-border:#5a7296; --accent:#38bdf8; }
 * { box-sizing: border-box; }
 body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
   background:radial-gradient(1200px 600px at 50% -10%, #123b2f 0%, #0b1220 55%, #080d16 100%);
@@ -127,18 +127,25 @@ p.lead { color:#a9bad3; font-size:13.5px; line-height:1.7; margin:0 0 16px; }
 .warn { margin:16px 0; padding:12px 14px; border-radius:10px; border:1px solid #7f1d1d; background:#2a0f12;
   color:#fecaca; font-size:12.5px; line-height:1.7; }
 label { display:block; font-size:13px; color:#a9bad3; margin:14px 0 6px; }
-input[type=password] { width:100%; padding:12px 14px; border-radius:10px; border:1px solid #24344f;
-  background:#0a1320; color:#e6edf7; font-size:14px; outline:none; }
-input[type=password]:focus { border-color:#38bdf8; }
+input[type=password] { width:100%; padding:12px 14px; border-radius:10px; border:1px solid var(--control-border);
+  background:#0a1320; color:#e6edf7; font-size:14px; }
+input[type=password]:focus { border-color:var(--accent); outline:2px solid var(--accent); outline-offset:2px; }
 .err { margin-top:12px; padding:10px 12px; border-radius:9px; background:#2a0f12; border:1px solid #7f1d1d;
   color:#fecaca; font-size:13px; }
 .actions { display:flex; gap:12px; margin-top:20px; }
 button { flex:1; padding:12px 16px; border-radius:10px; border:1px solid transparent; font-size:14px; cursor:pointer; }
+button:focus-visible, a.approve:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .approve { background:#0ea472; color:#04120c; font-weight:700; border-color:#0ea472; }
 .approve:hover { background:#12c489; }
-.deny { background:#1b2638; color:#cbd5e1; border-color:#2c3b54; }
+.deny { background:#1b2638; color:#cbd5e1; border-color:var(--control-border); }
 .deny:hover { background:#253248; }
 .hint { margin-top:16px; font-size:11.5px; color:#6f83a0; line-height:1.6; }
+@media (forced-colors: active) {
+  :root { --control-border:ButtonBorder; --accent:Highlight; }
+  input[type=password], button, .deny, .approve { border-color:ButtonBorder; }
+  input[type=password]:focus, button:focus-visible, a.approve:focus-visible { outline:2px solid Highlight; outline-offset:2px; border-color:Highlight; }
+  .approve:hover { background:Highlight; border-color:Highlight; color:HighlightText; }
+}
 @media (prefers-reduced-motion: no-preference) { .card { animation:rise .25s ease-out; } }
 @keyframes rise { from { transform:translateY(8px); opacity:.7; } to { transform:none; opacity:1; } }
 </style></head><body><div class="card">

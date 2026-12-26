@@ -242,6 +242,38 @@ async def test_authorize_redirects_to_chinese_approval_page(oauth: LiveOAuth) ->
     assert page.headers["cache-control"] == "no-store"
 
 
+async def test_approval_page_a11y_control_borders_and_forced_colors(oauth: LiveOAuth) -> None:
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+    ticket = await authorize(oauth, client, challenge)
+    page = await oauth.client.get("/approve", params={"ticket": ticket})
+    assert page.status_code == 200
+    html = page.text
+
+    assert "--control-border:#5a7296;" in html
+    assert "border:1px solid var(--control-border);" in html
+    assert ".deny { background:#1b2638; color:#cbd5e1; border-color:var(--control-border); }" in html
+    assert ".card { width:100%; max-width:520px; background:rgba(17,26,43,.92); border:1px solid #1f2c45;" in html
+    assert "input[type=password]:focus { border-color:var(--accent); outline:2px solid var(--accent); outline-offset:2px; }" in html
+    assert "@media (forced-colors: active)" in html
+    assert "ButtonBorder" in html
+    assert "Highlight" in html
+
+    def _rel_luminance(hex_color: str) -> float:
+        raw = hex_color.lstrip("#")
+        channels = [int(raw[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def _contrast(c1: str, c2: str) -> float:
+        l1, l2 = sorted((_rel_luminance(c1), _rel_luminance(c2)), reverse=True)
+        return (l1 + 0.05) / (l2 + 0.05)
+
+    for surface in ("#111a2b", "#0a1320", "#1b2638"):
+        assert _contrast("#5a7296", surface) >= 3.0
+
+
+
 async def test_authorize_rejects_unregistered_redirect(oauth: LiveOAuth) -> None:
     client = await register(oauth)
     _verifier, challenge = pkce_pair()

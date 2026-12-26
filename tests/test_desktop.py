@@ -148,6 +148,42 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "/audit/stats" in html
 
 
+async def test_panel_html_a11y_contrast_tokens_and_hover_states(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+
+    assert "--line:#1f2c45;" in html
+    assert "--control-border:#5a7296;" in html
+    assert "button { cursor:pointer; border-radius:10px; border:1px solid var(--control-border);" in html
+    assert "button.primary:hover { background:var(--accent); border-color:var(--accent); color:#04120c; }" in html
+    assert ".modal .approve:hover { background:var(--accent); border-color:var(--accent); color:#04120c; }" in html
+    assert "#select-shell, #decision-timeout, #decision-threshold" in html
+    assert '<select id="select-shell">' in html
+    assert ".card { background:var(--panel); border:1px solid var(--line);" in html
+    assert "border-bottom:1px solid var(--line);" in html
+    assert "button:focus-visible, input:focus-visible, select:focus-visible" in html
+    assert "@media (forced-colors: active)" in html
+    assert "ButtonBorder" in html
+    assert "Highlight" in html
+
+    def _rel_luminance(hex_color: str) -> float:
+        raw = hex_color.lstrip("#")
+        channels = [int(raw[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def _contrast(c1: str, c2: str) -> float:
+        l1, l2 = sorted((_rel_luminance(c1), _rel_luminance(c2)), reverse=True)
+        return (l1 + 0.05) / (l2 + 0.05)
+
+    for surface in ("#0f1726", "#0b1524", "#121c2e", "#16233a"):
+        assert _contrast("#5a7296", surface) >= 3.0
+    assert _contrast("#e0f2fe", "#0e7490") >= 4.5
+    assert _contrast("#04120c", "#38bdf8") >= 4.5
+
+
+
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
     response = await desktop.admin.patch("/api/state", json={"sandbox_mode": "full_disk"})
     assert response.status_code == 200
