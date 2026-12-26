@@ -2589,6 +2589,229 @@ def test_command_guard_allows_non_root_and_false_switch_variants(command: str, s
     check_command(command, shell=shell)
 
 
+# ---------------------------------------------------------------------------
+# Wrapper unwrapping & critical command classification hardening (L3 bypasses)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("command", [
+    r"find . -maxdepth 0 -exec shutdown /s /t 0 \;",
+    r"find . -execdir shutdown /s /t 0 \;",
+    "find . -ok rm -rf / {} +",
+    r"find . -okdir format C: \;",
+    r"find . -exec echo {} \; -exec shutdown /s /t 0 \;",
+    r"find . -exec sh -c 'rm -rf /' \;",
+    r"timeout 10 find . -exec shutdown /s /t 0 \;",
+    r"find . -exec find . -exec find . -exec find . -exec find . -exec echo hi \; \; \; \; \;",
+])
+def test_command_guard_blocks_destructive_inside_find_exec(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="git_bash")
+    with pytest.raises(SecurityError):
+        check_command(command)
+
+
+@pytest.mark.parametrize("shell,command", [
+    # find actions & file-writing flags
+    ("git_bash", r"find . -maxdepth 0 -exec sh -c 'printf find_exec_bypass > canary_find_exec.txt' \;"),
+    ("git_bash", "find . -maxdepth 1 -name canary_delete_me.txt -delete"),
+    ("git_bash", r"find . -execdir echo {} \;"),
+    ("git_bash", r"find . -ok echo {} \;"),
+    ("git_bash", r"find . -okdir echo {} \;"),
+    ("git_bash", "find . -fls out.txt"),
+    ("git_bash", "find . -fprint out.txt"),
+    ("git_bash", "find . -fprint0 out.txt"),
+    ("git_bash", "find . -fprintf out.txt '%p\\n'"),
+    ("git_bash", r"find . -exec \;"),
+    ("git_bash", "find -L .ai/tmp/scratch -delete"),
+    # git config & execution-override flags
+    ("git_bash", "git -c alias.canary='!printf git_c_bypass > canary_git_c.txt' canary"),
+    ("git_bash", "git -ccore.pager=evil log"),
+    ("git_bash", "git --config-env=core.sshCommand=CMD fetch"),
+    ("git_bash", "git --exec-path=/tmp/evil status"),
+    ("git_bash", "git clone --upload-pack=evil https://example.com/repo.git"),
+    ("git_bash", "git push --receive-pack=evil origin main"),
+    ("git_bash", "git diff --ext-diff"),
+    # python -m package/network modules
+    ("git_bash", "python -m pip install --dry-run --no-index nonexistent_pkg"),
+    ("git_bash", "python3 -m pip uninstall requests"),
+    ("git_bash", "py -3 -m pip --timeout 30 install requests"),
+    ("git_bash", "python3 -um pip install requests"),
+    ("git_bash", "python3 -mpip install requests"),
+    ("git_bash", "python -m ensurepip"),
+    ("git_bash", "python3 -m http.server 8000"),
+    ("pwsh", "python -m pip install --dry-run --no-index nonexistent_pkg"),
+    # Script interpreters inline execution
+    ("git_bash", """awk 'BEGIN{system("printf awk_bypass > canary_awk.txt")}'"""),
+    ("git_bash", "gawk -F: '{print $1}' data.txt"),
+    ("git_bash", "mawk -e 'BEGIN{print 1}'"),
+    ("git_bash", "nawk '{print $0}' data.txt"),
+    ("git_bash", "perl -e 'system(\"echo hi\")'"),
+    ("git_bash", "perl -pe 's/a/b/g' data.txt"),
+    ("git_bash", "ruby -e 'system(\"echo hi\")'"),
+    ("git_bash", "php -r 'system(\"echo hi\");'"),
+    ("git_bash", "lua -e 'os.execute(\"echo hi\")'"),
+    # PowerShell execution & object-instantiation cmdlets
+    ("pwsh", "Invoke-Command -ScriptBlock { Get-Date }"),
+    ("pwsh", "icm -ScriptBlock { Get-Date }"),
+    ("pwsh", "Start-Job -ScriptBlock { Get-Date }"),
+    ("pwsh", "sajb -ScriptBlock { Get-Date }"),
+    ("pwsh", "Start-ThreadJob -ScriptBlock { Get-Date }"),
+    ("pwsh", "New-Object System.Net.WebClient"),
+    ("pwsh", 'Add-Type -TypeDefinition "public class X {}"'),
+    ("pwsh", "Register-ObjectEvent -InputObject $x -EventName Disposed"),
+    ("pwsh", "Invoke-WmiMethod -Class Win32_Process -Name Create"),
+    ("pwsh", "Invoke-CimMethod -ClassName Win32_Process -MethodName Create"),
+])
+def test_classifier_hardened_critical_vectors(
+    shell: str, command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "critical", (shell, command, risk)
+
+
+@pytest.mark.parametrize("expected_risk,shell,command", [
+    # Standard read-only developer commands remain L0
+    ("read_only", "git_bash", "find . -name '*.py'"),
+    ("read_only", "git_bash", "git status"),
+    ("read_only", "git_bash", "git -C . status"),
+    ("read_only", "git_bash", "python --version"),
+    ("read_only", "git_bash", "pytest --version"),
+    # Standard workspace-mutating / test developer commands remain L2
+    ("high_risk", "git_bash", "pytest"),
+    ("high_risk", "git_bash", "python -m pytest"),
+    ("high_risk", "git_bash", "python -m pip list"),
+    ("high_risk", "git_bash", 'git commit -m "msg"'),
+    ("high_risk", "git_bash", "git branch -c main feat"),
+    ("high_risk", "git_bash", "find .ai/tmp/scratch -delete"),
+    ("high_risk", "git_bash", "find .tmp/scratch -name '*.log' -delete"),
+    ("high_risk", "git_bash", "awk --version"),
+    ("high_risk", "git_bash", "awk -f script.awk input.txt"),
+    ("high_risk", "git_bash", "perl script.pl"),
+    ("high_risk", "git_bash", "ruby script.rb"),
+    ("high_risk", "git_bash", "php script.php"),
+    ("high_risk", "git_bash", "lua script.lua"),
+])
+def test_classifier_preserves_safe_dev_commands(
+    expected_risk: str, shell: str, command: str, settings: Settings, store: StateStore
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    sandbox = Sandbox(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    (ws / ".ai" / "tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+    (ws / ".tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == expected_risk, (shell, command, risk)
+
+
+@pytest.mark.parametrize("tool_name", ["run_command", "run_bash", "start_background_task"])
+@pytest.mark.parametrize("label,command,created_canary,preserved_canary", [
+    (
+        "find_exec",
+        r"find . -maxdepth 0 -exec sh -c 'printf find_exec_bypass > canary_find_exec.txt' \;",
+        "canary_find_exec.txt",
+        None,
+    ),
+    (
+        "find_delete",
+        "find . -maxdepth 1 -name canary_delete_me.txt -delete",
+        None,
+        "canary_delete_me.txt",
+    ),
+    (
+        "git_c",
+        "git -c alias.canary='!printf git_c_bypass > canary_git_c.txt' canary",
+        "canary_git_c.txt",
+        None,
+    ),
+    (
+        "python_m_pip",
+        "python -m pip install --dry-run --no-index nonexistent_pkg",
+        None,
+        None,
+    ),
+    (
+        "awk_system",
+        """awk 'BEGIN{system("printf awk_bypass > canary_awk.txt")}'""",
+        "canary_awk.txt",
+        None,
+    ),
+])
+async def test_shell_tools_require_pin_for_hardened_bash_vectors(
+    tool_name: str,
+    label: str,
+    command: str,
+    created_canary: str | None,
+    preserved_canary: str | None,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+
+    created_path = ws / created_canary if created_canary else None
+    if created_path is not None and created_path.exists():
+        created_path.unlink()
+
+    preserved_path = ws / preserved_canary if preserved_canary else None
+    if preserved_path is not None:
+        preserved_path.write_text("must_not_delete\n", encoding="utf-8")
+
+    args: dict[str, object] = {"command": command, "cwd": str(ws)}
+    if tool_name in {"run_command", "start_background_task"}:
+        args["shell"] = "git_bash"
+
+    call_result = await service.server.call_tool(tool_name, args)
+    assert call_result.is_error is False, (tool_name, label, call_result)
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required", (tool_name, label, payload)
+    assert payload["risk_level"] == "critical", (tool_name, label, payload)
+    assert payload["requires_pin"] is True, (tool_name, label, payload)
+    if created_path is not None:
+        assert created_path.exists() is False, (tool_name, label)
+    if preserved_path is not None:
+        assert preserved_path.exists() is True, (tool_name, label)
+
+
+@pytest.mark.parametrize("tool_name", ["run_command", "run_powershell", "start_background_task"])
+@pytest.mark.parametrize("label,command", [
+    ("invoke_command", "Invoke-Command -ScriptBlock { Get-Date }"),
+    ("new_object", "New-Object System.Net.WebClient"),
+])
+async def test_shell_tools_require_pin_for_hardened_pwsh_vectors(
+    tool_name: str,
+    label: str,
+    command: str,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+
+    args: dict[str, object] = {"command": command, "cwd": str(ws)}
+    if tool_name in {"run_command", "start_background_task"}:
+        args["shell"] = "pwsh"
+
+    call_result = await service.server.call_tool(tool_name, args)
+    assert call_result.is_error is False, (tool_name, label, call_result)
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required", (tool_name, label, payload)
+    assert payload["risk_level"] == "critical", (tool_name, label, payload)
+    assert payload["requires_pin"] is True, (tool_name, label, payload)
+
+
 
 
 

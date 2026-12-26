@@ -38,6 +38,8 @@ _CMD_PRE_FLAGS = frozenset({
 _CMD_EXEC_FLAGS = frozenset({"/c", "/k", "/r"})
 _POSIX_SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ash"})
 _PWSH_SHELLS = frozenset({"pwsh", "powershell"})
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+_FIND_EXEC_TERMINATORS = frozenset({";", "+", r"\;", r"\+"})
 _LEADING_GROUPING_TOKENS = frozenset({"{", "}", "(", ")", "!"})
 _POSIX_PREFIX_KEYWORDS = frozenset({
     "!", "if", "then", "elif", "else", "do", "while", "until", "coproc",
@@ -453,6 +455,28 @@ def _extract_pwsh_nested(tokens: list[str]) -> tuple[str | None, bool]:
     return None, False
 
 
+def _extract_find_nested(tokens: list[str]) -> tuple[list[str], bool, str]:
+    """Extract nested command strings from ``find`` ``-exec``/``-execdir``/``-ok``/``-okdir`` clauses."""
+    nested: list[str] = []
+    idx = 1
+    n = len(tokens)
+    while idx < n:
+        low = tokens[idx].lower()
+        if low in _FIND_EXEC_FLAGS:
+            start = idx + 1
+            scan = start
+            while scan < n and tokens[scan] not in _FIND_EXEC_TERMINATORS:
+                scan += 1
+            cmd_tokens = tokens[start:scan]
+            if not cmd_tokens:
+                return nested, True, f"missing command for find {tokens[idx]}"
+            nested.append(shlex.join(cmd_tokens))
+            idx = scan + 1 if scan < n else n
+            continue
+        idx += 1
+    return nested, False, ""
+
+
 def _consume_wrapper_options(
     wrapper: str,
     spec: _WrapperSpec,
@@ -714,6 +738,17 @@ def unwrap_command_tokens(
                 )
             if nested:
                 nested_commands.append(nested)
+        elif cmd == "find":
+            find_nested, find_ambiguous, find_reason = _extract_find_nested(work[idx:])
+            nested_commands.extend(find_nested)
+            if find_ambiguous:
+                return UnwrapResult(
+                    tokens=work[idx:],
+                    saw_wrappers=tuple(saw_wrappers),
+                    nested_commands=tuple(nested_commands),
+                    ambiguous=True,
+                    reason=find_reason,
+                )
         break
 
     return UnwrapResult(

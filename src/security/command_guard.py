@@ -345,6 +345,10 @@ def _split_command_segments(command: str, *, is_pwsh: bool) -> tuple[list[str], 
                 buf.append(ch)
                 i += 1
                 continue
+            if ch == "{" and i + 1 < n and command[i + 1] == "}":
+                buf.append("{}")
+                i += 2
+                continue
             if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
                 if ch in ("(", "{"):
                     group_depth += 1
