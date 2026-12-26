@@ -148,7 +148,11 @@ async def _taskkill_tree(pid: int) -> None:
             pass
         return
     try:  # pragma: no cover - non Windows
-        os.killpg(os.getpgid(pid), 9)
+        pgid = os.getpgid(pid)
+        if pgid != os.getpgid(0):
+            os.killpg(pgid, 9)
+        else:
+            os.kill(pid, 9)
     except (OSError, ProcessLookupError):  # pragma: no cover
         pass
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 from collections import deque
 from typing import Any
@@ -17,7 +18,7 @@ from ..mcp_server.proc import (
     sanitized_subprocess_env,
     terminate_process_tree,
 )
-from .base import TunnelProvider, TunnelState
+from .base import TunnelProvider, TunnelState, shield_cleanup
 
 logger = logging.getLogger("src.tunnel.ngrok")
 
@@ -63,6 +64,9 @@ class NgrokTunnel(TunnelProvider):
             "--url", self.settings.public_base_url,
             "--log", "stdout",
         ]
+        spawn_kwargs: dict[str, Any] = dict(hidden_subprocess_kwargs())
+        if os.name != "nt":
+            spawn_kwargs["start_new_session"] = True
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *args,
@@ -70,28 +74,32 @@ class NgrokTunnel(TunnelProvider):
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                **hidden_subprocess_kwargs(),
+                **spawn_kwargs,
             )
         except OSError as exc:
             return self._set("error", "启动 ngrok 失败: " + str(exc))
         self._drain_task = asyncio.create_task(self._drain(), name="ngrok-log")
         deadline = asyncio.get_running_loop().time() + 30.0
-        async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
-            while asyncio.get_running_loop().time() < deadline:
-                if self._process.returncode is not None:
-                    detail = "".join(self._log)[-500:]
-                    await self._cleanup_process()
-                    return self._set("error", "ngrok 进程已退出: " + (detail or "未知原因"))
-                try:
-                    response = await client.get(NGROK_API)
-                    tunnels: list[dict[str, Any]] = response.json().get("tunnels", [])
-                    for tunnel in tunnels:
-                        public_url = str(tunnel.get("public_url") or "")
-                        if public_url == self.settings.public_base_url:
-                            return self._set("online", "ngrok tunnel 已就绪: " + public_url)
-                except (httpx.HTTPError, ValueError, KeyError):
-                    pass
-                await asyncio.sleep(0.5)
+        try:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
+                while asyncio.get_running_loop().time() < deadline:
+                    if self._process.returncode is not None:
+                        detail = "".join(self._log)[-500:]
+                        await self._cleanup_process()
+                        return self._set("error", "ngrok 进程已退出: " + (detail or "未知原因"))
+                    try:
+                        response = await client.get(NGROK_API)
+                        tunnels: list[dict[str, Any]] = response.json().get("tunnels", [])
+                        for tunnel in tunnels:
+                            public_url = str(tunnel.get("public_url") or "")
+                            if public_url == self.settings.public_base_url:
+                                return self._set("online", "ngrok tunnel 已就绪: " + public_url)
+                    except (httpx.HTTPError, ValueError, KeyError):
+                        pass
+                    await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            await shield_cleanup(self._cleanup_process())
+            raise
         # Never leave a timed-out ngrok process running in the background!
         await self._cleanup_process()
         return self._set("error", "ngrok 30 秒内未建立隧道（已清理进程，请检查 authtoken 与静态域名）")

@@ -325,20 +325,27 @@ class DesktopRuntime:
             if not self.tunnel.auto_recover:
                 delay = interval
                 continue
+            generation = self.tunnel.generation
             try:
                 state = await self.tunnel.refresh()
             except Exception:  # noqa: BLE001 - keep watching even if one check fails
                 logger.exception("隧道健康检查失败")
                 state = self.tunnel.snapshot()
+            if not self.tunnel.auto_recover:
+                delay = interval
+                continue
             if state.get("status") == "online":
                 delay = interval
                 continue
             logger.warning("公网隧道离线（%s），尝试自动重开", state.get("message") or state.get("status"))
             try:
-                state = await self.tunnel.start()
+                state = await self.tunnel.recover(expected_generation=generation)
             except Exception:  # noqa: BLE001
                 logger.exception("自动重开隧道失败")
                 state = self.tunnel.snapshot()
+            if not self.tunnel.auto_recover:
+                delay = interval
+                continue
             if self.supervisor is not None:
                 try:
                     await self.supervisor.sync_tunnel_status(self.store.tunnel_status)
