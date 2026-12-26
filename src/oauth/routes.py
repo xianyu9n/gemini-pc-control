@@ -141,11 +141,11 @@ button { flex:1; padding:12px 16px; border-radius:10px; border:1px solid transpa
 .hint { margin-top:16px; font-size:11.5px; color:#6f83a0; line-height:1.6; }
 @media (prefers-reduced-motion: no-preference) { .card { animation:rise .25s ease-out; } }
 @keyframes rise { from { transform:translateY(8px); opacity:.7; } to { transform:none; opacity:1; } }
-</style></head><body><div class="card">
+</style></head><body><main class="card">
 <div class="brand"><div class="logo">&gt;_</div><div><h1>Gemini PC Control</h1>
 <div class="sub">本机 MCP 远程控制 · 主人授权页</div></div></div>
 """ + body + """
-</div></body></html>"""
+</main></body></html>"""
     final_headers = {
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",

@@ -148,6 +148,25 @@ async def test_panel_html_served(desktop: DesktopEnv) -> None:
     assert "/audit/stats" in html
 
 
+async def test_panel_html_accessibility_landmarks_and_row_labels(desktop: DesktopEnv) -> None:
+    response = await desktop.admin.get("/ui")
+    assert response.status_code == 200
+    html = response.text
+    assert '<a class="skip-link" href="#main-content">跳至主要内容</a>' in html
+    assert '<main id="main-content" tabindex="-1">' in html
+    assert '<footer class="footer">' in html
+    assert '<div class="footer">' not in html
+    assert "function setRowActionLabel(" in html
+    assert "setRowActionLabel(remove, '移除', path)" in html
+    assert "setRowActionLabel(view, '日志', task.command)" in html
+    assert "setRowActionLabel(stop, '停止', task.command)" in html
+    assert "setRowActionLabel(btn, '撤销', lease.summary || lease.lease_id)" in html
+    assert "setRowActionLabel(btn, '撤销', entry.path)" in html
+    assert "view.setAttribute('aria-expanded', 'false')" in html
+    assert "view.setAttribute('aria-controls', tailId)" in html
+    assert "view.setAttribute('aria-expanded', 'true')" in html
+
+
 async def test_patch_state_hot_switch(desktop: DesktopEnv) -> None:
     response = await desktop.admin.patch("/api/state", json={"sandbox_mode": "full_disk"})
     assert response.status_code == 200

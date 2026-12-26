@@ -9,6 +9,10 @@
 * { box-sizing: border-box; }
 body { margin:0; min-height:100vh; background:radial-gradient(1200px 700px at 70% -20%, #0f342b 0%, #080d16 60%); color:var(--text); font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; }
 .app { max-width:1180px; margin:0 auto; padding:18px 20px 28px; }
+.skip-link { position:fixed; top:12px; left:12px; z-index:100; padding:8px 14px; border-radius:8px; background:#0c4a6e; color:#f0f9ff; border:2px solid #38bdf8; font-size:13px; font-weight:600; text-decoration:none; clip-path:inset(50%); width:1px; height:1px; overflow:hidden; white-space:nowrap; }
+.skip-link:focus, .skip-link:focus-visible { clip-path:none; width:auto; height:auto; overflow:visible; outline:2px solid #7dd3fc; outline-offset:2px; }
+main:focus { outline:none; }
+main:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:14px; }
 header { display:flex; align-items:center; gap:14px; margin-bottom:16px; flex-wrap:wrap; }
 .logo { width:42px; height:42px; border-radius:12px; border:1px solid #1f3b35; background:linear-gradient(135deg,#123b2f,#0b1220); display:grid; place-items:center; color:#5eead4; font-family:Consolas,monospace; font-weight:700; font-size:16px; }
 .title h1 { font-size:19px; margin:0; letter-spacing:.01em; }
@@ -113,6 +117,7 @@ td.right { text-align:right; }
 </head>
 <body>
 <div class="app">
+  <a class="skip-link" href="#main-content">跳至主要内容</a>
   <header>
     <div class="logo">&gt;_</div>
     <div class="title"><h1>Gemini PC Control</h1><div class="sub">本机 MCP 控制台 · 仅 127.0.0.1 可访问 · 关窗即断网</div></div>
@@ -122,7 +127,7 @@ td.right { text-align:right; }
         <button id="btn-estop" class="danger">急停</button>
     </div>
   </header>
-  <main>
+  <main id="main-content" tabindex="-1">
     <section class="card">
       <h2><span class="dot"></span>连接与公网隧道</h2>
       <div class="addr"><code id="mcp-url">加载中…</code><button id="btn-copy" class="small">复制</button></div>
@@ -286,7 +291,7 @@ td.right { text-align:right; }
       <div id="audit-list" class="audit"><div class="empty">暂无记录</div></div>
     </section>
   </main>
-  <div class="footer"><span id="footer-version">Gemini PC Control</span><span id="footer-clock">-</span></div>
+  <footer class="footer"><span id="footer-version">Gemini PC Control</span><span id="footer-clock">-</span></footer>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -319,6 +324,12 @@ td.right { text-align:right; }
   function el(id) { return document.getElementById(id); }
   function text(id, value) { var node = el(id); if (node) node.textContent = value == null ? '-' : String(value); }
   function setClass(id, cls) { var node = el(id); if (node) node.className = cls; }
+  function setRowActionLabel(button, visibleText, targetLabel) {
+    var label = String(visibleText || '');
+    var target = targetLabel == null ? '' : String(targetLabel).trim();
+    button.textContent = label;
+    button.setAttribute('aria-label', target ? (label + ' ' + target) : label);
+  }
   function toast(message) {
     var node = el('toast');
     node.textContent = message;
@@ -527,7 +538,7 @@ td.right { text-align:right; }
       label.title = path;
       var remove = document.createElement('button');
       remove.className = 'small ghost';
-      remove.textContent = '移除';
+      setRowActionLabel(remove, '移除', path);
       remove.addEventListener('click', function () {
         var rest = workspaces.filter(function (item2) { return item2 !== path; });
         patchState({ workspaces: rest }, '已移除工作区');
@@ -907,7 +918,7 @@ td.right { text-align:right; }
           container.appendChild(empty);
           return;
         }
-        data.tasks.slice().reverse().forEach(function (task) {
+        data.tasks.slice().reverse().forEach(function (task, index) {
           var box = document.createElement('div');
           box.className = 'task';
           var line = document.createElement('div');
@@ -922,12 +933,15 @@ td.right { text-align:right; }
           var meta = document.createElement('span');
           meta.className = 'k';
           meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
+          var tailId = 'task-log-' + String(task.task_id != null ? task.task_id : index).replace(/[^A-Za-z0-9_-]/g, '_');
           var view = document.createElement('button');
           view.className = 'small ghost';
-          view.textContent = '日志';
+          setRowActionLabel(view, '日志', task.command);
+          view.setAttribute('aria-expanded', 'false');
+          view.setAttribute('aria-controls', tailId);
           var stop = document.createElement('button');
           stop.className = 'small';
-          stop.textContent = '停止';
+          setRowActionLabel(stop, '停止', task.command);
           stop.disabled = task.status !== 'running';
           stop.addEventListener('click', function () {
             postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
@@ -936,12 +950,18 @@ td.right { text-align:right; }
             }).catch(function (err) { toast(err.message); });
           });
           var tail = document.createElement('pre');
+          tail.id = tailId;
           tail.style.display = 'none';
           view.addEventListener('click', function () {
-            if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
+            if (tail.style.display !== 'none') {
+              tail.style.display = 'none';
+              view.setAttribute('aria-expanded', 'false');
+              return;
+            }
             fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
               tail.textContent = detail.tail || '（暂无输出）';
               tail.style.display = 'block';
+              view.setAttribute('aria-expanded', 'true');
             }).catch(function (err) { toast(err.message); });
           });
           line.appendChild(badge);
@@ -1178,7 +1198,7 @@ td.right { text-align:right; }
           label.title = JSON.stringify(lease);
           var btn = document.createElement('button');
           btn.className = 'small ghost';
-          btn.textContent = '撤销';
+          setRowActionLabel(btn, '撤销', lease.summary || lease.lease_id);
           btn.addEventListener('click', function () {
             postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
               toast('已撤销租约');
@@ -1219,7 +1239,7 @@ td.right { text-align:right; }
           label.title = entry.path;
           var btn = document.createElement('button');
           btn.className = 'small ghost';
-          btn.textContent = '撤销';
+          setRowActionLabel(btn, '撤销', entry.path);
           btn.disabled = Boolean(entry.restored);
           btn.addEventListener('click', function () {
             postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {

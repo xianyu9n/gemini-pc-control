@@ -905,3 +905,37 @@ async def test_concurrent_async_oauth_writes_and_non_blocking_event_loop(
     for idx in range(10):
         assert f"concurrent-{idx}" in persisted["clients"]
 
+
+async def test_oauth_pages_use_main_landmark_and_preserve_csp(oauth: LiveOAuth) -> None:
+    """All five OAuth HTML pages must wrap card content in <main class="card"> and preserve strict CSP."""
+    client = await register(oauth)
+    _verifier, challenge = pkce_pair()
+
+    ticket_ok = await authorize(oauth, client, challenge)
+    approve_page = await oauth.client.get("/approve", params={"ticket": ticket_ok})
+    assert approve_page.status_code == 200
+
+    redirect_page = await approve(oauth, ticket_ok)
+    assert redirect_page.status_code == 200
+
+    error_page = await oauth.client.get("/approve", params={"ticket": "nonexistent-ticket"})
+    assert error_page.status_code == 410
+
+    ticket_err = await authorize(oauth, client, challenge)
+    approve_err_page = await approve(oauth, ticket_err, password="wrong-password")
+    assert approve_err_page.status_code == 401
+
+    locked_page = approve_err_page
+    for _ in range(4):
+        locked_page = await approve(oauth, ticket_err, password="wrong-password")
+    assert locked_page.status_code == 429
+
+    for page in (approve_page, approve_err_page, locked_page, redirect_page, error_page):
+        assert '<main class="card">' in page.text
+        assert "</main></body></html>" in page.text
+        assert '<div class="card">' not in page.text
+        csp = page.headers.get("content-security-policy", "")
+        assert "default-src 'none'" in csp
+        assert "style-src 'unsafe-inline'" in csp
+
+
