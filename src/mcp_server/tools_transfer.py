@@ -391,7 +391,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         chunk_size: int = 524288,
         include_base64: bool = False,
     ) -> Any:
-        """读取图片默认返回原生 Image 与元信息 JSON（非多模态客户端需传 include_base64=True 获取首片 Base64 文本兜底，并支持 chunk_index 续传大图）；其他二进制返回 Base64 分片与整文件 sha256。"""
+        """读图片默认原生 Image+元信息（include_base64=True 附 Base64，支持 chunk_index 续传）；其他二进制返回 Base64 分片与 sha256。"""
         arguments = {
             "path": path,
             "chunk_index": chunk_index,

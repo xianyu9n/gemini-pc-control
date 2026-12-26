@@ -190,7 +190,7 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         quality: int = 75,
         include_base64: bool = False,
     ) -> Any:
-        """截屏并压缩为 JPEG 返回（默认返回原生 Image 与元信息 JSON；非多模态客户端需传 include_base64=True 获取 Base64 文本兜底；隐私敏感，无有效 screen_capture 租约时需 PIN，可在面板单独关闭）。"""
+        """截屏压缩为 JPEG（默认原生 Image+元信息，include_base64=True 附 Base64 兜底；无 screen_capture 租约需 PIN，可关闭）。"""
         arguments = {
             "monitor": monitor,
             "max_width": max_width,

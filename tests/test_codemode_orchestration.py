@@ -836,6 +836,17 @@ async def test_journal_finish_commit_runs_off_event_loop_thread(
             "lease_id": lease.lease_id,
             "intent_summary": "验证事务提交在后台线程执行",
             "script": "ws.write_text('atomic_ok.txt', 'committed\\n')\nws.emit('ok', True)\n",
+        },
+    )
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    assert payload["transaction"]["status"] == "committed"
+    assert (mcp.workspace / "atomic_ok.txt").read_text(encoding="utf-8") == "committed\n"
+    assert len(finish_calls) == 1
+    rollback_flag, finish_thread_id = finish_calls[0]
+    assert rollback_flag is False
+    assert finish_thread_id != loop_thread_id
 
 
 async def test_readonly_git_blocks_repo_hooks_and_sanitizes_env(
@@ -926,13 +937,13 @@ ws.emit("has_line2", "+line2" in diff)
     )
     assert res["isError"] is False, text_of(res)
     payload = json.loads(text_of(res))
-    assert payload["ok"] is True
-    assert payload["transaction"]["status"] == "committed"
-    assert (mcp.workspace / "atomic_ok.txt").read_text(encoding="utf-8") == "committed\n"
-    assert len(finish_calls) == 1
-    rollback_flag, finish_thread_id = finish_calls[0]
-    assert rollback_flag is False
-    assert finish_thread_id != loop_thread_id
+    assert payload["ok"] is True, payload
+    assert payload["emitted"]["clean"] is False
+    assert any(entry["path"] == "demo.txt" for entry in payload["emitted"]["entries"])
+    assert payload["emitted"]["has_line2"] is True
+    assert not fsmonitor_canary.exists(), "core.fsmonitor must not execute"
+    assert not diff_canary.exists(), "diff.external must not execute"
+    assert not textconv_canary.exists(), "diff.<driver>.textconv must not execute"
 
 
 async def test_tier3_stdout_and_stderr_offloaded_with_low_event_loop_lag(
@@ -1028,15 +1039,6 @@ async def test_tier3_stdout_and_stderr_offloaded_with_low_event_loop_lag(
     assert all(tid != loop_thread_id for _name, tid in guard_threads)
     assert ticks >= 3
     assert max_lag_ms < 120.0, f"Event loop stalled for {max_lag_ms:.2f} ms"
-
-
-    assert payload["ok"] is True, payload
-    assert payload["emitted"]["clean"] is False
-    assert any(entry["path"] == "demo.txt" for entry in payload["emitted"]["entries"])
-    assert payload["emitted"]["has_line2"] is True
-    assert not fsmonitor_canary.exists(), "core.fsmonitor must not execute"
-    assert not diff_canary.exists(), "diff.external must not execute"
-    assert not textconv_canary.exists(), "diff.<driver>.textconv must not execute"
 
 
 async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
