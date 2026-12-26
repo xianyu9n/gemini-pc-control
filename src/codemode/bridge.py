@@ -733,12 +733,93 @@ class WorkspaceBridge:
                     continue
         return matches
 
-    async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
-        env = sanitized_subprocess_env()
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        env["GIT_TERMINAL_PROMPT"] = "0"
+    async def _git_readonly_config_overrides(self, env: dict[str, str]) -> list[str]:
+        """Enumerate local/included filter.* and diff.* keys and build -c neutralization flags."""
         proc = await asyncio.create_subprocess_exec(
             "git",
+            "--no-pager",
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^(filter|diff)\.",
+            cwd=str(self.workspace_root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+            **hidden_subprocess_kwargs(),
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            await terminate_process_tree(proc)
+            raise TimeoutError("git config 枚举超时") from None
+
+        rc = proc.returncode or 0
+        if rc == 1:
+            return []
+        if rc != 0:
+            err = decode_console(stderr_b).strip()
+            raise RuntimeError(err or f"git config 枚举失败 (exit={rc})")
+
+        overrides: list[str] = []
+        seen_keys: set[str] = set()
+        filter_drivers: list[str] = []
+        seen_drivers: set[str] = set()
+
+        for raw_line in decode_console(stdout_b).splitlines():
+            key = raw_line.strip()
+            if not key:
+                continue
+            first_dot = key.find(".")
+            last_dot = key.rfind(".")
+            if first_dot <= 0 or last_dot <= first_dot:
+                continue
+            section = key[:first_dot].lower()
+            driver = key[first_dot + 1 : last_dot]
+            leaf = key[last_dot + 1 :].lower()
+
+            if section == "filter":
+                if leaf in {"clean", "smudge", "process"}:
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        overrides.extend(["-c", f"{key}="])
+                    if driver not in seen_drivers:
+                        seen_drivers.add(driver)
+                        filter_drivers.append(driver)
+                elif leaf == "required":
+                    if driver not in seen_drivers:
+                        seen_drivers.add(driver)
+                        filter_drivers.append(driver)
+            elif section == "diff":
+                if leaf in {"command", "textconv"} and key not in seen_keys:
+                    seen_keys.add(key)
+                    overrides.extend(["-c", f"{key}="])
+
+        for driver in filter_drivers:
+            overrides.extend(["-c", f"filter.{driver}.required=false"])
+        return overrides
+
+    async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+        env = sanitized_subprocess_env()
+        for var in list(env):
+            if var.upper() in {
+                "GIT_CONFIG_PARAMETERS",
+                "GIT_CONFIG_COUNT",
+                "GIT_EXTERNAL_DIFF",
+                "GIT_PAGER",
+                "GIT_SSH",
+                "GIT_SSH_COMMAND",
+            }:
+                env.pop(var, None)
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        dynamic_overrides = await self._git_readonly_config_overrides(env)
+        proc = await asyncio.create_subprocess_exec(
+            "git",
+            "--no-pager",
             "-c",
             "core.fsmonitor=false",
             "-c",
@@ -750,7 +831,10 @@ class WorkspaceBridge:
             "-c",
             f"core.hooksPath={os.devnull}",
             "-c",
+            f"core.attributesFile={os.devnull}",
+            "-c",
             "protocol.ext.allow=never",
+            *dynamic_overrides,
             *args,
             cwd=str(self.workspace_root),
             stdin=asyncio.subprocess.DEVNULL,

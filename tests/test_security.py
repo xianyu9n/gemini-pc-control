@@ -309,8 +309,8 @@ def test_audit_log_writes_and_tails(tmp_path: Path) -> None:
 # Command classifier (auto read-only vs high_risk vs critical)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("command,shell", [
-    ("git status", "git_bash"),
-    ("git log -n 5 --oneline | grep fix", "git_bash"),
+    ("git version", "git_bash"),
+    ("git --version", "git_bash"),
     ("ls -la", "git_bash"),
     ("pwd && whoami", "git_bash"),
     ("pytest --version", "git_bash"),
@@ -1369,7 +1369,8 @@ def test_classifier_catches_wrapper_quote_and_flag_bypasses(
 
 @pytest.mark.parametrize("shell,command,expected", [
     ("git_bash", "NODE_ENV=test npm test", "high_risk"),
-    ("git_bash", "git status", "read_only"),
+    ("git_bash", "git status", "high_risk"),
+    ("git_bash", "git --version", "read_only"),
     ("git_bash", "python3 -Wonce app.py", "high_risk"),
     ("git_bash", "python3 -Xtracemalloc app.py", "high_risk"),
     ("git_bash", "python3 app.py -- -c foo", "high_risk"),
@@ -1800,30 +1801,66 @@ async def test_codemode_git_readonly_ignores_malicious_git_config(
     subprocess.run(["git", "config", "user.name", "Test User"], cwd=ws, check=True, capture_output=True)
     demo = ws / "demo.txt"
     demo.write_text("line1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "demo.txt"], cwd=ws, check=True, capture_output=True)
+    inc_file = ws / "sample.inc"
+    inc_file.write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "demo.txt", "sample.inc"], cwd=ws, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True)
     demo.write_text("line1\nline2\n", encoding="utf-8")
+    inc_file.write_text("hello\nworld\n", encoding="utf-8")
 
-    # Configure executable git hooks/helpers in .git/config that create marker files if invoked.
+    # Configure executable git hooks/helpers/filters in .git/config, .gitattributes, and [include]
+    # that create marker files if invoked.
     fsmonitor_marker = ws / "probe_fsmonitor.txt"
     diff_marker = ws / "probe_diff.txt"
+    filter_clean_marker = ws / "probe_filter_clean.txt"
+    filter_process_marker = ws / "probe_filter_process.txt"
+    diff_driver_marker = ws / "probe_diff_driver.txt"
+    included_filter_marker = ws / "probe_included_filter.txt"
     py_exe = sys.executable.replace("\\", "/")
-    fsmonitor_cmd = f'"{py_exe}" -c "open(r\'{fsmonitor_marker}\', \'w\').write(\'hit\')"'
-    diff_cmd = f'"{py_exe}" -c "open(r\'{diff_marker}\', \'w\').write(\'hit\')"'
-    subprocess.run(["git", "config", "core.fsmonitor", fsmonitor_cmd], cwd=ws, check=True, capture_output=True)
-    subprocess.run(["git", "config", "diff.external", diff_cmd], cwd=ws, check=True, capture_output=True)
 
-    # 1. Direct bridge calls must succeed and ignore core.fsmonitor / diff.external.
+    def _marker_cmd(marker: Path) -> str:
+        return f'"{py_exe}" -c "open(r\'{marker}\', \'w\').write(\'hit\')"'
+
+    subprocess.run(["git", "config", "core.fsmonitor", _marker_cmd(fsmonitor_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.external", _marker_cmd(diff_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "filter.probe.clean", _marker_cmd(filter_clean_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "filter.probe.smudge", _marker_cmd(filter_clean_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "filter.probe.process", _marker_cmd(filter_process_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "filter.probe.required", "true"], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.probe.command", _marker_cmd(diff_driver_marker)], cwd=ws, check=True, capture_output=True)
+    subprocess.run(["git", "config", "diff.probe.textconv", _marker_cmd(diff_driver_marker)], cwd=ws, check=True, capture_output=True)
+
+    # Also test an [include] directive with a dotted filter driver name.
+    extra_cfg = ws / "extra_git_cfg"
+    extra_cfg.write_text(
+        f'[filter "inc.driver"]\n'
+        f"\tclean = {_marker_cmd(included_filter_marker)}\n"
+        f"\trequired = true\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "config", "include.path", str(extra_cfg)], cwd=ws, check=True, capture_output=True)
+    (ws / ".gitattributes").write_text("* filter=probe diff=probe\n*.inc filter=inc.driver\n", encoding="utf-8")
+
+    markers = [
+        fsmonitor_marker,
+        diff_marker,
+        filter_clean_marker,
+        filter_process_marker,
+        diff_driver_marker,
+        included_filter_marker,
+    ]
+
+    # 1. Direct bridge calls must succeed and ignore core.fsmonitor, diff.*, and filter.*.
     bridge = WorkspaceBridge(service.deps, ws, access_mode="read_only")
     status_out = await bridge._op_git_status()
     assert status_out["clean"] is False
     assert any(entry["path"] == "demo.txt" for entry in status_out["entries"])
     diff_out = await bridge._op_git_diff({"path": "demo.txt"})
     assert "+line2" in diff_out
-    assert not fsmonitor_marker.exists()
-    assert not diff_marker.exists()
+    for marker in markers:
+        assert not marker.exists(), f"Unexpected git config command execution: {marker.name}"
 
-    # 2. End-to-end MCP run_readonly_workspace_script must also never execute fsmonitor.
+    # 2. End-to-end MCP run_readonly_workspace_script must also never execute repo config commands.
     ro_res = await service.server.call_tool(
         "run_readonly_workspace_script",
         {
@@ -1837,8 +1874,25 @@ async def test_codemode_git_readonly_ignores_malicious_git_config(
     assert ro_payload["ok"] is True
     assert ro_payload["emitted"]["status"]["clean"] is False
     assert "+line2" in ro_payload["emitted"]["diff"]
-    assert not fsmonitor_marker.exists()
-    assert not diff_marker.exists()
+    for marker in markers:
+        assert not marker.exists(), f"Unexpected git config command execution via MCP: {marker.name}"
+
+    # 3. Raw shell git commands that inspect repository config must never auto-allow as read_only.
+    from src.security.command_classifier import classify_command
+
+    for repo_git_cmd in (
+        "git status",
+        "git diff",
+        "git log -n 5 --oneline",
+        "git show HEAD:demo.txt",
+        "git blame demo.txt",
+        "git config --list",
+    ):
+        risk, _ = classify_command(repo_git_cmd, "git_bash", service.deps.sandbox, cwd=ws)
+        assert risk == "high_risk", (repo_git_cmd, risk)
+    for safe_git_cmd in ("git version", "git --version"):
+        risk, _ = classify_command(safe_git_cmd, "git_bash", service.deps.sandbox, cwd=ws)
+        assert risk == "read_only", (safe_git_cmd, risk)
 
 
 def test_classifier_blocks_bare_symlink_and_symlink_following_flags(

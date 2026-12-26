@@ -1051,18 +1051,21 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
     for key in _SENSITIVE_ENV_KEYS:
         monkeypatch.setenv(key, f"dummy-{key.lower()}")
 
-    captured: dict[str, Any] = {}
+    captured_calls: list[tuple[list[str], dict[str, Any]]] = []
 
     class _FakeProc:
-        returncode = 0
+        def __init__(self, stdout: bytes, returncode: int = 0) -> None:
+            self._stdout = stdout
+            self.returncode = returncode
 
         async def communicate(self) -> tuple[bytes, bytes]:
-            return b"## master\n", b""
+            return self._stdout, b""
 
     async def _fake_create_subprocess_exec(*cmd: str, **kwargs: Any) -> _FakeProc:
-        captured["cmd"] = list(cmd)
-        captured["kwargs"] = kwargs
-        return _FakeProc()
+        captured_calls.append((list(cmd), kwargs))
+        if len(captured_calls) == 1:
+            return _FakeProc(b"filter.probe.clean\ndiff.probe.textconv\n", returncode=0)
+        return _FakeProc(b"## master\n", returncode=0)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
 
@@ -1071,10 +1074,23 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
     assert rc == 0
     assert out == "## master\n"
     assert err == ""
+    assert len(captured_calls) == 2
 
-    cmd = captured["cmd"]
-    assert cmd[:13] == [
+    cfg_cmd, cfg_kwargs = captured_calls[0]
+    assert cfg_cmd == [
         "git",
+        "--no-pager",
+        "config",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        r"^(filter|diff)\.",
+    ]
+
+    cmd, kwargs = captured_calls[1]
+    assert cmd == [
+        "git",
+        "--no-pager",
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -1086,17 +1102,29 @@ async def test_run_git_readonly_strips_sensitive_env_and_passes_hardening_flags(
         "-c",
         f"core.hooksPath={os.devnull}",
         "-c",
+        f"core.attributesFile={os.devnull}",
+        "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "filter.probe.clean=",
+        "-c",
+        "diff.probe.textconv=",
+        "-c",
+        "filter.probe.required=false",
+        "status",
+        "--porcelain=v1",
+        "-b",
     ]
-    assert cmd[13:] == ["status", "--porcelain=v1", "-b"]
 
-    env = captured["kwargs"]["env"]
-    assert isinstance(env, dict)
-    assert env["GIT_CONFIG_NOSYSTEM"] == "1"
-    assert env["GIT_TERMINAL_PROMPT"] == "0"
-    upper_keys = {k.upper() for k in env}
-    for key in _SENSITIVE_ENV_KEYS:
-        assert key not in upper_keys, f"{key} leaked into git subprocess env"
+    for call_kwargs in (cfg_kwargs, kwargs):
+        env = call_kwargs["env"]
+        assert isinstance(env, dict)
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        upper_keys = {k.upper() for k in env}
+        for key in _SENSITIVE_ENV_KEYS:
+            assert key not in upper_keys, f"{key} leaked into git subprocess env"
 
 
 # ---------------------------------------------------------------------------

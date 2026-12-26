@@ -216,8 +216,7 @@ async def test_desktop_controls_mcp_l2_without_sending_or_executing(settings: Se
 
 
 @pytest.mark.parametrize("command", [
-    "git diff src/a.py src/b.py",
-    "git diff -- src/a.py src/b.py",
+    "git --version",
     "sed -n '1,5p' note.txt",
     "echo done && grep abc note.txt && sed -n '1p' note.txt",
 ])
@@ -228,6 +227,8 @@ def test_simple_local_reads(deps: ToolDeps, command: str) -> None:
 
 
 @pytest.mark.parametrize("command", [
+    "git diff src/a.py src/b.py",
+    "git diff -- src/a.py src/b.py",
     "pytest", ".venv/Scripts/pytest.exe", "gh issue list", "gh issue comment",
     "sed -n '1p' missing.txt", "sed -n '1p' .env", "sed -n '1p' note.txt other.txt",
     "sed -i 's/a/b/' note.txt", "sed -n '1p' note.txt && pytest",
