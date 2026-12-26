@@ -1212,3 +1212,86 @@ async def test_mcp_rejects_trailing_dot_and_space_write_targets(mcp: McpEnv) -> 
     assert bin_res["isError"] is True
     assert not bin_target.exists()
 
+
+async def test_search_files_probes_64kib_before_reading_full_binary(mcp: McpEnv, monkeypatch) -> None:
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "mixed_binary_search"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 35 binary files * 1.9 MiB = 66.5 MiB (> 64 MiB MAX_SEARCH_TOTAL_BYTES), sorted before text files.
+    bin_size = 1900 * 1024
+    bin_payload = b"\x00" + (b"B" * (bin_size - 32)) + b"NEEDLE_IN_BINARY" + (b"B" * 15)
+    bin_paths: set[Path] = set()
+    for idx in range(35):
+        p = root / f"a_bin_{idx:02d}.bin"
+        p.write_bytes(bin_payload)
+        bin_paths.add(p)
+
+    # Empty file, small text files (< 64 KiB), and a >64 KiB text file with match in the tail.
+    empty_file = root / "z_empty.txt"
+    empty_file.write_bytes(b"")
+    small_files: list[Path] = []
+    for idx in range(5):
+        p = root / f"z_small_{idx:02d}.txt"
+        p.write_text(f"line 1\nNEEDLE_TOKEN_{idx}\n", encoding="utf-8")
+        small_files.append(p)
+    large_text = root / "z_large.txt"
+    large_text.write_text(("x" * 70_000) + "\nNEEDLE_TOKEN_LARGE\n", encoding="utf-8")
+
+    bytes_read_by_path: dict[Path, int] = {}
+    read_calls_by_path: dict[Path, int] = {}
+    real_open = Path.open
+
+    class CountingReader:
+        def __init__(self, path: Path, inner) -> None:
+            self._path = path
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            read_calls_by_path[self._path] = read_calls_by_path.get(self._path, 0) + 1
+            bytes_read_by_path[self._path] = bytes_read_by_path.get(self._path, 0) + len(data)
+            return data
+
+        def __enter__(self) -> CountingReader:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc) -> object:
+            return self._inner.__exit__(*exc)
+
+    def spy_open(self: Path, mode: str = "r", *args, **kwargs):
+        handle = real_open(self, mode, *args, **kwargs)
+        if "b" in mode and self.parent == root:
+            return CountingReader(self, handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    res = await call_tool(mcp, "search_files", {"query": "NEEDLE_TOKEN", "path": str(root)})
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+
+    assert payload["truncated"] is False
+    assert "truncate_reason" not in payload
+    assert payload["count"] == 6
+    assert payload["scanned_files"] == 7  # 1 empty + 5 small + 1 large; binaries excluded
+    matched_rel = sorted(m["relative"] for m in payload["matches"])
+    assert matched_rel == [
+        "z_large.txt",
+        "z_small_00.txt",
+        "z_small_01.txt",
+        "z_small_02.txt",
+        "z_small_03.txt",
+        "z_small_04.txt",
+    ]
+    for bp in bin_paths:
+        assert read_calls_by_path[bp] == 1
+        assert bytes_read_by_path[bp] == tools_fs._READ_CHUNK_BYTES
+    assert read_calls_by_path[empty_file] == 1
+    for sp in small_files:
+        assert read_calls_by_path[sp] == 1
+    assert read_calls_by_path[large_text] == 2
+
+

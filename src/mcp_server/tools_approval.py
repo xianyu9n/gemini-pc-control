@@ -9,14 +9,14 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import TextContent, ToolAnnotations
 
 from ..security.action_summarizer import summarize_action
 from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
 from ..security.audit import async_build_io_metrics
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
-from .common import ToolDeps
+from .common import ToolDeps, compact_json_text, compact_tool_result
 
 logger = logging.getLogger("src.mcp.approval")
 
@@ -341,13 +341,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         allow_session_minutes: int = 0,
     ) -> Any:
         """在对话内确认或拒绝待执行提案；极高危提案或申请 allow_session_minutes（1-60）作用域租约时需用户提供审批 PIN。"""
-        return await confirm_pending_action(
+        return compact_tool_result(await confirm_pending_action(
             deps,
             approval_id,
             approved=approved,
             pin=pin,
             allow_session_minutes=allow_session_minutes,
-        )
+        ))
 
     @server.tool(
         name="request_work_lease",
@@ -365,13 +365,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
         minutes: int = 20,
         command_prefixes: list[str] | None = None,
         summary: str = "",
-    ) -> dict[str, Any]:
+    ) -> TextContent:
         """申请工作区免确认租约（1 次 PIN，极高危仍需 PIN）。capabilities: workspace_write|workspace_script|dev_commands|background_tasks|screen_capture|all_high_risk（screen_capture 独立）。"""
-        return await request_work_lease(
+        return compact_json_text(await request_work_lease(
             deps,
             workspace=workspace,
             capabilities=capabilities,
             minutes=minutes,
             command_prefixes=command_prefixes,
             summary=summary,
-        )
+        ))

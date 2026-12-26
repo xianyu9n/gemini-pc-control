@@ -94,6 +94,103 @@ ws.emit("alpha_head", snippet)
     assert audits[0]["detail"]["ops_count"]["read"] == 4
 
 
+def test_op_glob_output_parity_root_and_nested_zero_relpath(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    ws = mcp.workspace
+    (ws / "root.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "root.txt").write_text("ignore\n", encoding="utf-8")
+
+    pkg = ws / "pkg"
+    pkg.mkdir()
+    (pkg / "alpha.py").write_text("a = 1\n", encoding="utf-8")
+    (pkg / "notes.md").write_text("# notes\n", encoding="utf-8")
+
+    sub = pkg / "sub"
+    sub.mkdir()
+    (sub / "beta.py").write_text("b = 2\n", encoding="utf-8")
+    (sub / "data.json").write_text("{}\n", encoding="utf-8")
+
+    pycache = pkg / "__pycache__"
+    pycache.mkdir()
+    (pycache / "cached.py").write_text("c = 3\n", encoding="utf-8")
+
+    other = ws / "other"
+    other.mkdir()
+    (other / "gamma.py").write_text("g = 4\n", encoding="utf-8")
+
+    bridge = WorkspaceBridge(mcp.deps, ws, access_mode="read_only")
+
+    counts = {"stat": 0, "relpath": 0}
+    orig_scandir = os.scandir
+    orig_relpath = os.path.relpath
+
+    class _EntryProxy:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            counts["stat"] += 1
+            return self._entry.stat(follow_symlinks=follow_symlinks)
+
+    class _ScandirProxy:
+        def __init__(self, path: os.PathLike[str] | str) -> None:
+            self._cm = orig_scandir(path)
+
+        def __enter__(self) -> list[_EntryProxy]:
+            return [_EntryProxy(e) for e in self._cm.__enter__()]
+
+        def __exit__(self, *args: object) -> None:
+            self._cm.__exit__(*args)
+
+    def spy_relpath(*args: object, **kwargs: object) -> str:
+        counts["relpath"] += 1
+        return orig_relpath(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "scandir", _ScandirProxy)
+    monkeypatch.setattr(os.path, "relpath", spy_relpath)
+
+    # root="." returns POSIX paths relative to workspace root in BFS + case-insensitive order
+    root_matches = bridge._op_glob({"pattern": "**/*.py", "root": "."})
+    assert root_matches == ["root.py", "other/gamma.py", "pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 3 non-skipped dirs (other, pkg, pkg/sub) + 4 matching .py files = 7 stat() calls
+    assert counts["stat"] == 7
+
+    # Nested root="pkg" matches against root_prefix while returning workspace-relative paths
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    pkg_matches = bridge._op_glob({"pattern": "**/*.py", "root": "pkg"})
+    assert pkg_matches == ["pkg/alpha.py", "pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    # 1 non-skipped dir (pkg/sub) + 2 matching .py files = 3 stat() calls
+    assert counts["stat"] == 3
+
+    # Relative pattern under nested root="pkg" matches against root_prefix ("sub/*.py"), not "pkg/sub/*.py"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    sub_matches = bridge._op_glob({"pattern": "sub/*.py", "root": "pkg"})
+    assert sub_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 2  # 1 dir (pkg/sub) + 1 matching file (pkg/sub/beta.py)
+
+    # Deeper nested root="pkg/sub"
+    counts["stat"] = 0
+    counts["relpath"] = 0
+    deep_matches = bridge._op_glob({"pattern": "*.py", "root": "pkg/sub"})
+    assert deep_matches == ["pkg/sub/beta.py"]
+    assert counts["relpath"] == 0
+    assert counts["stat"] == 1
+
+
 async def test_git_status_and_git_diff_readonly(mcp: McpEnv) -> None:  # noqa: F811
     subprocess.run(["git", "init"], cwd=str(mcp.workspace), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(mcp.workspace), check=True)
@@ -1281,6 +1378,89 @@ async def test_bridge_read_text_sliced_early_stop_read_count(mcp: McpEnv, monkey
     assert read_calls == 2
     assert bytes_read < big_file.stat().st_size
     assert decoded_sizes[-1] < 512
+
+
+async def test_bridge_grep_probes_64kib_and_defers_budget_accounting(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    root = mcp.workspace / "mixed_grep"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # 35 binary files * 1.9 MiB = 66.5 MiB (> 64 MiB MAX_SEARCH_TOTAL_BYTES), sorted before text files.
+    bin_size = 1900 * 1024
+    bin_payload = b"\x00" + (b"B" * (bin_size - 32)) + b"GREP_TOKEN_BIN" + (b"B" * 17)
+    bin_paths: set[Path] = set()
+    for idx in range(35):
+        p = root / f"a_bin_{idx:02d}.bin"
+        p.write_bytes(bin_payload)
+        bin_paths.add(p)
+
+    empty_file = root / "z_empty.txt"
+    empty_file.write_bytes(b"")
+    small_files: list[Path] = []
+    for idx in range(5):
+        p = root / f"z_small_{idx:02d}.txt"
+        p.write_text(f"header\nGREP_TOKEN_{idx}\n", encoding="utf-8")
+        small_files.append(p)
+    large_text = root / "z_large.txt"
+    large_text.write_text(("y" * 70_000) + "\nGREP_TOKEN_LARGE\n", encoding="utf-8")
+
+    bytes_read_by_path: dict[Path, int] = {}
+    read_calls_by_path: dict[Path, int] = {}
+    real_open = Path.open
+
+    class CountingReader:
+        def __init__(self, path: Path, inner: Any) -> None:
+            self._path = path
+            self._inner = inner
+
+        def read(self, size: int = -1) -> bytes:
+            data = self._inner.read(size)
+            read_calls_by_path[self._path] = read_calls_by_path.get(self._path, 0) + 1
+            bytes_read_by_path[self._path] = bytes_read_by_path.get(self._path, 0) + len(data)
+            return data
+
+        def __enter__(self) -> CountingReader:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: Any) -> Any:
+            return self._inner.__exit__(*exc)
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, mode, *args, **kwargs)
+        if "b" in mode and self.parent == root:
+            return CountingReader(self, handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    matched_paths = sorted(h["path"] for h in hits)
+    assert matched_paths == [
+        "mixed_grep/z_large.txt",
+        "mixed_grep/z_small_00.txt",
+        "mixed_grep/z_small_01.txt",
+        "mixed_grep/z_small_02.txt",
+        "mixed_grep/z_small_03.txt",
+        "mixed_grep/z_small_04.txt",
+    ]
+    for bp in bin_paths:
+        assert read_calls_by_path[bp] == 1
+        assert bytes_read_by_path[bp] == bridge_mod._READ_CHUNK_BYTES
+    assert read_calls_by_path[empty_file] == 1
+    for sp in small_files:
+        assert read_calls_by_path[sp] == 1
+    assert read_calls_by_path[large_text] == 2
+
+    # Deferred scanned_files accounting: binaries must not consume MAX_SEARCH_FILES budget.
+    monkeypatch.setattr(bridge_mod, "MAX_SEARCH_FILES", 2)
+    capped_hits = await bridge.dispatch("ws.grep", {"pattern": "GREP_TOKEN", "path": "mixed_grep"})
+    # z_empty.txt (1st non-binary) + z_large.txt (2nd non-binary in alphabetical order)
+    assert [h["path"] for h in capped_hits] == ["mixed_grep/z_large.txt"]
 
 
 # ---------------------------------------------------------------------------
