@@ -24,7 +24,12 @@ from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..mcp_server.proc import decode_console, hidden_subprocess_kwargs, terminate_process_tree
+from ..mcp_server.proc import (
+    decode_console,
+    hidden_subprocess_kwargs,
+    sanitized_subprocess_env,
+    terminate_process_tree,
+)
 from ..mcp_server.tools_fs import (
     MAX_SEARCH_FILE_BYTES,
     MAX_SEARCH_FILES,
@@ -554,13 +559,27 @@ class WorkspaceBridge:
         return matches
 
     async def _run_git_readonly(self, args: list[str]) -> tuple[int, str, str]:
+        env = sanitized_subprocess_env()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_TERMINAL_PROMPT"] = "0"
         proc = await asyncio.create_subprocess_exec(
             "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            "-c",
+            "protocol.ext.allow=never",
             *args,
             cwd=str(self.workspace_root),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=env,
             **hidden_subprocess_kwargs(),
         )
         try:
@@ -593,7 +612,7 @@ class WorkspaceBridge:
     async def _op_git_diff(self, params: dict[str, Any]) -> str:
         raw_path = params.get("path")
         self._consume_read_quota("ws.git_diff", str(raw_path) if raw_path else ".")
-        args = ["diff"]
+        args = ["diff", "--no-ext-diff", "--no-textconv"]
         if bool(params.get("staged", False)):
             args.append("--cached")
         if raw_path:
