@@ -10,7 +10,7 @@ if not errorlevel 1 goto :already_running
 
 if exist ".runtime\headless.stop" del /f /q ".runtime\headless.stop" >nul 2>&1
 
-echo 正在以无头后端模式启动 Gemini PC Control ...
+echo Starting Gemini PC Control in headless backend mode ...
 start "" "%~dp0.venv\Scripts\pythonw.exe" -m src.main_desktop --headless --watch
 
 set /a tries=0
@@ -26,28 +26,28 @@ goto :slow
 
 :ok
 echo.
-echo [OK] 已以无头后端模式启动（无 WebView2 窗口）
-echo      面板 http://127.0.0.1:18766/ui（需要时用浏览器打开）
-echo      自动热重载：已开启（保存 src\ 下代码后自动蓝绿切流）
-echo      运行 stop.bat 可干净停止服务与公网隧道。
+echo [OK] Started in headless backend mode (no WebView2 window)
+echo      Panel: http://127.0.0.1:18766/ui (open in browser if needed)
+echo      Hot reload: enabled (saving under src\ triggers blue-green reload)
+echo      Run stop.bat to cleanly stop both the server and tunnel.
 ping -n 4 127.0.0.1 >nul
 exit /b 0
 
 :already_running
 echo.
-echo [提示] 检测到 Gemini PC Control 已在运行（127.0.0.1:18766 响应正常）。
-echo        如需切换为无头模式，请先运行 stop.bat 再启动。
+echo [Notice] Gemini PC Control is already running (127.0.0.1:18766 responded).
+echo          To switch to headless mode, run stop.bat first and start again.
 ping -n 4 127.0.0.1 >nul
 exit /b 0
 
 :slow
 echo.
-echo [提示] 服务 20 秒内未就绪，请查看 logs\desktop.log
+echo [Notice] Service did not become ready within 20s. Check logs\desktop.log
 ping -n 5 127.0.0.1 >nul
 exit /b 0
 
 :novenv
-echo [错误] 找不到 .venv\Scripts\pythonw.exe
-echo 请先按 README 的「快速开始」创建虚拟环境并安装依赖。
+echo [Error] .venv\Scripts\pythonw.exe not found.
+echo Follow the README Quick Start to create the virtual environment and install dependencies.
 pause
 exit /b 1

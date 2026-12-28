@@ -1,6 +1,6 @@
-# 本机合成性能回归（#12）
+# Local Synthetic Performance Regression
 
-在仓库根目录、项目 Python 3.11 环境中运行。不要指向在线服务。测试会创建临时工作区、合成账户和仅监听 127.0.0.1 的临时 worker；不打开项目的 .env、真实审计记录、真实屏幕或隧道。可选的 shell 探针仅在 Windows 标准安装位置执行固定的 echo，缺少的项目单独列为 skipped。
+Run from the repository root inside the project Python 3.11 environment. Do not target a live service. Tests create temporary workspaces, synthetic accounts, and temporary workers bound only to `127.0.0.1`; they do not touch `.env`, real audit logs, the real desktop screen, or public tunnels. Optional shell probes only execute a fixed `echo` at standard Windows install locations, and any missing binary is reported as skipped.
 
 ~~~powershell
 python -m pytest -q tests/test_benchmarks_performance.py tests/test_hot_reload_events.py
@@ -9,17 +9,17 @@ python -m benchmarks.run --suite gateway --samples 5 --reloads 3 --save-baseline
 python -m benchmarks.run --suite gateway --samples 5 --reloads 3 --compare gateway.json --fail-on-regression
 ~~~
 
-all 包含原 security、agent 和 tools、codemode、gateway、auth，不含 soak。普通测试仅执行 8 次混合调用的小型长稳自检。下列重负载仅在手动指定时执行，可能占用较多本机 CPU、磁盘和时间：
+`all` includes `security`, `agent`, `tools`, `codemode`, `gateway`, and `auth`, excluding `soak`. Standard tests only run a small 8-call mixed stability self-check. The heavy workloads below only run when explicitly requested and may use substantial local CPU, disk, and time:
 
 ~~~powershell
 python -m benchmarks.run --suite tools --files 5000 --transfer-mib 50 --output-lines 50000 --samples 2 --fail-on-redline
 python -m benchmarks.run --suite soak --operations 5000 --reloads 3 --output soak.json --fail-on-redline
 ~~~
 
-- **tools**：遍历和搜索遵守工具的上限；检查 JSON 中的实际扫描量及截断标志。写放大为内容与快照的逻辑字节比，不是硬盘写入计数。分片校验统计哈希读量与有效字节比，峰值用 tracemalloc，不是 RSS。网络使用 MockTransport，图像和进程表为合成数据。搜索到期使用模拟时钟，未测对抗性正则实际耗时。进程树停止探针限 Windows。
-- **codemode**：两个只读入口执行相同多文件统计，校验结果，并用有界慢读测超时回收。轮次为逻辑工具调用数，Token 为请求参数与返回值的离线估计。语法负例拒绝率不代表沙箱逃逸拦截率；未新增逃逸、内存耗尽或攻击载荷。
-- **gateway**：对比直连和代理（预热后），分开记录请求头门禁、摘要、审计和含相关工作的 ToolGuard。有限 MCP 响应正常 EOF 不算断流；管理端 /api/events 必须在同一客户端连接上收到切换前的事件和旧 worker 排空后指定文件的成功审计，之后才主动关闭。server_eof、http_error、timeout 或丢失标记事件均失败。上游仅在明确换代后按原订阅和凭据重新鉴权；事件源无持久 ID 或回放，不能推导切换瞬间逐条无损。未测外网或持续多分钟的请求。
-- **auth**：只测试本地状态机与合成会话，含并发刷新、窗口过期和次数上限时的家族吊销、限流桶容量及动态注册落盘。待审批票据仅在内存中，不计文件大小。
-- **soak**：混合只读 MCP 调用和多次换代，独立验证临时工作区原子写入与审计轮转。RSS 与句柄取父进程和当代 worker 之和。每千次调用的斜率仅供分析，不作为短样本泄漏结论。
+- **tools**: Traversal and search honor tool limits; JSON output records actual scan counts and truncation flags. Write amplification is the logical byte ratio of content to snapshots, not physical disk writes. Chunk verification tracks hash reads vs. effective bytes, and peak memory uses `tracemalloc` rather than RSS. Networking uses `MockTransport`, and images/process tables are synthetic. Search expiration uses a mock clock and does not measure adversarial regex timing. The process-tree stop probe is Windows-only.
+- **codemode**: Both read-only entrypoints run the same multi-file aggregation, verify results, and measure timeout reclamation with a bounded slow read. Turn counts reflect logical tool calls, and token counts are offline estimates from request arguments and return values. Syntax negative-case rejection rate does not represent sandbox escape prevention rate; no new escape, OOM, or exploit payloads are included.
+- **gateway**: Compares direct and proxied calls (after warm-up), separately recording header gate, summary, audit, and full `ToolGuard` overhead. Normal EOF on finite MCP responses is not treated as a disconnect. Admin `/api/events` must receive both pre-switch events and post-drain file success audit events on the same client connection before closing cleanly; `server_eof`, `http_error`, `timeout`, or missing marker events fail. Upstream re-authenticates only after an explicit generation switch using original subscriptions and credentials; the event source has no durable ID or replay, so lossless delivery across the exact switch instant is not implied. Public internet latency and multi-minute requests are not measured.
+- **auth**: Tests only local state machines and synthetic sessions, including concurrent refreshes, family revocation on window expiration and replay limits, rate-limit bucket capacity, and dynamic client registration persistence. Pending approval tickets stay in memory and are excluded from file size metrics.
+- **soak**: Mixes read-only MCP calls with multiple generation switches, independently verifying atomic workspace writes and audit rotation. RSS and handle counts sum the parent process and current worker. Per-1k-call slopes are informational only and do not establish leak conclusions from small samples.
 
-报告保留套件、工作量和平台。请在同一设备、相同参数及相近负载下比较；少量样本只能用于冒烟。--fail-on-redline 不因延迟抖动失败；--fail-on-regression 必须搭配 --compare，另按 METRIC_SPECS 的方向和绝对容差判定变化。已损坏的基准不能豁免本轮硬红线。原 baseline.json 可继续使用，未记录的新增指标标为 NEW，请另存自己的基线。
+Reports retain suite, workload, and platform metadata. Compare runs only on the same machine with matching parameters and similar load; small sample sizes are smoke checks only. `--fail-on-redline` does not fail on latency jitter; `--fail-on-regression` requires `--compare` and evaluates changes using each `METRIC_SPECS` direction and absolute tolerance. A corrupted baseline cannot waive current hard redlines. Existing `baseline.json` files remain compatible (newly added metrics are marked `NEW`); save your own baseline when comparing locally.
