@@ -128,7 +128,7 @@ async def confirm_pending_action(
     granted_lease_id: str | None = None
     if clamped_minutes > 0:
         if popped.tool == "take_screenshot":
-            lease = deps.approvals.grant_scoped_lease(
+            lease = await deps.approvals.async_grant_scoped_lease(
                 minutes=clamped_minutes,
                 workspaces=(),
                 capabilities=("screen_capture",),
@@ -136,7 +136,7 @@ async def confirm_pending_action(
                 summary=f"对话内 PIN 授权 {clamped_minutes} 分钟截屏租约",
             )
         else:
-            lease = deps.approvals.grant_scoped_lease(
+            lease = await deps.approvals.async_grant_scoped_lease(
                 minutes=clamped_minutes,
                 workspaces=latest.get("workspaces") or [],
                 capabilities=("all_high_risk",),
@@ -276,7 +276,7 @@ async def request_work_lease(
     action_sum = summarize_action("request_work_lease", lease_args, workspaces=snapshot.get("workspaces") or ())
 
     async def _grant() -> dict[str, Any]:
-        lease = deps.approvals.grant_scoped_lease(
+        lease = await deps.approvals.async_grant_scoped_lease(
             minutes=clamped_minutes,
             workspaces=target_workspaces,
             capabilities=valid_caps,

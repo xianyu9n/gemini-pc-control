@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -327,6 +328,18 @@ class ApprovalQueue:
         except OSError:  # pragma: no cover - best effort
             logger.warning("持久化作用域租约失败", exc_info=True)
 
+    async def _async_persist_leases(self) -> None:
+        if self._state_store is None:
+            return
+        payload = [lease.to_dict() for lease in self._leases.values()]
+        try:
+            if hasattr(self._state_store, "async_set_leases"):
+                await self._state_store.async_set_leases(payload)
+            elif hasattr(self._state_store, "set_leases"):
+                await asyncio.to_thread(self._state_store.set_leases, payload)
+        except OSError:  # pragma: no cover - best effort
+            logger.warning("持久化作用域租约失败", exc_info=True)
+
     # -- subscriptions -----------------------------------------------------
     def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -443,9 +456,10 @@ class ApprovalQueue:
                 del self._proposals[key]
 
     # -- scoped leases (least-privilege batch authorization) ---------------
-    def grant_scoped_lease(
+    def _build_scoped_lease(
         self,
         *,
+        now: float,
         minutes: int,
         workspaces: list[str] | tuple[str, ...] = (),
         capabilities: Iterable[str] = ("all_high_risk",),
@@ -453,9 +467,7 @@ class ApprovalQueue:
         idle_timeout_sec: float = DEFAULT_LEASE_IDLE_SECONDS,
         client_id: str | None = None,
         summary: str = "",
-    ) -> ScopedLease:
-        now = time.time()
-        self._prune_leases(now)
+    ) -> tuple[ScopedLease, int, frozenset[str], tuple[str, ...]]:
         clamped = max(1, min(int(minutes), 60))
         raw_caps = list(capabilities)
         if not raw_caps or any(c not in VALID_LEASE_CAPABILITIES for c in raw_caps):
@@ -475,9 +487,66 @@ class ApprovalQueue:
             client_id=client_id,
             summary=summary or f"{clamped} 分钟作用域租约",
         )
+        return lease, clamped, norm_caps, norm_ws
+
+    def grant_scoped_lease(
+        self,
+        *,
+        minutes: int,
+        workspaces: list[str] | tuple[str, ...] = (),
+        capabilities: Iterable[str] = ("all_high_risk",),
+        command_prefixes: Iterable[str] = (),
+        idle_timeout_sec: float = DEFAULT_LEASE_IDLE_SECONDS,
+        client_id: str | None = None,
+        summary: str = "",
+    ) -> ScopedLease:
+        now = time.time()
+        lease, clamped, norm_caps, norm_ws = self._build_scoped_lease(
+            now=now,
+            minutes=minutes,
+            workspaces=workspaces,
+            capabilities=capabilities,
+            command_prefixes=command_prefixes,
+            idle_timeout_sec=idle_timeout_sec,
+            client_id=client_id,
+            summary=summary,
+        )
+        self._prune_leases_in_memory(now)
         self._leases[lease.lease_id] = lease
         self._persist_leases()
-        self._notify({"type": "lease_updated", "leases": self.list_leases(now)})
+        self._notify({"type": "lease_updated", "leases": [item.public_view(now) for item in self._leases.values()]})
+        logger.info(
+            "已签发作用域租约 %s: %s 分钟 caps=%s workspaces=%s",
+            lease.lease_id, clamped, sorted(norm_caps), norm_ws or ("*",),
+        )
+        return lease
+
+    async def async_grant_scoped_lease(
+        self,
+        *,
+        minutes: int,
+        workspaces: list[str] | tuple[str, ...] = (),
+        capabilities: Iterable[str] = ("all_high_risk",),
+        command_prefixes: Iterable[str] = (),
+        idle_timeout_sec: float = DEFAULT_LEASE_IDLE_SECONDS,
+        client_id: str | None = None,
+        summary: str = "",
+    ) -> ScopedLease:
+        now = time.time()
+        lease, clamped, norm_caps, norm_ws = self._build_scoped_lease(
+            now=now,
+            minutes=minutes,
+            workspaces=workspaces,
+            capabilities=capabilities,
+            command_prefixes=command_prefixes,
+            idle_timeout_sec=idle_timeout_sec,
+            client_id=client_id,
+            summary=summary,
+        )
+        self._prune_leases_in_memory(now)
+        self._leases[lease.lease_id] = lease
+        await self._async_persist_leases()
+        self._notify({"type": "lease_updated", "leases": [item.public_view(now) for item in self._leases.values()]})
         logger.info(
             "已签发作用域租约 %s: %s 分钟 caps=%s workspaces=%s",
             lease.lease_id, clamped, sorted(norm_caps), norm_ws or ("*",),
@@ -494,16 +563,47 @@ class ApprovalQueue:
         touch: bool = True,
     ) -> ScopedLease | None:
         now = time.time() if now is None else now
-        self._prune_leases(now)
+        pruned = self._prune_leases_in_memory(now)
+        matched: ScopedLease | None = None
+        touched_persist = False
         for lease in self._leases.values():
             if lease.matches(tool, arguments, client_id=client_id, now=now):
                 if touch:
                     prev_used = lease.last_used_at
                     lease.touch(now)
                     if (now - prev_used) >= 5.0:
-                        self._persist_leases()
-                return lease
-        return None
+                        touched_persist = True
+                matched = lease
+                break
+        if pruned or touched_persist:
+            self._persist_leases()
+        return matched
+
+    async def async_match_lease(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+        now: float | None = None,
+        touch: bool = True,
+    ) -> ScopedLease | None:
+        now = time.time() if now is None else now
+        pruned = self._prune_leases_in_memory(now)
+        matched: ScopedLease | None = None
+        touched_persist = False
+        for lease in self._leases.values():
+            if lease.matches(tool, arguments, client_id=client_id, now=now):
+                if touch:
+                    prev_used = lease.last_used_at
+                    lease.touch(now)
+                    if (now - prev_used) >= 5.0:
+                        touched_persist = True
+                matched = lease
+                break
+        if pruned or touched_persist:
+            await self._async_persist_leases()
+        return matched
 
     def match_lease_by_id(
         self,
@@ -516,21 +616,53 @@ class ApprovalQueue:
     ) -> ScopedLease | None:
         """Verify that a specific *lease_id* is active and covers *tool* / *arguments*."""
         now = time.time() if now is None else now
-        self._prune_leases(now)
+        pruned = self._prune_leases_in_memory(now)
         lease = self._leases.get(lease_id)
-        if lease is None:
-            return None
-        if not lease.matches(tool, arguments, client_id=client_id, now=now):
-            return None
-        prev_used = lease.last_used_at
-        lease.touch(now)
-        if (now - prev_used) >= 5.0:
+        matched: ScopedLease | None = None
+        touched_persist = False
+        if lease is not None and lease.matches(tool, arguments, client_id=client_id, now=now):
+            prev_used = lease.last_used_at
+            lease.touch(now)
+            if (now - prev_used) >= 5.0:
+                touched_persist = True
+            matched = lease
+        if pruned or touched_persist:
             self._persist_leases()
-        return lease
+        return matched
+
+    async def async_match_lease_by_id(
+        self,
+        lease_id: str,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        client_id: str | None = None,
+        now: float | None = None,
+    ) -> ScopedLease | None:
+        """Async variant of match_lease_by_id that persists off the event loop."""
+        now = time.time() if now is None else now
+        pruned = self._prune_leases_in_memory(now)
+        lease = self._leases.get(lease_id)
+        matched: ScopedLease | None = None
+        touched_persist = False
+        if lease is not None and lease.matches(tool, arguments, client_id=client_id, now=now):
+            prev_used = lease.last_used_at
+            lease.touch(now)
+            if (now - prev_used) >= 5.0:
+                touched_persist = True
+            matched = lease
+        if pruned or touched_persist:
+            await self._async_persist_leases()
+        return matched
 
     def list_leases(self, now: float | None = None) -> list[dict[str, Any]]:
         now = time.time() if now is None else now
         self._prune_leases(now)
+        return [lease.public_view(now) for lease in self._leases.values()]
+
+    async def async_list_leases(self, now: float | None = None) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        await self._async_prune_leases(now)
         return [lease.public_view(now) for lease in self._leases.values()]
 
     def revoke_lease(self, lease_id: str) -> bool:
@@ -538,6 +670,15 @@ class ApprovalQueue:
         if removed is not None:
             self._persist_leases()
             self._notify({"type": "lease_updated", "leases": self.list_leases()})
+            logger.info("已撤销作用域租约 %s", lease_id)
+            return True
+        return False
+
+    async def async_revoke_lease(self, lease_id: str) -> bool:
+        removed = self._leases.pop(lease_id, None)
+        if removed is not None:
+            await self._async_persist_leases()
+            self._notify({"type": "lease_updated", "leases": await self.async_list_leases()})
             logger.info("已撤销作用域租约 %s", lease_id)
             return True
         return False
@@ -551,15 +692,32 @@ class ApprovalQueue:
             logger.info("已撤销全部作用域租约 (%s 条)", count)
         return count
 
-    def _prune_leases(self, now: float | None = None) -> None:
-        now = time.time() if now is None else now
+    async def async_revoke_all_leases(self) -> int:
+        count = len(self._leases)
+        if count:
+            self._leases.clear()
+            await self._async_persist_leases()
+            self._notify({"type": "lease_updated", "leases": []})
+            logger.info("已撤销全部作用域租约 (%s 条)", count)
+        return count
+
+    def _prune_leases_in_memory(self, now: float) -> bool:
         pruned = False
         for key, lease in list(self._leases.items()):
             if not lease.is_active(now):
                 del self._leases[key]
                 pruned = True
-        if pruned:
+        return pruned
+
+    def _prune_leases(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if self._prune_leases_in_memory(now):
             self._persist_leases()
+
+    async def _async_prune_leases(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if self._prune_leases_in_memory(now):
+            await self._async_persist_leases()
 
     # -- backward-compatible session lease helpers -------------------------
     def grant_session_lease(self, minutes: int, *, client_id: str | None = None) -> float:
@@ -592,6 +750,6 @@ class ApprovalQueue:
             # Preserve persisted leases in state.json for the replacement worker.
             self._leases.clear()
         else:
-            self.revoke_all_leases()
+            await self.async_revoke_all_leases()
         self._proposals.clear()
         self._notify({"type": "approval_cleared", "reason": reason})

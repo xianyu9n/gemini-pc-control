@@ -197,9 +197,11 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             "include_base64": include_base64,
         }
 
-        def _risk_fn() -> tuple[Risk, str]:
+        async def _risk_fn() -> tuple[Risk, str]:
             client_id, _ = _current_client()
-            lease = deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=False)
+            lease = await deps.approvals.async_match_lease(
+                "take_screenshot", arguments, client_id=client_id, touch=False
+            )
             if lease is not None:
                 return ("high_risk", f"已匹配有效截屏租约 {lease.lease_id}")
             return (
@@ -209,7 +211,9 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
 
         async def _capture() -> list[Any]:
             client_id, _ = _current_client()
-            deps.approvals.match_lease("take_screenshot", arguments, client_id=client_id, touch=True)
+            await deps.approvals.async_match_lease(
+                "take_screenshot", arguments, client_id=client_id, touch=True
+            )
             return await asyncio.to_thread(take_screenshot, deps, monitor, max_width, quality, include_base64)
 
         return compact_tool_result(await deps.guard.run(

@@ -13,6 +13,7 @@ Design notes
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -572,6 +573,9 @@ class StateStore:
         self._path = Path(path).resolve(strict=False)
         self._state = state
         self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._generation = 0
+        self._persisted_generation = 0
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._tunnel_status = "offline"
         self._leases: list[dict[str, Any]] = [dict(item) for item in (leases or []) if isinstance(item, Mapping)]
@@ -621,20 +625,38 @@ class StateStore:
             return getattr(self._state, name)
 
     # -- mutation ----------------------------------------------------------
-    def patch(self, values: Mapping[str, Any]) -> dict[str, Any]:
-        """Validate and apply a partial update, then persist + notify."""
+    def _apply_patch(
+        self,
+        values: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], bool, tuple[int, dict[str, Any], list[dict[str, Any]]] | None]:
         unknown = set(values) - set(RuntimeState.model_fields)
         if unknown:
             raise ValueError("未知状态字段: " + repr(sorted(unknown)))
         with self._lock:
-            payload = self._state.model_dump()
+            current_dump = self._state.model_dump()
+            payload = dict(current_dump)
             payload.update(values)
             new_state = RuntimeState(**payload)
-            changed = self._state.model_dump() != new_state.model_dump()
+            snapshot = new_state.model_dump()
+            changed = current_dump != snapshot
             self._state = new_state
-            if changed:
-                self._persist()
-            snapshot = self._state.model_dump()
+            persist_snap = self._capture_snapshot_locked() if changed else None
+        return snapshot, changed, persist_snap
+
+    def patch(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and apply a partial update, then persist + notify."""
+        snapshot, changed, persist_snap = self._apply_patch(values)
+        if persist_snap is not None:
+            self._persist_snapshot(persist_snap)
+        if changed:
+            self._notify(snapshot)
+        return snapshot
+
+    async def async_patch(self, values: Mapping[str, Any]) -> dict[str, Any]:
+        """Validate and apply a partial update, persisting off the event loop."""
+        snapshot, changed, persist_snap = self._apply_patch(values)
+        if persist_snap is not None:
+            await asyncio.to_thread(self._persist_snapshot, persist_snap)
         if changed:
             self._notify(snapshot)
         return snapshot
@@ -642,13 +664,31 @@ class StateStore:
     def set(self, **values: Any) -> dict[str, Any]:
         return self.patch(values)
 
-    def reset(self, *, emergency_stop: bool = False) -> dict[str, Any]:
+    async def async_set(self, **values: Any) -> dict[str, Any]:
+        return await self.async_patch(values)
+
+    def _apply_reset(
+        self,
+        *,
+        emergency_stop: bool = False,
+    ) -> tuple[dict[str, Any], tuple[int, dict[str, Any], list[dict[str, Any]]]]:
         with self._lock:
             payload = self._state.model_dump()
             payload["emergency_stop"] = emergency_stop
             self._state = RuntimeState(**payload)
-            self._persist()
+            persist_snap = self._capture_snapshot_locked()
             snapshot = self._state.model_dump()
+        return snapshot, persist_snap
+
+    def reset(self, *, emergency_stop: bool = False) -> dict[str, Any]:
+        snapshot, persist_snap = self._apply_reset(emergency_stop=emergency_stop)
+        self._persist_snapshot(persist_snap)
+        self._notify(snapshot)
+        return snapshot
+
+    async def async_reset(self, *, emergency_stop: bool = False) -> dict[str, Any]:
+        snapshot, persist_snap = self._apply_reset(emergency_stop=emergency_stop)
+        await asyncio.to_thread(self._persist_snapshot, persist_snap)
         self._notify(snapshot)
         return snapshot
 
@@ -693,17 +733,45 @@ class StateStore:
     def set_leases(self, leases: list[dict[str, Any]]) -> None:
         with self._lock:
             self._leases = [dict(item) for item in leases if isinstance(item, Mapping)]
-            self._persist()
+            persist_snap = self._capture_snapshot_locked()
+        self._persist_snapshot(persist_snap)
+
+    async def async_set_leases(self, leases: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._leases = [dict(item) for item in leases if isinstance(item, Mapping)]
+            persist_snap = self._capture_snapshot_locked()
+        await asyncio.to_thread(self._persist_snapshot, persist_snap)
 
     # -- persistence -------------------------------------------------------
+    def _capture_snapshot_locked(self) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
+        self._generation += 1
+        return (
+            self._generation,
+            self._state.model_dump(),
+            [dict(item) for item in self._leases],
+        )
+
+    def _persist_snapshot(
+        self,
+        snapshot: tuple[int, dict[str, Any], list[dict[str, Any]]],
+    ) -> None:
+        generation, state_dict, leases_copy = snapshot
+        with self._io_lock:
+            if generation <= self._persisted_generation:
+                return
+            payload = {
+                "version": 1,
+                "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                **state_dict,
+                "scoped_leases": leases_copy,
+            }
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self._path)
+            self._persisted_generation = generation
+
     def _persist(self) -> None:
-        payload = {
-            "version": 1,
-            "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            **self._state.model_dump(),
-            "scoped_leases": list(self._leases),
-        }
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self._path)
+        with self._lock:
+            snapshot = self._capture_snapshot_locked()
+        self._persist_snapshot(snapshot)

@@ -59,7 +59,7 @@ def _checked_targets(deps: ToolDeps, root: Path, targets: Any) -> list[str]:
     return paths
 
 
-def _authorize(deps: ToolDeps, root: Path, name: str, lease_id: str | None, client: str | None) -> None:
+def _check_policy_and_inputs(deps: ToolDeps, name: str, lease_id: str | None, client: str | None) -> tuple[str, str]:
     if not isinstance(name, str) or name not in CHECKS:
         raise PermissionError("only static ruff/mypy checks are supported; pytest is disabled")
     snapshot = deps.state.snapshot()
@@ -69,15 +69,32 @@ def _authorize(deps: ToolDeps, root: Path, name: str, lease_id: str | None, clie
         raise PermissionError("checks disabled by current policy")
     if not client or not lease_id:
         raise PermissionError("a scoped, dual-capability lease is required")
-    lease = deps.approvals.match_lease_by_id(
-        lease_id, "run_workspace_script", {"workspace_root": str(root)}, client_id=client,
-    )
+    return lease_id, client
+
+
+def _verify_check_lease(lease: Any, root: Path, name: str, client: str) -> None:
     if (
         lease is None or lease.client_id != client or not lease.workspaces
         or not {"workspace_script", "dev_commands"}.issubset(lease.capabilities)
         or not lease.matches("run_command", {"command": name, "cwd": str(root)}, client_id=client)
     ):
         raise PermissionError("both workspace_script and dev_commands are required on one scoped lease")
+
+
+def _authorize(deps: ToolDeps, root: Path, name: str, lease_id: str | None, client: str | None) -> None:
+    checked_lease_id, checked_client = _check_policy_and_inputs(deps, name, lease_id, client)
+    lease = deps.approvals.match_lease_by_id(
+        checked_lease_id, "run_workspace_script", {"workspace_root": str(root)}, client_id=checked_client,
+    )
+    _verify_check_lease(lease, root, name, checked_client)
+
+
+async def _async_authorize(deps: ToolDeps, root: Path, name: str, lease_id: str | None, client: str | None) -> None:
+    checked_lease_id, checked_client = _check_policy_and_inputs(deps, name, lease_id, client)
+    lease = await deps.approvals.async_match_lease_by_id(
+        checked_lease_id, "run_workspace_script", {"workspace_root": str(root)}, client_id=checked_client,
+    )
+    _verify_check_lease(lease, root, name, checked_client)
 
 
 def _toolchain(root: Path, name: str) -> tuple[Path, Path]:
@@ -159,7 +176,7 @@ def _stage_sources(tmp: Path, name: str, sources: dict[str, tuple[str, bytes]]) 
 async def run_check(
     deps: ToolDeps, root: Path, name: Any, targets: Any, *, lease_id: str | None, client: str | None,
 ) -> dict[str, Any]:
-    _authorize(deps, root, name, lease_id, client)
+    await _async_authorize(deps, root, name, lease_id, client)
     python, install, sources = await asyncio.to_thread(_prepare_check, deps, root, name, targets)
     scratch_dir, tmp = await asyncio.to_thread(_create_scratch_dir, root)
     try:
@@ -178,7 +195,7 @@ async def run_check(
                 if process.stdin is None or process.returncode is not None:
                     raise PermissionError("static check gate unavailable")
                 await asyncio.to_thread(_stage_sources, tmp, name, sources)
-                _authorize(deps, root, name, lease_id, client)
+                await _async_authorize(deps, root, name, lease_id, client)
                 request = json.dumps([name, str(install), list(sources)], ensure_ascii=True)
                 process.stdin.write((request + "\n").encode("ascii"))
                 await process.stdin.drain()

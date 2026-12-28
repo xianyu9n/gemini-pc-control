@@ -12,6 +12,7 @@ the SDK never hides it inside a generic UnexpectedToolError.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import time
@@ -30,9 +31,16 @@ from .sandbox import SecurityError
 logger = logging.getLogger("src.security.gate")
 
 Risk = Literal["read_only", "reversible_write", "high_risk", "critical"]
-DynamicRiskFn = Callable[[], tuple[Risk, str]]
+DynamicRiskFn = Callable[[], tuple[Risk, str] | Awaitable[tuple[Risk, str]]]
 APPROVAL_REJECTED_MESSAGE = "Approval timed out or rejected by user"
 MAX_AUDIT_ERROR_PREVIEW = 200
+
+
+async def _eval_dynamic_risk(fn: DynamicRiskFn) -> tuple[Risk, str]:
+    result = fn()
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 class ToolGuard:
@@ -86,7 +94,7 @@ class ToolGuard:
         risk_reason = ""
         if dynamic_risk_fn is not None:
             try:
-                effective_risk, risk_reason = dynamic_risk_fn()
+                effective_risk, risk_reason = await _eval_dynamic_risk(dynamic_risk_fn)
             except SecurityError as exc:
                 await self._audit_failure(
                     tool, arguments, str(exc), client_id, subject, started,
@@ -138,21 +146,21 @@ class ToolGuard:
 
             # Recheck at the point of use, including delayed in-chat confirmations.
             # A changed policy must never reuse the earlier classification.
-            def _assert_current() -> None:
+            async def _assert_current() -> None:
                 if self.state.snapshot() != snapshot:
                     raise ToolError("复核期间安全策略已变化，请重新发起操作")
                 if dynamic_risk_fn is not None:
                     try:
-                        current, _ = dynamic_risk_fn()
+                        current, _ = await _eval_dynamic_risk(dynamic_risk_fn)
                     except SecurityError as exc:
                         raise ToolError(str(exc)) from exc
                     if current != "high_risk":
                         raise ToolError("复核期间风险等级已变化，请重新发起操作")
 
-            _assert_current()
+            await _assert_current()
             if result.decision == "require_user":
                 async def _confirmed_action() -> Any:
-                    _assert_current()
+                    await _assert_current()
                     return await action()
 
                 return self._build_chat_proposal(

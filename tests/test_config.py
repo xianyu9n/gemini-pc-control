@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -180,3 +184,164 @@ def test_frozen_env_uses_bundled_template(tmp_path: Path, monkeypatch) -> None:
     assert values["PUBLIC_BASE_URL"] == "https://pc.example-tailnet.ts.net"
     assert values["TUNNEL_PROVIDER"] == "tailscale"
     assert len(values["OAUTH_SIGNING_SECRET"]) == 64
+
+
+def test_state_store_readers_do_not_block_during_disk_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "data" / "state.json"
+    store = StateStore.create(path, [str(tmp_path)])
+    entered_io = threading.Event()
+    release_io = threading.Event()
+    real_replace = os.replace
+
+    def slow_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        if Path(dst) == store.path:
+            entered_io.set()
+            assert release_io.wait(timeout=5.0)
+        real_replace(src, dst)
+
+    monkeypatch.setattr("src.config.os.replace", slow_replace)
+
+    writer = threading.Thread(target=lambda: store.set(emergency_stop=True))
+    writer.start()
+    try:
+        assert entered_io.wait(timeout=2.0)
+        # While writer is blocked in os.replace(), readers must not stall on _lock.
+        started = time.perf_counter()
+        assert store.get("emergency_stop") is True
+        snap = store.snapshot()
+        elapsed = time.perf_counter() - started
+        assert snap["emergency_stop"] is True
+        assert elapsed < 0.2
+    finally:
+        release_io.set()
+        writer.join(timeout=5.0)
+    assert not writer.is_alive()
+    assert json.loads(path.read_text(encoding="utf-8"))["emergency_stop"] is True
+
+
+def test_state_store_skips_stale_out_of_order_generations(tmp_path: Path) -> None:
+    path = tmp_path / "data" / "state.json"
+    store = StateStore.create(path, [str(tmp_path)])
+
+    # Capture an older snapshot (gen N) and a newer snapshot (gen N+1)
+    with store._lock:
+        store._state = store._state.model_copy(update={"emergency_stop": False, "sandbox_mode": "whitelist"})
+        older = store._capture_snapshot_locked()
+        store._state = store._state.model_copy(update={"emergency_stop": True, "sandbox_mode": "full_disk"})
+        newer = store._capture_snapshot_locked()
+
+    # Persist newer first, then attempt to persist older out-of-order
+    store._persist_snapshot(newer)
+    store._persist_snapshot(older)
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["emergency_stop"] is True
+    assert raw["sandbox_mode"] == "full_disk"
+    assert store._persisted_generation == newer[0]
+
+
+async def test_state_store_async_mutations_persist_and_notify(tmp_path: Path) -> None:
+    path = tmp_path / "data" / "state.json"
+    store = StateStore.create(path, [str(tmp_path)])
+    seen: list[dict] = []
+    store.subscribe(seen.append)
+
+    with pytest.raises(ValueError):
+        await store.async_patch({"unknown_field": True})
+    with pytest.raises(ValidationError):
+        await store.async_patch({"enabled_shells": ["pwsh"], "default_shell": "git_bash"})
+
+    snap = await store.async_set(sandbox_mode="full_disk")
+    assert snap["sandbox_mode"] == "full_disk"
+    assert json.loads(path.read_text(encoding="utf-8"))["sandbox_mode"] == "full_disk"
+    assert len(seen) == 1
+
+    # No-op patch does not notify again
+    await store.async_patch({"sandbox_mode": "full_disk"})
+    assert len(seen) == 1
+
+    reset_snap = await store.async_reset(emergency_stop=True)
+    assert reset_snap["emergency_stop"] is True
+    assert json.loads(path.read_text(encoding="utf-8"))["emergency_stop"] is True
+    assert len(seen) == 2
+
+    await store.async_set_leases([{"lease_id": "lse_async1"}])
+    assert json.loads(path.read_text(encoding="utf-8"))["scoped_leases"] == [{"lease_id": "lse_async1"}]
+
+
+async def test_async_lease_persistence_keeps_event_loop_responsive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.security.approval import ApprovalQueue
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    path = tmp_path / "data" / "state.json"
+    store = StateStore.create(path, [str(ws)])
+    queue = ApprovalQueue(state_store=store)
+
+    leases = []
+    for idx in range(50):
+        lease = await queue.async_grant_scoped_lease(
+            minutes=20,
+            workspaces=[str(ws)],
+            capabilities=("workspace_write", "workspace_script"),
+            client_id=f"client-{idx}",
+            summary=f"lease-{idx}",
+        )
+        leases.append(lease)
+
+    # Inject a simulated 40ms disk stall in os.replace to ensure the event loop is not blocked.
+    real_replace = os.replace
+
+    def delayed_replace(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+        if Path(dst) == store.path:
+            time.sleep(0.04)
+        real_replace(src, dst)
+
+    monkeypatch.setattr("src.config.os.replace", delayed_replace)
+
+    max_lag_ms = 0.0
+    stop = False
+
+    async def monitor_loop() -> None:
+        nonlocal max_lag_ms
+        interval = 0.005
+        while not stop:
+            t0 = time.perf_counter()
+            await asyncio.sleep(interval)
+            lag_ms = max(0.0, (time.perf_counter() - t0 - interval) * 1000.0)
+            if lag_ms > max_lag_ms:
+                max_lag_ms = lag_ms
+
+    monitor_task = asyncio.create_task(monitor_loop())
+    try:
+        base_now = time.time() + 10.0
+        for step in range(4):
+            now = base_now + step * 6.0
+            matched = await queue.async_match_lease(
+                "write_file",
+                {"path": str(ws / "a.txt")},
+                client_id="client-0",
+                now=now,
+            )
+            assert matched is not None
+            matched_by_id = await queue.async_match_lease_by_id(
+                leases[1].lease_id,
+                "run_workspace_script",
+                {"workspace_root": str(ws)},
+                client_id="client-1",
+                now=now,
+            )
+            assert matched_by_id is not None
+    finally:
+        stop = True
+        await monitor_task
+
+    # Each replace slept 40ms on a worker thread; event-loop lag must remain well below 40ms.
+    assert max_lag_ms < 25.0
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert len(raw["scoped_leases"]) == 50
+

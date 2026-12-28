@@ -95,7 +95,7 @@ async def _run_codemode_script(
 
     matched_lease_holder: dict[str, str | None] = {"lease_id": None}
 
-    def _dynamic_risk() -> tuple[Risk, str]:
+    async def _dynamic_risk() -> tuple[Risk, str]:
         if typed_mode == "read_only" or is_dry_run:
             deps.sandbox.check_read(workspace_root)
             return "read_only", ""
@@ -104,14 +104,14 @@ async def _run_codemode_script(
         client_id, _ = _current_client()
         match_args = {"workspace_root": str(resolved)}
         if requested_lease_id is not None:
-            lease = deps.approvals.match_lease_by_id(
+            lease = await deps.approvals.async_match_lease_by_id(
                 requested_lease_id,
                 "run_workspace_script",
                 match_args,
                 client_id=client_id,
             )
         else:
-            lease = deps.approvals.match_lease(
+            lease = await deps.approvals.async_match_lease(
                 "run_workspace_script",
                 match_args,
                 client_id=client_id,

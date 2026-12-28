@@ -1129,13 +1129,14 @@ async def _run_worker(
     shutdown_reason = "shutdown"
 
     async def _internal_status(request: Request) -> JSONResponse:
+        leases = await service.deps.approvals.async_list_leases()
         return JSONResponse({
             "pid": os.getpid(),
             "public_port": server.actual_public_port,
             "admin_port": server.actual_admin_port,
             "active_tasks": service.deps.tasks.running_count(),
             "pending_approvals": service.deps.approvals.pending_count(),
-            "leases_count": len(service.deps.approvals.list_leases()),
+            "leases_count": len(leases),
             "tools_schema_hash": schema_hash,
             "started_at": started_at,
         }, headers={"Cache-Control": "no-store"})

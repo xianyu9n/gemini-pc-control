@@ -56,7 +56,7 @@ def build_admin_routes(
         except ValueError as exc:
             return _json({"detail": str(exc)}, 400)
         try:
-            snapshot = store.patch(payload)
+            snapshot = await store.async_patch(payload)
         except (ValueError, ValidationError) as exc:
             return _json({"detail": str(exc)}, 400)
         deps.audit.record("state_update", detail={"keys": sorted(payload)})
@@ -68,20 +68,20 @@ def build_admin_routes(
         except ValueError as exc:
             return _json({"detail": str(exc)}, 400)
         active = bool(payload.get("active", True))
-        snapshot = store.set(emergency_stop=active)
+        snapshot = await store.async_set(emergency_stop=active)
         deps.audit.record("emergency_stop", detail={"active": active})
         if active:
-            deps.approvals.revoke_session_lease()
+            await deps.approvals.async_revoke_all_leases()
             logger.warning("急停已启用：所有 MCP 工具将被拒绝，对话租约已撤销")
         return _json({"state": snapshot, "emergency_stop": active})
 
     # -- leases & undo -----------------------------------------------------
     async def list_leases(request: Request) -> JSONResponse:
-        return _json({"leases": deps.approvals.list_leases()})
+        return _json({"leases": await deps.approvals.async_list_leases()})
 
     async def revoke_lease(request: Request) -> JSONResponse:
         lease_id = request.path_params["lease_id"]
-        ok = deps.approvals.revoke_lease(lease_id)
+        ok = await deps.approvals.async_revoke_lease(lease_id)
         if not ok:
             return _json({"detail": "租约不存在或已过期"}, 404)
         deps.audit.record("lease_revoke", detail={"lease_id": lease_id})
