@@ -391,3 +391,318 @@ async def test_reverse_proxy_keepalive_expiry_outlives_poll_intervals() -> None:
     finally:
         await proxy.aclose()
 
+
+# ---------------------------------------------------------------------------
+# 5. Reverse proxy ASGI request-body streaming
+# ---------------------------------------------------------------------------
+class _StreamingTransport(httpx.AsyncBaseTransport):
+    """Minimal transport that forwards Request.stream lazily without MockTransport's eager aread()."""
+
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._handler(request)
+
+
+async def test_reverse_proxy_streams_fixed_content_length_body() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    captured_headers: list[tuple[str, str]] = []
+    captured_chunks: list[bytes] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        captured_headers.extend((k.lower(), v) for k, v in request.headers.items())
+        async for chunk in request.stream:
+            captured_chunks.append(chunk)
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    events = iter([
+        {"type": "http.request", "body": b"hello ", "more_body": True},
+        {"type": "http.request", "body": b"world", "more_body": False},
+    ])
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return next(events)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/upload",
+        "query_string": b"",
+        "headers": [(b"content-length", b"11"), (b"content-type", b"application/octet-stream")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: 9001, client=client)
+        await proxy(scope, receive, send)
+
+    header_map = dict(captured_headers)
+    assert header_map["content-length"] == "11"
+    assert "transfer-encoding" not in header_map
+    assert captured_chunks == [b"hello ", b"world"]
+    assert sent[0]["type"] == "http.response.start"
+    assert sent[0]["status"] == 200
+
+
+async def test_reverse_proxy_streams_chunked_body_and_strips_conflicting_content_length() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    captured_headers: list[tuple[str, str]] = []
+    captured_chunks: list[bytes] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        captured_headers.extend((k.lower(), v) for k, v in request.headers.items())
+        async for chunk in request.stream:
+            captured_chunks.append(chunk)
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    events = iter([
+        {"type": "http.request", "body": b"part-1", "more_body": True},
+        {"type": "http.request", "body": b"", "more_body": True},
+        {"type": "http.request", "body": b"part-2", "more_body": False},
+    ])
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return next(events)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/chunked",
+        "query_string": b"",
+        "headers": [(b"transfer-encoding", b"chunked"), (b"content-length", b"999")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: 9001, client=client)
+        await proxy(scope, receive, send)
+
+    header_map = dict(captured_headers)
+    assert header_map.get("transfer-encoding") == "chunked"
+    assert "content-length" not in header_map
+    assert captured_chunks == [b"part-1", b"part-2"]
+    assert sent[0]["status"] == 200
+
+
+async def test_reverse_proxy_preserves_bodyless_get_and_post_headers() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    seen: list[dict[str, str]] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        seen.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(200, stream=httpx.ByteStream(b"ok"))
+
+    async def never_called_receive() -> dict[str, Any]:
+        raise AssertionError("receive() should not be awaited for bodyless requests")
+
+    async def send(_message: dict[str, Any]) -> None:
+        return None
+
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: 9001, client=client)
+        await proxy(
+            {"type": "http", "method": "GET", "path": "/health", "query_string": b"", "headers": []},
+            never_called_receive,
+            send,
+        )
+        await proxy(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/empty",
+                "query_string": b"",
+                "headers": [(b"content-length", b"0")],
+            },
+            never_called_receive,
+            send,
+        )
+        await proxy(
+            {"type": "http", "method": "POST", "path": "/no-cl", "query_string": b"", "headers": []},
+            never_called_receive,
+            send,
+        )
+
+    assert len(seen) == 3
+    for hdrs in seen:
+        assert "transfer-encoding" not in hdrs
+    assert "content-length" not in seen[0]
+    assert seen[1]["content-length"] == "0"
+    assert seen[2]["content-length"] == "0"
+
+
+async def test_reverse_proxy_forwards_first_chunk_before_upload_completes() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    first_chunk_reached_upstream = asyncio.Event()
+    received_chunks: list[bytes] = []
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        async for chunk in request.stream:
+            received_chunks.append(chunk)
+            if len(received_chunks) == 1:
+                first_chunk_reached_upstream.set()
+        return httpx.Response(200, stream=httpx.ByteStream(b"streamed"))
+
+    step = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal step
+        step += 1
+        if step == 1:
+            return {"type": "http.request", "body": b"chunk-1", "more_body": True}
+        # Block chunk-2 until upstream proves it already received chunk-1.
+        await asyncio.wait_for(first_chunk_reached_upstream.wait(), timeout=2.0)
+        return {"type": "http.request", "body": b"chunk-2", "more_body": False}
+
+    sent: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/paced",
+        "query_string": b"",
+        "headers": [(b"content-length", b"14")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: 9001, client=client)
+        await asyncio.wait_for(proxy(scope, receive, send), timeout=3.0)
+
+    assert first_chunk_reached_upstream.is_set()
+    assert received_chunks == [b"chunk-1", b"chunk-2"]
+    assert sent[0]["status"] == 200
+
+
+async def test_reverse_proxy_client_disconnect_mid_upload_returns_cleanly_without_502() -> None:
+    from src.hot_reload import AsyncReverseProxy, _ClientDisconnectedError
+
+    upstream_saw_disconnect = False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal upstream_saw_disconnect
+        try:
+            async for _chunk in request.stream:
+                pass
+        except _ClientDisconnectedError:
+            upstream_saw_disconnect = True
+            raise
+        return httpx.Response(200, stream=httpx.ByteStream(b"should-not-complete"))
+
+    events = iter([
+        {"type": "http.request", "body": b"partial", "more_body": True},
+        {"type": "http.disconnect"},
+    ])
+    sent: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return next(events)
+
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/upload",
+        "query_string": b"",
+        "headers": [(b"content-length", b"100")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: 9001, client=client)
+        await proxy(scope, receive, send)
+
+    assert upstream_saw_disconnect is True
+    assert sent == []
+
+
+async def test_reverse_proxy_retries_cutover_before_body_consumption_only() -> None:
+    from src.hot_reload import AsyncReverseProxy
+
+    # Case A: ConnectError before any body chunk is read -> retries on new port and succeeds.
+    current_port = 9001
+    attempts_a: list[int] = []
+
+    async def handle_before_body(request: httpx.Request) -> httpx.Response:
+        nonlocal current_port
+        assert request.url.port is not None
+        attempts_a.append(request.url.port)
+        if request.url.port == 9001:
+            current_port = 9002
+            raise httpx.ConnectError("stale worker closed")
+        body = b"".join([chunk async for chunk in request.stream])
+        return httpx.Response(200, stream=httpx.ByteStream(body))
+
+    events_a = iter([{"type": "http.request", "body": b"payload-a", "more_body": False}])
+    sent_a: list[dict[str, Any]] = []
+
+    async def receive_a() -> dict[str, Any]:
+        return next(events_a)
+
+    async def send_a(message: dict[str, Any]) -> None:
+        sent_a.append(message)
+
+    scope_a = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "query_string": b"",
+        "headers": [(b"content-length", b"9")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle_before_body), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: current_port, client=client)
+        await proxy(scope_a, receive_a, send_a)
+
+    assert attempts_a == [9001, 9002]
+    assert sent_a[0]["status"] == 200
+    assert b"".join(m.get("body", b"") for m in sent_a) == b"payload-a"
+
+    # Case B: Transport error after body consumption starts -> no retry, returns 502.
+    current_port = 9001
+    attempts_b: list[int] = []
+
+    async def handle_after_body(request: httpx.Request) -> httpx.Response:
+        nonlocal current_port
+        assert request.url.port is not None
+        attempts_b.append(request.url.port)
+        async for _chunk in request.stream:
+            current_port = 9002
+            raise httpx.WriteError("worker died mid-body")
+        return httpx.Response(200, stream=httpx.ByteStream(b"unreachable"))
+
+    events_b = iter([
+        {"type": "http.request", "body": b"first", "more_body": True},
+        {"type": "http.request", "body": b"second", "more_body": False},
+    ])
+    sent_b: list[dict[str, Any]] = []
+
+    async def receive_b() -> dict[str, Any]:
+        return next(events_b)
+
+    async def send_b(message: dict[str, Any]) -> None:
+        sent_b.append(message)
+
+    scope_b = {
+        "type": "http",
+        "method": "POST",
+        "path": "/mcp",
+        "query_string": b"",
+        "headers": [(b"content-length", b"11")],
+    }
+    async with httpx.AsyncClient(transport=_StreamingTransport(handle_after_body), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: current_port, client=client)
+        await proxy(scope_b, receive_b, send_b)
+
+    assert attempts_b == [9001]
+    assert sent_b[0]["status"] == 502
+
+

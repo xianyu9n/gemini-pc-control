@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 from collections import deque
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +95,39 @@ class WorkerHandle:
 # ---------------------------------------------------------------------------
 # Pure-ASGI streaming reverse proxy (HTTP + SSE)
 # ---------------------------------------------------------------------------
+class _ClientDisconnectedError(Exception):
+    """Raised when the downstream ASGI client disconnects mid-request body."""
+
+
+def _has_request_body(raw_headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    for k, v in raw_headers:
+        kl = k.lower()
+        if kl == b"transfer-encoding":
+            return True
+        if kl == b"content-length" and v.strip() not in (b"", b"0"):
+            return True
+    return False
+
+
+async def _iter_request_body(
+    receive: Any,
+    on_start: Callable[[], None] | None = None,
+) -> AsyncIterator[bytes]:
+    if on_start is not None:
+        on_start()
+    while True:
+        message = await receive()
+        msg_type = message.get("type")
+        if msg_type == "http.disconnect":
+            raise _ClientDisconnectedError("client disconnected while streaming request body")
+        if msg_type == "http.request":
+            chunk = message.get("body", b"")
+            if chunk:
+                yield chunk
+            if not message.get("more_body", False):
+                return
+
+
 async def _read_request_body(receive: Any) -> bytes:
     chunks: list[bytes] = []
     while True:
@@ -111,10 +145,13 @@ async def _read_request_body(receive: Any) -> bytes:
 
 
 def _filter_request_headers(raw_headers: Sequence[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    has_transfer_encoding = any(k.lower() == b"transfer-encoding" for k, _ in raw_headers)
     out: list[tuple[bytes, bytes]] = []
     for k, v in raw_headers:
         kl = k.lower()
         if kl in _HOP_BY_HOP_HEADERS:
+            continue
+        if has_transfer_encoding and kl == b"content-length":
             continue
         out.append((k, v))
     return out
@@ -254,8 +291,14 @@ class AsyncReverseProxy:
         query_bytes = scope.get("query_string") or b""
         query = query_bytes.decode("latin-1") if isinstance(query_bytes, (bytes, bytearray)) else str(query_bytes)
         target_suffix = f"{path}?{query}" if query else path
-        headers = _filter_request_headers(scope.get("headers") or [])
-        body = await _read_request_body(receive)
+        raw_headers = scope.get("headers") or []
+        headers = _filter_request_headers(raw_headers)
+        has_body = _has_request_body(raw_headers)
+        body_started = False
+
+        def _mark_body_started() -> None:
+            nonlocal body_started
+            body_started = True
 
         # Retry once if the upstream port rotated mid-connect (blue-green cutover).
         last_exc: Exception | None = None
@@ -269,13 +312,26 @@ class AsyncReverseProxy:
                 method,
                 url,
                 headers=headers,
-                content=body if body else None,
+                content=_iter_request_body(receive, _mark_body_started) if has_body else None,
             )
             try:
                 upstream_resp = await self._client.send(req, stream=True)
+            except _ClientDisconnectedError:
+                logger.debug("客户端在上传请求体期间断开连接: %s %s", method, path)
+                return
             except (httpx.TransportError, OSError) as exc:
                 last_exc = exc
-                if attempt == 0 and (self._get_port() != port or (method.upper() in ("GET", "HEAD", "OPTIONS") and isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError)))):
+                if (
+                    attempt == 0
+                    and not body_started
+                    and (
+                        self._get_port() != port
+                        or (
+                            method.upper() in ("GET", "HEAD", "OPTIONS")
+                            and isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError))
+                        )
+                    )
+                ):
                     continue
                 await _send_json(send, 502, {"detail": "upstream worker connection failed", "error": str(exc)})
                 return
