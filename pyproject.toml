@@ -5,7 +5,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gemini-pc-control"
 version = "0.1.0"
-description = "Gemini 自定义 MCP 远程控制本地 PC（无 VPS / 无域名）"
+description = "Security-first local Windows MCP server for Gemini with OAuth 2.1, PIN/lease approvals, and sandboxed Code Mode."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "xianyu9n" }]
+keywords = ["gemini", "mcp", "mcp-server", "windows", "oauth2", "sandbox", "security", "tailscale", "ai-agent"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3.11",
+  "Topic :: Security",
+  "Topic :: System :: Systems Administration",
+]
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "mcp==2.3.0",
@@ -24,6 +37,11 @@ dependencies = [
   "pywebview==6.2.1",
   "google-re2==1.1.20261208",
 ]
+
+[project.urls]
+Homepage = "https://github.com/xianyu9n/gemini-pc-control"
+Repository = "https://github.com/xianyu9n/gemini-pc-control"
+Issues = "https://github.com/xianyu9n/gemini-pc-control/issues"
 
 [dependency-groups]
 dev = [

@@ -5,6 +5,7 @@
 Give Gemini direct, auditable access to your Windows PC (files, shells, screenshots, sandboxed Python, and an offline Linux Wasm sandbox) from any browser or mobile chat, without a VPS or custom domain.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/xianyu9n/gemini-pc-control/ci.yml?style=flat-square&label=CI)](https://github.com/xianyu9n/gemini-pc-control/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows&logoColor=white)
 ![MCP 2.3](https://img.shields.io/badge/Protocol-MCP%202.3-111827?style=flat-square)
@@ -34,7 +35,7 @@ Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailsc
 - Windows 10/11
 - Python `3.11` (`>=3.11,<3.12`) and [`uv`](https://docs.astral.sh/uv/)
 - [Tailscale](https://tailscale.com/) (with Funnel enabled) or [ngrok](https://ngrok.com/)
-- *(Optional)* Node.js `>=24.20` (only required for `run_linux_sandbox`)
+- *(Optional)* PowerShell 7 (`pwsh`) for `run_powershell`, Git for Windows (`C:\Program Files\Git\bin\bash.exe`) for `run_bash`, and Node.js `>=24.20` for `run_linux_sandbox`
 
 ### 1. Clone and install
 
@@ -157,9 +158,18 @@ uv run mypy
 uv run pytest
 ```
 
-Run the security and protocol benchmark suite:
+Run the security and protocol benchmark suite (see [`benchmarks/PERFORMANCE.md`](benchmarks/PERFORMANCE.md) for load suites and regression flags):
 
 ```powershell
 uv run pytest tests/test_benchmarks.py
 uv run python -m benchmarks.run
 ```
+
+## Contributing & Security
+
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, CI gates, and security invariants.
+- **Security**: Please report vulnerabilities privately per [SECURITY.md](SECURITY.md) rather than opening public issues.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
