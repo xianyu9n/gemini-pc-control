@@ -2,7 +2,7 @@
 
 # Gemini PC Control
 
-Give Gemini direct, auditable access to your Windows PC (files, shells, screenshots, and sandboxed Python) from any browser or mobile chat, without a VPS or custom domain.
+Give Gemini direct, auditable access to your Windows PC (files, shells, screenshots, sandboxed Python, and an offline Linux Wasm sandbox) from any browser or mobile chat, without a VPS or custom domain.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/xianyu9n/gemini-pc-control/ci.yml?style=flat-square&label=CI)](https://github.com/xianyu9n/gemini-pc-control/actions/workflows/ci.yml)
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -16,12 +16,12 @@ Give Gemini direct, auditable access to your Windows PC (files, shells, screensh
 
 Cloud Gemini cannot read your local repositories, run local tests, or inspect your desktop. On the other hand, exposing a raw local shell to the internet is unsafe, and setting up a VPS, domain, and reverse proxy just to connect one laptop is unnecessary friction.
 
-Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailscale Funnel or ngrok) with a **security-first local MCP runtime**:
+Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailscale Funnel or ngrok, with periodic watchdog auto-recovery) with a **security-first local MCP runtime**:
 
 - **Zero-VPS OAuth 2.1**: Supports Dynamic Client Registration (DCR), optional static clients, and refresh-token rotation with a configurable replay grace window (`REPLAY_GRACE_SECONDS`).
-- **Dual-Port Isolation**: Separates the tunneled public MCP/OAuth endpoint from the local-only Web control panel, so admin controls are never exposed to the internet.
-- **Layered Approval & Undo**: Every operation passes through a workspace path sandbox, static command classifier, desktop/PIN approval gate, JSONL audit log with secret redaction, and tracked file-edit rollback.
-- **Sandboxed Python Code Mode**: Multi-file analysis and batch refactoring run inside a restricted Python guest constrained by AST validation, Windows Job Objects, output guards, and transactional rollback.
+- **Dual-Port Isolation**: Separates the tunneled public MCP/OAuth endpoint from the local-only Web control panel (protected by bootstrap authentication before minting admin session cookies), so admin controls are never exposed to the internet.
+- **Layered Approval & Undo**: Every operation passes through a workspace path sandbox (blocking `.git` writes and symlink escapes), unified lexical command guard and static classifier, desktop/PIN approval gate, JSONL audit log with secret redaction, and tracked file-edit rollback.
+- **Sandboxed Python Code Mode & Linux Wasm Sandbox**: Multi-file analysis and batch refactoring run inside a restricted Python guest constrained by AST validation, Windows Job Objects, output guards, and transactional rollback; `run_linux_sandbox` adds an offline, ephemeral, read-only Linux environment (BusyBox / Alpine via `unkernel`).
 - **Blue-Green Hot Reload**: Editing `src/` automatically triggers zero-downtime reloads in both desktop and headless watch modes.
 
 **Who it is for**: Windows developers and power users who want Gemini to read, edit, test, and orchestrate local workspaces safely.  
@@ -34,6 +34,7 @@ Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailsc
 - Windows 10/11
 - Python `3.11` (`>=3.11,<3.12`) and [`uv`](https://docs.astral.sh/uv/)
 - [Tailscale](https://tailscale.com/) (with Funnel enabled) or [ngrok](https://ngrok.com/)
+- *(Optional)* Node.js `>=24.20` (only required for `run_linux_sandbox`)
 
 ### 1. Clone and install
 
@@ -41,6 +42,12 @@ Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailsc
 git clone https://github.com/xianyu9n/gemini-pc-control.git
 cd gemini-pc-control
 uv sync
+```
+
+*(Optional)* Install the offline Wasm Linux sandbox runtime if you want to use `run_linux_sandbox` (paths can be overridden via `UNKERNEL_NODE_PATH` and `UNKERNEL_PACKAGE_DIR`):
+
+```powershell
+npm install --prefix .runtime/unkernel unkernel
 ```
 
 ### 2. Configure `.env`
@@ -77,7 +84,7 @@ Or run headless in the background while keeping the browser panel at `http://127
 Stop both the server and tunnel cleanly with `.\stop.bat`. Once running, register your `PUBLIC_BASE_URL` as a custom MCP server in Gemini and finish the OAuth 2.1 consent prompt using your local owner password.
 
 > [!IMPORTANT]
-> Default local ports are `18765` (`PUBLIC_PORT`, tunneled for MCP/OAuth) and `18766` (`ADMIN_PORT`, bound to `127.0.0.1` for `/ui` and `/api/ping`). Never expose `ADMIN_PORT` through a tunnel or reverse proxy.
+> Default local ports are `18765` (`PUBLIC_PORT`, tunneled for MCP/OAuth) and `18766` (`ADMIN_PORT`, bound to `127.0.0.1` for `/ui` and `/api/ping`, requiring bootstrap authentication for session cookies). Never expose `ADMIN_PORT` through a tunnel or reverse proxy.
 
 ### 4. First test in Gemini
 
@@ -88,7 +95,7 @@ Stop both the server and tunnel cleanly with `.\stop.bat`. Once running, registe
 
 | Risk Tier | Examples | Enforcement |
 | :--- | :--- | :--- |
-| **Read-Only** | `list_directory`, `read_file`, `search_files`, `run_readonly_workspace_script` | Path-sandboxed to `DEFAULT_WORKSPACES`; auto-allowed by default. |
+| **Read-Only** | `list_directory`, `read_file`, `search_files`, `run_readonly_workspace_script`, `run_linux_sandbox` | Path-sandboxed to `DEFAULT_WORKSPACES` (filtering protected files/symlinks, linear-time `google-re2` search, hardened read-only Git); auto-allowed by default. |
 | **Reversible Write / Dev** | `write_file`, `edit_file`, `run_workspace_script`, dev shell commands | Requires approval or an active scoped work lease (1-60 min). File writes record undo checkpoints. |
 | **Privacy-Sensitive** | `take_screenshot` | Isolated `screen_capture` capability (never included in `all_high_risk`); toggleable in `/ui`. |
 | **Critical / High-Risk** | Destructive commands, self-edit (`ALLOW_SELF_EDIT=false` by default), security changes | Always requires explicit two-stage PIN confirmation via `confirm_pending_action`. |
@@ -99,7 +106,7 @@ Stop both the server and tunnel cleanly with `.\stop.bat`. Once running, registe
 | :--- | :--- |
 | **Filesystem** | `list_directory`, `read_file`, `search_files`, `write_file`, `edit_file` |
 | **Shell & Background Tasks** | `run_command`, `run_powershell`, `run_bash`, `start_background_task`, `get_task_status`, `stop_background_task` |
-| **Code Mode** | `run_readonly_workspace_script`, `run_workspace_script` |
+| **Code Mode & Sandbox** | `run_readonly_workspace_script`, `run_workspace_script`, `run_linux_sandbox` (offline Wasm Linux, read-only `/work`) |
 | **Binary & Transfer** | `read_binary_file`, `write_binary_file`, `download_url_to_workspace` (SSRF-checked per redirect) |
 | **System & Screen** | `get_system_status`, `take_screenshot` |
 | **Approvals & Leases** | `confirm_pending_action`, `request_work_lease` |
@@ -111,11 +118,12 @@ flowchart LR
     G["Gemini (Cloud)"] -->|"HTTPS + OAuth 2.1"| T["Tailscale Funnel / ngrok"]
     T --> P["Public MCP / OAuth Endpoint"]
     P --> O["OAuth 2.1 Middleware"]
-    O --> M["MCP Server (20 Tools)"]
+    O --> M["MCP Server (21 Tools)"]
     M --> S["Security Gate (Sandbox · Classifier · Leases · PIN)"]
     S --> Tools["FS · Shell · Tasks · Transfer · Screen"]
     S --> CM["Sandboxed Code Mode (AST + Windows Job Object)"]
-    UI["Local-Only Admin Server"] --> Panel["Web Control Panel (/ui) & Health (/api/ping)"]
+    S --> LS["Linux Wasm Sandbox (unkernel · Offline · RO /work)"]
+    UI["Local-Only Admin Server (Bootstrap Auth)"] --> Panel["Web Control Panel (/ui) & Health (/api/ping)"]
 ```
 
 <details>
