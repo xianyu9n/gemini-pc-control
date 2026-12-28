@@ -531,14 +531,24 @@ class OAuthStore:
         """True when a revoked refresh token may be re-exchanged without killing the family.
 
         Only a token revoked with reason "rotated" (i.e. superseded normally)
-        within replay_grace_seconds qualifies.  Explicit revocation ("revoked")
-        and replay revocation ("refresh_replay") never qualify.
+        within replay_grace_seconds qualifies, and only if the token family has
+        not been revoked.  Explicit revocation ("revoked") and replay revocation
+        ("refresh_replay") never qualify.
         """
         if record.revoked_at is None or record.reason != "rotated":
             return False
         if record.grace_replays >= self.max_grace_replays:
             return False
-        return self.replay_grace_seconds > 0 and (now - record.revoked_at) <= self.replay_grace_seconds
+        if self.replay_grace_seconds <= 0 or (now - record.revoked_at) > self.replay_grace_seconds:
+            return False
+        # Defense in depth (including legacy persisted stores): never allow grace
+        # replay if any token in the same family was explicitly or replay-revoked.
+        return not any(
+            other.family_id == record.family_id
+            and other.revoked_at is not None
+            and other.reason != "rotated"
+            for other in self._tokens.values()
+        )
 
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         now = int(time.time())
@@ -691,9 +701,12 @@ class OAuthStore:
     def _revoke_family(self, family_id: str, *, reason: str, now: int | None = None) -> None:
         now = int(time.time()) if now is None else now
         for key, record in list(self._tokens.items()):
-            if record.family_id == family_id and record.revoked_at is None:
+            if record.family_id == family_id and (record.revoked_at is None or record.reason == "rotated"):
                 self._tokens[key] = record.model_copy(
-                    update={"revoked_at": now, "reason": reason}
+                    update={
+                        "revoked_at": record.revoked_at if record.revoked_at is not None else now,
+                        "reason": reason,
+                    }
                 )
 
     def active_token_count(self) -> int:
