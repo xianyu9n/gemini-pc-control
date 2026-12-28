@@ -3108,3 +3108,173 @@ async def test_shell_tools_require_pin_for_hardened_pwsh_vectors(
     assert payload["risk_level"] == "critical", (tool_name, label, payload)
     assert payload["requires_pin"] is True, (tool_name, label, payload)
 
+
+# ---------------------------------------------------------------------------
+# Fail-closed flag parsing & attached path extraction in read-only classifier
+# ---------------------------------------------------------------------------
+def test_classifier_blocks_bundled_attached_and_abbreviated_readonly_bypasses(
+    tmp_path: Path,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "src").mkdir(exist_ok=True)
+    (ws / "src" / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (ws / "logs").mkdir(exist_ok=True)
+    (ws / "logs" / "app.log").write_text("error: sample\n", encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True, exist_ok=True)
+    out_secret = outside / "secret.txt"
+    out_secret.write_text("TOP_SECRET_CANARY\n", encoding="utf-8")
+    out_write = outside / "pwned.txt"
+
+    sandbox = Sandbox(settings, store)
+
+    # 1. Bundled short flags, attached short-flag paths, and GNU long-option abbreviations must NOT be read_only
+    blocked_cmds = [
+        # sort bundled short flags & attached paths
+        f"echo canary | sort -uo{out_write}",
+        "echo canary | sort -uo out.txt",
+        "echo canary | sort -uofoo.txt",
+        f"sort -T{outside} src/app.py",
+        # sort abbreviated GNU long options
+        "echo canary | sort --out=in_workspace.txt",
+        "echo canary | sort --o=in_workspace.txt",
+        f"echo canary | sort --out={out_write}",
+        "sort --comp=sh src/app.py",
+        "sort --compress=sh src/app.py",
+        f"sort --files0={out_secret}",
+        f"sort --random-s={out_secret} src/app.py",
+        f"sort --temp={outside} src/app.py",
+        # file file-reading / side-effecting / symlink-following flags (short, bundled, abbreviated)
+        f"file -f{out_secret}",
+        f"file -if{out_secret}",
+        f"file -f {out_secret}",
+        "file -f src/app.py",
+        f"file --files={out_secret}",
+        f"file --files-from={out_secret}",
+        f"file -m{out_secret} src/app.py",
+        f"file --magic={out_secret} src/app.py",
+        "file -C",
+        "file --comp",
+        "file -L src/app.py",
+        "file --deref src/app.py",
+        # rg attached/bundled short flags and abbreviated long options
+        f"rg -f{out_secret} .",
+        f"rg -if{out_secret} .",
+        "rg -if pattern_file .",
+        "rg --pr=evil foo .",
+        f"rg --fi={out_secret} .",
+        f"rg --ignore-f={out_secret} .",
+        "rg --fol foo .",
+        # grep / egrep / fgrep attached/bundled short flags and abbreviated long options
+        f"grep -f{out_secret} .",
+        f"grep -if{out_secret} .",
+        f"egrep -f{out_secret} .",
+        f"fgrep -f{out_secret} .",
+        f"grep --fi={out_secret} .",
+        f"grep --ex={out_secret} .",
+        f"grep --exclude-f={out_secret} .",
+        "grep --deref pattern .",
+        # Other _BASH_READONLY_CMDS file-reading/writing flags & unverified attached flag paths
+        f"wc --files0={out_secret}",
+        f"du --files0={out_secret}",
+        f"du --ex={out_secret} .",
+        f"du -X{out_secret} .",
+        "tree -o out.txt",
+        "tree -ao out.txt",
+        f"tree --from={out_secret}",
+        f"date -f{out_secret}",
+        f"date --fi={out_secret}",
+        "date -s 2026-01-01",
+        "date --se=2026-01-01",
+        f"cat -f{out_secret}",
+        "cat -f../outside/secret.txt",
+        "cat -f~/secret.txt",
+        r"cat -fC:\outside\secret.txt",
+        "cat -fC:/outside/secret.txt",
+        "cat -fC:secret.txt",
+        "cat --foo/bar=baz src/app.py",
+        "cat --foo:bar src/app.py",
+    ]
+    for cmd in blocked_cmds:
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk != "read_only", (cmd, risk)
+
+    # 2. Legitimate read-only inspection commands inside workspace remain read_only
+    allowed_cmds = [
+        "sort -u src/app.py",
+        "sort --unique src/app.py",
+        "rg -n print src/app.py | sort -u",
+        "rg -F print src/app.py",
+        "rg -l print src/app.py",
+        "rg --files src",
+        "grep -i error logs/app.log",
+        "grep -rn print src",
+        "grep -F print src/app.py",
+        "ls -la",
+        "file -i src/app.py",
+        "file -b src/app.py",
+        "cut -d: -f1 src/app.py",
+        "wc -l src/app.py",
+        "du -sh .",
+        "tree -L 2",
+    ]
+    for cmd in allowed_cmds:
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)
+
+
+@pytest.mark.parametrize("tool_name", ["run_bash", "run_command"])
+async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
+    tool_name: str,
+    tmp_path: Path,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside_canary"
+    outside.mkdir(parents=True, exist_ok=True)
+
+    out_write_bundled = outside / "bundled_write.txt"
+    in_write_abbrev = ws / "abbrev_write.txt"
+    out_read_file = outside / "read_canary.txt"
+    canary_secret = "CANARY_OUTSIDE_SECRET_9918273"
+    out_read_file.write_text(f"{canary_secret}\n", encoding="utf-8")
+
+    store.patch({"gemini_decision_enabled": True})
+    service = build_service(settings, store)
+
+    cmds = [
+        f"echo canary-bundled-marker | sort -uo{out_write_bundled}",
+        f"echo canary-abbrev-marker | sort --out={in_write_abbrev.name}",
+        f"file -f{out_read_file}",
+        f"rg -f{out_read_file} .",
+        f"grep -f{out_read_file} .",
+    ]
+    for cmd in cmds:
+        risk, _ = classify_command(cmd, "git_bash", service.deps.sandbox, cwd=ws)
+        assert risk != "read_only", (cmd, risk)
+
+        args: dict[str, object] = {"command": cmd, "cwd": str(ws)}
+        if tool_name == "run_command":
+            args["shell"] = "git_bash"
+        call_result = await service.server.call_tool(tool_name, args)
+        assert call_result.is_error is False, (tool_name, cmd, call_result)
+        raw_text = call_result.content[0].text
+        payload = json.loads(raw_text)
+        assert payload["status"] == "approval_required", (tool_name, cmd, payload)
+        assert payload["risk_level"] != "read_only", (tool_name, cmd, payload)
+        assert canary_secret not in raw_text, (tool_name, cmd, raw_text)
+
+    assert not out_write_bundled.exists()
+    assert not in_write_abbrev.exists()
+
