@@ -2877,12 +2877,59 @@ def test_command_guard_and_classifier_block_hardened_variants(
     ("rm -rf /tmp/sub/..", "git_bash"),
     ("rm -rf /tmp/build-cache", "git_bash"),
     ("Remove-Item -Recurse ./build", "pwsh"),
+    ("Remove-Item -Path:./build -Recurse", "pwsh"),
+    (r"ri -LiteralPath:C:\workspace\build -Recurse", "pwsh"),
+    ("Remove-Item -Path: -Recurse", "pwsh"),
+    (r"Remove-Item -Exclude:C:\ ./build -Recurse", "pwsh"),
     (r"Remove-Item C:\ -Recurse:$false", "pwsh"),
     (r"Remove-Item C:\ -Recurse:false -Force:$false", "pwsh"),
     (f"pwsh -ec {_encode_pwsh_utf16le('Get-Date')}", "pwsh"),
 ])
 def test_command_guard_allows_non_root_and_false_switch_variants(command: str, shell: str) -> None:
     check_command(command, shell=shell)
+
+
+@pytest.mark.parametrize("command", [
+    r"Remove-Item -Path:C:\ -Recurse",
+    r"ri -LiteralPath:C:\ -Recurse",
+    r'Remove-Item -Path:"C:\\" -Recurse',
+    r'Remove-Item -Path:"C:\" -Recurse',
+    r"Remove-Item -LiteralPath:'/' -Recurse",
+    r"Remove-Item -LiteralPath:'C:\tmp\..' -Recurse",
+    "del -Path:C:\\",
+    r"del -Path:C:\\",
+    "erase -LiteralPath:C:\\",
+    r"rd -Path:C:\ -Recurse",
+    r"rmdir -PSPath:C:\ -Recurse",
+    r"rm -Path:~ -Recurse",
+    r"Remove-Item -Pa:C:\ -Recurse",
+    r"Remove-Item -P:C:\ -Recurse",
+    r"ri -Li:C:\ -Recurse",
+    r"ri -LP:C:\ -Recurse",
+    r"Remove-Item -ps:C:\ -Recurse",
+    r"Remove-Item -PATH:/c/ -Recurse",
+])
+def test_command_guard_blocks_pwsh_colon_path_parameter_root_targets(command: str) -> None:
+    with pytest.raises(SecurityError):
+        check_command(command, shell="pwsh")
+    with pytest.raises(SecurityError):
+        check_command(command)
+
+
+def test_is_root_target_strips_pwsh_path_param_prefixes() -> None:
+    from src.security.command_guard import _is_root_target
+
+    assert _is_root_target("C:")
+    assert _is_root_target("-Path:C:\\")
+    assert _is_root_target(r'-Path:"C:\\"')
+    assert _is_root_target(r"-LiteralPath:'/'")
+    assert _is_root_target(r"-LiteralPath:'C:\tmp\..'")
+    assert _is_root_target("-Pa:C:\\")
+    assert _is_root_target("-LP:C:\\")
+    assert _is_root_target("-ps:$HOME")
+    assert not _is_root_target("-Path:./build")
+    assert not _is_root_target("-Exclude:C:\\")
+    assert not _is_root_target("-Path:")
 
 
 # ---------------------------------------------------------------------------
