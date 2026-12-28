@@ -59,7 +59,7 @@ from ..mcp_server.tools_fs import (
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .checks import run_check
-from .patches import replace_hunks
+from .patches import replace_hunks_with_spans, unified_diff_from_spans
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
 from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
@@ -1076,7 +1076,7 @@ class WorkspaceBridge:
         newline = _detect_newline(raw_old, target)
         current_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
 
-        updated_text = replace_hunks(current_text, params)
+        updated_text, spans = replace_hunks_with_spans(current_text, params)
         self._check_write_permission_and_quota(
             "ws.apply_patch",
             raw_path,
@@ -1085,13 +1085,11 @@ class WorkspaceBridge:
             effective_dry_run=effective_dry_run,
         )
 
-        diff_text = "".join(
-            difflib.unified_diff(
-                current_text.splitlines(keepends=True),
-                updated_text.splitlines(keepends=True),
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-            )
+        diff_text = unified_diff_from_spans(
+            current_text,
+            spans,
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
         )
 
         if effective_dry_run:
