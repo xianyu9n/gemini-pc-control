@@ -431,6 +431,10 @@ async def _drain_pipe(stream: asyncio.StreamReader | None, sink: deque[str], lab
 # ---------------------------------------------------------------------------
 # Optional source-directory watcher (pure stdlib, debounced)
 # ---------------------------------------------------------------------------
+_WATCHED_SUFFIXES: frozenset[str] = frozenset({".py", ".html", ".css", ".js"})
+_IGNORED_WATCH_DIRS: frozenset[str] = frozenset({"__pycache__", ".git", "node_modules"})
+
+
 class SourceWatcher:
     """Polls Python/HTML source files under ``src/`` and triggers non-forced reload."""
 
@@ -451,15 +455,24 @@ class SourceWatcher:
 
     def _snapshot(self) -> dict[str, int]:
         mtimes: dict[str, int] = {}
-        if not self.watch_dir.exists():
-            return mtimes
-        for path in self.watch_dir.rglob("*"):
-            if "__pycache__" in path.parts:
-                continue
-            if path.suffix.lower() not in {".py", ".html", ".css", ".js"}:
-                continue
+        stack: list[str] = [os.fspath(self.watch_dir)]
+        while stack:
+            current_dir = stack.pop()
             try:
-                mtimes[str(path)] = path.stat().st_mtime_ns
+                with os.scandir(current_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if name not in _IGNORED_WATCH_DIRS:
+                                    stack.append(entry.path)
+                                continue
+                            _, ext = os.path.splitext(name)
+                            if ext.lower() not in _WATCHED_SUFFIXES:
+                                continue
+                            mtimes[entry.path] = entry.stat().st_mtime_ns
+                        except OSError:
+                            continue
             except OSError:
                 continue
         return mtimes
@@ -480,7 +493,7 @@ class SourceWatcher:
             self._task = None
 
     async def _loop(self) -> None:
-        baseline = self._snapshot()
+        baseline = await asyncio.to_thread(self._snapshot)
         pending_since: float | None = None
         while not self._stop.is_set():
             try:
@@ -488,7 +501,9 @@ class SourceWatcher:
                 break
             except asyncio.TimeoutError:
                 pass
-            current = self._snapshot()
+            current = await asyncio.to_thread(self._snapshot)
+            if self._stop.is_set():
+                break
             if current != baseline:
                 baseline = current
                 pending_since = time.monotonic()
