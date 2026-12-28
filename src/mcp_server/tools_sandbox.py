@@ -363,10 +363,11 @@ def _stage_filtered_workspace(
     dir_count = 0
     total_bytes = 0
     truncated = False
+    stop_traversal = False
     allow_hardlink = True
     try:
         queue: deque[tuple[Path, Path]] = deque([(canonical_root, staged_root)])
-        while queue:
+        while queue and not stop_traversal:
             src_dir, dst_dir = queue.popleft()
             try:
                 with os.scandir(src_dir) as it:
@@ -383,6 +384,10 @@ def _stage_filtered_workspace(
                 if stat_mod.S_ISDIR(st.st_mode):
                     if item.name.lower() in SKIP_DIRS:
                         continue
+                    if file_count >= max_files:
+                        truncated = True
+                        stop_traversal = True
+                        break
                     if dir_count >= max_dirs:
                         truncated = True
                         continue
@@ -396,10 +401,14 @@ def _stage_filtered_workspace(
                 elif stat_mod.S_ISREG(st.st_mode):
                     if file_count >= max_files:
                         truncated = True
-                        continue
+                        stop_traversal = True
+                        break
                     remaining = max_total_bytes - total_bytes
                     if st.st_size > remaining:
                         truncated = True
+                        if remaining <= 0:
+                            stop_traversal = True
+                            break
                         continue
                     staged_bytes, exceeded_budget, allow_hardlink = _stage_regular_file(
                         item.path,
@@ -410,10 +419,16 @@ def _stage_filtered_workspace(
                     )
                     if exceeded_budget:
                         truncated = True
+                        if remaining <= 0:
+                            stop_traversal = True
+                            break
                     if staged_bytes is None:
                         continue
                     file_count += 1
                     total_bytes += staged_bytes
+                    if truncated and (file_count >= max_files or total_bytes >= max_total_bytes):
+                        stop_traversal = True
+                        break
     except BaseException:
         _cleanup_staged_workspace(staged_root)
         raise

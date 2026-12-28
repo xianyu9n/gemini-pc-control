@@ -1115,3 +1115,315 @@ def test_stage_filtered_workspace_uses_is_protected_resolved_with_identical_excl
     finally:
         tools_sandbox._cleanup_staged_workspace(staged.root)
 
+
+def test_stage_filtered_workspace_stops_traversal_after_max_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    # Remove default hello.txt so file ordering is completely deterministic.
+    (ws / "hello.txt").unlink()
+    for idx in range(10):
+        (ws / f"f_{idx:02d}.txt").write_text(f"file {idx}\n", encoding="utf-8")
+    # Subdirectories sort after f_09.txt and must neither be created nor scanned once max_files saturates.
+    for idx in range(5):
+        sub = ws / f"z_dir_{idx}"
+        sub.mkdir()
+        (sub / "nested.txt").write_text("nested\n", encoding="utf-8")
+    # Subdirectories sorting before f_00.txt get enqueued first, then should not be scanned once root stops.
+    for idx in range(3):
+        early = ws / f"a_dir_{idx}"
+        early.mkdir()
+        (early / "early_nested.txt").write_text("early\n", encoding="utf-8")
+
+    scandir_calls: list[Path] = []
+    orig_scandir = tools_sandbox.os.scandir
+
+    def _spy_scandir(path: Any) -> Any:
+        if not isinstance(path, int):
+            scandir_calls.append(Path(path))
+        return orig_scandir(path)
+
+    protected_calls: list[str] = []
+    orig_is_protected_resolved = service.deps.sandbox.is_protected_resolved
+
+    def _spy_is_protected_resolved(path: Path | str) -> bool:
+        protected_calls.append(str(path))
+        return orig_is_protected_resolved(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(tools_sandbox.os, "scandir", _spy_scandir)
+        m.setattr(service.deps.sandbox, "is_protected_resolved", _spy_is_protected_resolved)
+        staged = tools_sandbox._stage_filtered_workspace(
+            ws.resolve(),
+            service.deps.sandbox,
+            max_files=3,
+            max_dirs=100,
+        )
+    try:
+        assert staged.truncated is True
+        staged_files = sorted(p.name for p in staged.root.rglob("*") if p.is_file())
+        assert staged_files == ["f_00.txt", "f_01.txt", "f_02.txt"]
+        # Only root should have been scanned; none of a_dir_* or z_dir_* should be scanned.
+        assert scandir_calls == [ws.resolve()]
+        # Trailing z_dir_* directories must not be created after max_files is saturated.
+        for idx in range(5):
+            assert not (staged.root / f"z_dir_{idx}").exists()
+        # Stopped at f_03.txt: 3 a_dir_* + 4 f_00..f_03 = 7 entries inspected, not all 18 root entries.
+        assert len(protected_calls) == 7
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
+def test_stage_filtered_workspace_stops_traversal_on_dir_after_max_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "hello.txt").unlink()
+    (ws / "a.txt").write_text("a\n", encoding="utf-8")
+    (ws / "b.txt").write_text("b\n", encoding="utf-8")
+    # Directories appear right after exact max_files=2 files are staged.
+    for idx in range(4):
+        sub = ws / f"dir_{idx}"
+        sub.mkdir()
+        (sub / "inside.txt").write_text("inside\n", encoding="utf-8")
+
+    scandir_calls: list[Path] = []
+    orig_scandir = tools_sandbox.os.scandir
+
+    def _spy_scandir(path: Any) -> Any:
+        if not isinstance(path, int):
+            scandir_calls.append(Path(path))
+        return orig_scandir(path)
+
+    protected_calls: list[str] = []
+    orig_is_protected_resolved = service.deps.sandbox.is_protected_resolved
+
+    def _spy_is_protected_resolved(path: Path | str) -> bool:
+        protected_calls.append(str(path))
+        return orig_is_protected_resolved(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(tools_sandbox.os, "scandir", _spy_scandir)
+        m.setattr(service.deps.sandbox, "is_protected_resolved", _spy_is_protected_resolved)
+        staged = tools_sandbox._stage_filtered_workspace(
+            ws.resolve(),
+            service.deps.sandbox,
+            max_files=2,
+            max_dirs=10,
+        )
+    try:
+        assert staged.truncated is True
+        assert sorted(p.name for p in staged.root.iterdir()) == ["a.txt", "b.txt"]
+        assert scandir_calls == [ws.resolve()]
+        # Inspected a.txt, b.txt, and dir_0 (which triggered early exit).
+        assert len(protected_calls) == 3
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
+def test_stage_filtered_workspace_stops_traversal_after_max_total_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "hello.txt").unlink()
+    # Early queued subdir that must not be scanned once byte budget is exhausted in root.
+    queued_dir = ws / "a_queued"
+    queued_dir.mkdir()
+    (queued_dir / "later.txt").write_bytes(b"z" * 10)
+
+    # b_oversize (50B) exceeds initial budget (20B) while remaining > 0 -> must keep scanning.
+    (ws / "b_oversize.bin").write_bytes(b"x" * 50)
+    # c_fit (20B) fills the remaining 20B budget exactly (total_bytes == max_total_bytes, truncated already True).
+    (ws / "c_fit.bin").write_bytes(b"y" * 20)
+    # Trailing files/dirs must not be inspected after byte saturation.
+    (ws / "d_zero.txt").write_bytes(b"")
+    (ws / "e_more.txt").write_bytes(b"m" * 5)
+    trailing_dir = ws / "z_trailing"
+    trailing_dir.mkdir()
+    (trailing_dir / "never.txt").write_bytes(b"n" * 5)
+
+    scandir_calls: list[Path] = []
+    orig_scandir = tools_sandbox.os.scandir
+
+    def _spy_scandir(path: Any) -> Any:
+        if not isinstance(path, int):
+            scandir_calls.append(Path(path))
+        return orig_scandir(path)
+
+    protected_calls: list[str] = []
+    orig_is_protected_resolved = service.deps.sandbox.is_protected_resolved
+
+    def _spy_is_protected_resolved(path: Path | str) -> bool:
+        protected_calls.append(str(path))
+        return orig_is_protected_resolved(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(tools_sandbox.os, "scandir", _spy_scandir)
+        m.setattr(service.deps.sandbox, "is_protected_resolved", _spy_is_protected_resolved)
+        staged = tools_sandbox._stage_filtered_workspace(
+            ws.resolve(),
+            service.deps.sandbox,
+            max_files=50,
+            max_dirs=50,
+            max_total_bytes=20,
+        )
+    try:
+        assert staged.truncated is True
+        assert (staged.root / "c_fit.bin").read_bytes() == b"y" * 20
+        assert not (staged.root / "b_oversize.bin").exists()
+        assert not (staged.root / "d_zero.txt").exists()
+        assert not (staged.root / "e_more.txt").exists()
+        assert not (staged.root / "z_trailing").exists()
+        assert scandir_calls == [ws.resolve()]
+        # Inspected a_queued, b_oversize.bin, c_fit.bin -> stopped immediately.
+        assert len(protected_calls) == 3
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
+def test_stage_filtered_workspace_stops_on_nonempty_file_after_exact_byte_saturation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "hello.txt").unlink()
+    queued_dir = ws / "a_queued"
+    queued_dir.mkdir()
+    (queued_dir / "nested.txt").write_bytes(b"n" * 10)
+
+    (ws / "b_exact.bin").write_bytes(b"b" * 20)
+    (ws / "c_nonempty.bin").write_bytes(b"c" * 1)
+    (ws / "d_zero.txt").write_bytes(b"")
+    (ws / "e_extra.txt").write_bytes(b"e" * 5)
+
+    scandir_calls: list[Path] = []
+    orig_scandir = tools_sandbox.os.scandir
+
+    def _spy_scandir(path: Any) -> Any:
+        if not isinstance(path, int):
+            scandir_calls.append(Path(path))
+        return orig_scandir(path)
+
+    protected_calls: list[str] = []
+    orig_is_protected_resolved = service.deps.sandbox.is_protected_resolved
+
+    def _spy_is_protected_resolved(path: Path | str) -> bool:
+        protected_calls.append(str(path))
+        return orig_is_protected_resolved(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(tools_sandbox.os, "scandir", _spy_scandir)
+        m.setattr(service.deps.sandbox, "is_protected_resolved", _spy_is_protected_resolved)
+        staged = tools_sandbox._stage_filtered_workspace(
+            ws.resolve(),
+            service.deps.sandbox,
+            max_files=50,
+            max_dirs=50,
+            max_total_bytes=20,
+        )
+    try:
+        assert staged.truncated is True
+        assert (staged.root / "b_exact.bin").read_bytes() == b"b" * 20
+        assert not (staged.root / "c_nonempty.bin").exists()
+        assert not (staged.root / "d_zero.txt").exists()
+        assert not (staged.root / "e_extra.txt").exists()
+        assert scandir_calls == [ws.resolve()]
+        # Inspected a_queued, b_exact.bin, c_nonempty.bin -> stopped immediately.
+        assert len(protected_calls) == 3
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
+def test_stage_filtered_workspace_drains_queued_files_when_only_max_dirs_fills(tmp_path: Path) -> None:
+    service, ws = _make_deps(tmp_path)
+    (ws / "hello.txt").unlink()
+    d1 = ws / "d1"
+    d1.mkdir()
+    (d1 / "in_d1.txt").write_text("from d1\n", encoding="utf-8")
+    d1_nested = d1 / "nested_skipped"
+    d1_nested.mkdir()
+    (d1_nested / "deep.txt").write_text("too deep\n", encoding="utf-8")
+
+    d2 = ws / "d2"
+    d2.mkdir()
+    (d2 / "in_d2.txt").write_text("from d2\n", encoding="utf-8")
+
+    (ws / "z_root_file.txt").write_text("root file\n", encoding="utf-8")
+
+    staged = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_files=10,
+        max_dirs=1,
+    )
+    try:
+        assert staged.truncated is True
+        assert (staged.root / "z_root_file.txt").read_text(encoding="utf-8") == "root file\n"
+        assert (staged.root / "d1" / "in_d1.txt").read_text(encoding="utf-8") == "from d1\n"
+        assert not (staged.root / "d2").exists()
+        assert not (staged.root / "d1" / "nested_skipped").exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
+def test_stage_filtered_workspace_exact_cap_with_trailing_excluded_entries_not_truncated(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_bytes(b"a" * 10)
+    sub = ws / "b_sub"
+    sub.mkdir()
+    (sub / "c.txt").write_bytes(b"c" * 10)
+
+    # Trailing excluded entries after exact caps (max_files=2, max_dirs=1, max_total_bytes=20).
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (sub / ".env.local").write_text("LOCAL=1\n", encoding="utf-8")
+    data_dir = ws / "data"
+    data_dir.mkdir()
+    (data_dir / "oauth_store.json").write_text('{"token":"x"}\n', encoding="utf-8")
+    for skip_name in ("node_modules", "__pycache__", ".git"):
+        skip_dir = sub / skip_name
+        skip_dir.mkdir()
+        (skip_dir / "ignored.txt").write_text("ignored\n", encoding="utf-8")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    with tools_sandbox.contextlib.suppress(OSError):
+        os.symlink(outside, sub / "z_symlink.txt")
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(ws)},
+        data_dir=data_dir,
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "state.json", [str(ws)])
+    service = build_service(settings, store)
+
+    staged = tools_sandbox._stage_filtered_workspace(
+        ws.resolve(),
+        service.deps.sandbox,
+        max_files=2,
+        max_dirs=1,
+        max_total_bytes=20,
+    )
+    try:
+        assert staged.truncated is False
+        assert (staged.root / "a.txt").read_bytes() == b"a" * 10
+        assert (staged.root / "b_sub" / "c.txt").read_bytes() == b"c" * 10
+        assert not (staged.root / ".env").exists()
+        assert not (staged.root / "data").exists()
+        assert not (staged.root / "b_sub" / ".env.local").exists()
+        assert not (staged.root / "b_sub" / "node_modules").exists()
+        assert not (staged.root / "b_sub" / "z_symlink.txt").exists()
+    finally:
+        tools_sandbox._cleanup_staged_workspace(staged.root)
+        service.deps.audit.close()
+
+
