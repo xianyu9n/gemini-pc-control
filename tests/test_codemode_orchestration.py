@@ -1714,14 +1714,12 @@ async def test_run_git_readonly_nonzero_exit_and_timeout_cleanup(
 
     assert terminated == [hang_proc]
     assert hang_proc._transport.closed is True
-    assert cfg_procs[1]._transport.closed is True
-    assert len(jobs) == 4
-    assert jobs[2].pid == 11111
-    assert jobs[2].terminated == []
+    # Config overrides from part 1 (rc=1 -> empty tuple) are cached on the same bridge.
+    assert len(cfg_procs) == 1
+    assert len(jobs) == 3
+    assert jobs[2].pid == 33333
+    assert jobs[2].terminated == [1]
     assert jobs[2].closed is True
-    assert jobs[3].pid == 33333
-    assert jobs[3].terminated == [1]
-    assert jobs[3].closed is True
 
 
 async def test_op_git_status_truncation_drops_partial_trailing_line(
@@ -1894,6 +1892,356 @@ async def test_git_readonly_config_overrides_bounded_read_truncation_and_timeout
     assert jobs[1].pid == 55552
     assert jobs[1].terminated == [1]
     assert jobs[1].closed is True
+
+
+async def test_git_readonly_config_overrides_cached_across_status_and_diffs(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 60001
+
+        def __init__(self, stdout: bytes, returncode: int = 0) -> None:
+            self.returncode = returncode
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    config_calls: list[list[str]] = []
+    git_calls: list[list[str]] = []
+
+    async def _fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProc:
+        cmd_list = list(cmd)
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            config_calls.append(cmd_list)
+            return _FakeProc(b"filter.lfs.clean\ndiff.custom.textconv\n", returncode=0)
+        git_calls.append(cmd_list)
+        if "status" in cmd_list:
+            return _FakeProc(b"## master\n M a.py\n M b.py\n", returncode=0)
+        return _FakeProc(b"diff --git a/a.py b/a.py\n", returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+
+    (mcp.workspace / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (mcp.workspace / "b.py").write_text("y = 2\n", encoding="utf-8")
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    status = await bridge._op_git_status()
+    assert status["branch"] == "master"
+    diff_a = await bridge._op_git_diff({"path": "a.py"})
+    diff_b = await bridge._op_git_diff({"path": "b.py"})
+    diff_all = await bridge._op_git_diff({})
+    assert "diff --git" in diff_a
+    assert "diff --git" in diff_b
+    assert "diff --git" in diff_all
+
+    # Only 1 git config probe across 1 status + 3 diff calls.
+    assert len(config_calls) == 1
+    assert len(git_calls) == 4
+    for call in git_calls:
+        assert "filter.lfs.clean=" in call
+        assert "diff.custom.textconv=" in call
+        assert "filter.lfs.required=false" in call
+
+    # Mutating the returned list must not corrupt the cached immutable tuple.
+    overrides_copy = await bridge._git_readonly_config_overrides({})
+    overrides_copy.append("--mutated")
+    overrides_again = await bridge._git_readonly_config_overrides({})
+    assert "--mutated" not in overrides_again
+    assert len(config_calls) == 1
+
+    # A separate WorkspaceBridge instance does not share the cache.
+    bridge2 = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    await bridge2._op_git_status()
+    assert len(config_calls) == 2
+
+
+async def test_git_readonly_config_overrides_invalidated_by_real_writes_not_dry_run(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 60002
+
+        def __init__(self, stdout: bytes, returncode: int = 0) -> None:
+            self.returncode = returncode
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    probe_outputs = [
+        b"filter.v1.clean\n",
+        b"filter.v2.clean\n",
+        b"filter.v3.clean\n",
+    ]
+    config_spawns = 0
+
+    async def _fake_exec(*cmd: str, **_kwargs: Any) -> _FakeProc:
+        nonlocal config_spawns
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            out = probe_outputs[min(config_spawns, len(probe_outputs) - 1)]
+            config_spawns += 1
+            return _FakeProc(out, returncode=0)
+        return _FakeProc(b"## master\n", returncode=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+
+    target = mcp.workspace / "note.txt"
+    target.write_text("line1\n", encoding="utf-8")
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write")
+
+    # Initial probe caches v1.
+    ov1 = await bridge._git_readonly_config_overrides({})
+    assert "filter.v1.clean=" in ov1
+    assert config_spawns == 1
+    assert bridge.write_ops == 0
+
+    # Dry-run write_text and apply_patch must NOT increment write_ops or invalidate cache.
+    bridge._op_write_text({"path": "note.txt", "content": "dry\n", "dry_run": True})
+    bridge._op_apply_patch({
+        "path": "note.txt",
+        "hunks": [{"old_text": "line1", "new_text": "line1_dry"}],
+        "dry_run": True,
+    })
+    assert bridge.write_ops == 0
+    ov_after_dry = await bridge._git_readonly_config_overrides({})
+    assert ov_after_dry == ov1
+    assert config_spawns == 1
+
+    # Real write_text increments write_ops and forces a fresh probe (v2).
+    bridge._op_write_text({"path": "note.txt", "content": "line1\nline2\n"})
+    assert bridge.write_ops == 1
+    ov2 = await bridge._git_readonly_config_overrides({})
+    assert "filter.v2.clean=" in ov2
+    assert config_spawns == 2
+
+    # Subsequent call without writes hits the v2 cache.
+    ov2_cached = await bridge._git_readonly_config_overrides({})
+    assert ov2_cached == ov2
+    assert config_spawns == 2
+
+    # Real apply_patch increments write_ops and forces another fresh probe (v3).
+    bridge._op_apply_patch({
+        "path": "note.txt",
+        "hunks": [{"old_text": "line2", "new_text": "line2_patched"}],
+    })
+    assert bridge.write_ops == 2
+    ov3 = await bridge._git_readonly_config_overrides({})
+    assert "filter.v3.clean=" in ov3
+    assert config_spawns == 3
+
+
+async def test_git_readonly_config_overrides_concurrent_dedupe_and_mid_probe_write(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    class _DelayedProc:
+        pid = 60003
+
+        def __init__(self, stdout: bytes, gate: asyncio.Event | None = None, on_wait: Any = None) -> None:
+            self.returncode = 0
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(stdout)
+            self.stdout.feed_eof()
+            self.stderr = asyncio.StreamReader()
+            self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+            self._gate = gate
+            self._on_wait = on_wait
+
+        async def wait(self) -> int:
+            if self._gate is not None:
+                await self._gate.wait()
+            if self._on_wait is not None:
+                self._on_wait()
+            return self.returncode
+
+    # Part 1: Concurrent _run_git_readonly calls via asyncio.gather spawn only one git config probe.
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    config_spawns = 0
+
+    async def _fake_exec_concurrent(*cmd: str, **_kwargs: Any) -> _DelayedProc:
+        nonlocal config_spawns
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            config_spawns += 1
+            probe_started.set()
+            return _DelayedProc(b"filter.shared.clean\n", gate=release_probe)
+        return _DelayedProc(b"ok\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec_concurrent)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    async def _release_soon() -> None:
+        await probe_started.wait()
+        await asyncio.sleep(0.01)
+        release_probe.set()
+
+    results = await asyncio.gather(
+        bridge._run_git_readonly(["status"]),
+        bridge._run_git_readonly(["diff"]),
+        bridge._run_git_readonly(["diff", "--cached"]),
+        _release_soon(),
+    )
+    assert config_spawns == 1
+    assert all(res[0] == 0 for res in results[:3])
+
+    # Part 2: A write occurring mid-probe (incrementing write_ops during await) must not populate cache.
+    mid_probe_spawns = 0
+    bridge_rw = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write")
+
+    def _bump_write_ops_once() -> None:
+        if bridge_rw.write_ops == 0:
+            bridge_rw._record_modification("mid_probe.txt", None)
+
+    async def _fake_exec_mid_write(*cmd: str, **_kwargs: Any) -> _DelayedProc:
+        nonlocal mid_probe_spawns
+        if cmd[:3] == ("git", "--no-pager", "config"):
+            mid_probe_spawns += 1
+            if mid_probe_spawns == 1:
+                return _DelayedProc(b"filter.stale.clean\n", on_wait=_bump_write_ops_once)
+            return _DelayedProc(b"filter.fresh.clean\n")
+        return _DelayedProc(b"ok\n")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec_mid_write)
+
+    first = await bridge_rw._git_readonly_config_overrides({})
+    assert "filter.stale.clean=" in first
+    assert bridge_rw.write_ops == 1
+    assert bridge_rw._git_config_overrides_cache is None
+
+    second = await bridge_rw._git_readonly_config_overrides({})
+    assert "filter.fresh.clean=" in second
+    assert mid_probe_spawns == 2
+    assert bridge_rw._git_config_overrides_cache is not None
+    assert bridge_rw._git_config_overrides_cache[1] == 1
+
+
+async def test_git_readonly_config_overrides_errors_never_populate_cache(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    import asyncio
+
+    from src.codemode import bridge as bridge_mod
+
+    class _FakeTransport:
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        pid = 60004
+
+        def __init__(
+            self,
+            stdout: bytes = b"",
+            stderr: bytes = b"",
+            returncode: int = 0,
+            hang: bool = False,
+        ) -> None:
+            self.returncode = returncode
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            if not hang:
+                self.stdout.feed_data(stdout)
+                self.stdout.feed_eof()
+                self.stderr.feed_data(stderr)
+                self.stderr.feed_eof()
+            self._transport = _FakeTransport()
+            self._hang = hang
+
+        async def wait(self) -> int:
+            if self._hang:
+                await asyncio.sleep(60)
+            return self.returncode
+
+    mode = "error"
+    spawns = 0
+
+    async def _fake_exec(*_cmd: str, **_kwargs: Any) -> _FakeProc:
+        nonlocal spawns
+        spawns += 1
+        if mode == "error":
+            return _FakeProc(stderr=b"fatal: bad config\n", returncode=2)
+        if mode == "truncated":
+            return _FakeProc(stdout=b"filter.a.clean\n" * 32, returncode=0)
+        if mode == "timeout":
+            return _FakeProc(hang=True)
+        return _FakeProc(stdout=b"filter.ok.clean\n", returncode=0)
+
+    async def _noop_terminate(_proc: Any) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(bridge_mod, "attach_cleanup_job", lambda _pid: None)
+    monkeypatch.setattr(bridge_mod, "terminate_process_tree", _noop_terminate)
+    monkeypatch.setattr(bridge_mod, "MAX_GIT_CONFIG_BYTES", 32)
+    monkeypatch.setattr(bridge_mod, "DEFAULT_GIT_TIMEOUT_SEC", 0.05)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    # 1. Non-zero exit (other than 1) raises and leaves cache empty.
+    with pytest.raises(RuntimeError, match="fatal: bad config"):
+        await bridge._git_readonly_config_overrides({})
+    assert bridge._git_config_overrides_cache is None
+
+    # 2. Truncated stdout raises and leaves cache empty.
+    mode = "truncated"
+    with pytest.raises(RuntimeError, match="git config 枚举输出过长"):
+        await bridge._git_readonly_config_overrides({})
+    assert bridge._git_config_overrides_cache is None
+
+    # 3. Timeout raises and leaves cache empty.
+    mode = "timeout"
+    with pytest.raises(TimeoutError, match="git config 枚举超时"):
+        await bridge._git_readonly_config_overrides({})
+    assert bridge._git_config_overrides_cache is None
+
+    # 4. Subsequent healthy probe succeeds and caches.
+    mode = "ok"
+    overrides = await bridge._git_readonly_config_overrides({})
+    assert overrides == ["-c", "filter.ok.clean=", "-c", "filter.ok.required=false"]
+    assert spawns == 4
+    assert await bridge._git_readonly_config_overrides({}) == overrides
+    assert spawns == 4
+
 
 
 

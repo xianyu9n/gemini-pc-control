@@ -277,6 +277,8 @@ class WorkspaceBridge:
         self.undo_ids: list[str] = []
         self.denied_ops: list[dict[str, Any]] = []
         self.dry_run_diffs: list[dict[str, Any]] = []
+        self._git_config_overrides_cache: tuple[Path, int, tuple[str, ...]] | None = None
+        self._git_config_overrides_lock = asyncio.Lock()
 
     @property
     def ops_count(self) -> dict[str, int]:
@@ -819,66 +821,78 @@ class WorkspaceBridge:
 
     async def _git_readonly_config_overrides(self, env: dict[str, str]) -> list[str]:
         """Enumerate local/included filter.* and diff.* keys and build -c neutralization flags."""
-        rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
-            [
-                "git",
-                "--no-pager",
-                "config",
-                "--includes",
-                "--name-only",
-                "--get-regexp",
-                r"^(filter|diff)\.",
-            ],
-            env=env,
-            max_stdout_bytes=MAX_GIT_CONFIG_BYTES,
-            max_stderr_bytes=MAX_GIT_STDERR_BYTES,
-            timeout_message="git config 枚举超时",
-        )
-        if rc == 1:
-            return []
-        if rc != 0:
-            err = decode_console(stderr_b, truncated=stderr_truncated).strip()
-            raise RuntimeError(err or f"git config 枚举失败 (exit={rc})")
-        if stdout_truncated:
-            raise RuntimeError("git config 枚举输出过长，无法安全禁用全部 filter/diff 配置")
+        async with self._git_config_overrides_lock:
+            cache_key_root = self.workspace_root
+            write_ops_before = self.write_ops
+            cached = self._git_config_overrides_cache
+            if cached is not None and cached[0] == cache_key_root and cached[1] == write_ops_before:
+                return list(cached[2])
 
-        overrides: list[str] = []
-        seen_keys: set[str] = set()
-        filter_drivers: list[str] = []
-        seen_drivers: set[str] = set()
+            rc, stdout_b, stdout_truncated, stderr_b, stderr_truncated = await self._run_bounded_git_proc(
+                [
+                    "git",
+                    "--no-pager",
+                    "config",
+                    "--includes",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^(filter|diff)\.",
+                ],
+                env=env,
+                max_stdout_bytes=MAX_GIT_CONFIG_BYTES,
+                max_stderr_bytes=MAX_GIT_STDERR_BYTES,
+                timeout_message="git config 枚举超时",
+            )
+            if rc not in (0, 1):
+                err = decode_console(stderr_b, truncated=stderr_truncated).strip()
+                raise RuntimeError(err or f"git config 枚举失败 (exit={rc})")
+            if stdout_truncated:
+                raise RuntimeError("git config 枚举输出过长，无法安全禁用全部 filter/diff 配置")
 
-        for raw_line in decode_console(stdout_b).splitlines():
-            key = raw_line.strip()
-            if not key:
-                continue
-            first_dot = key.find(".")
-            last_dot = key.rfind(".")
-            if first_dot <= 0 or last_dot <= first_dot:
-                continue
-            section = key[:first_dot].lower()
-            driver = key[first_dot + 1 : last_dot]
-            leaf = key[last_dot + 1 :].lower()
+            if rc == 1:
+                overrides_tuple: tuple[str, ...] = ()
+            else:
+                overrides: list[str] = []
+                seen_keys: set[str] = set()
+                filter_drivers: list[str] = []
+                seen_drivers: set[str] = set()
 
-            if section == "filter":
-                if leaf in {"clean", "smudge", "process"}:
-                    if key not in seen_keys:
-                        seen_keys.add(key)
-                        overrides.extend(["-c", f"{key}="])
-                    if driver not in seen_drivers:
-                        seen_drivers.add(driver)
-                        filter_drivers.append(driver)
-                elif leaf == "required":
-                    if driver not in seen_drivers:
-                        seen_drivers.add(driver)
-                        filter_drivers.append(driver)
-            elif section == "diff":
-                if leaf in {"command", "textconv"} and key not in seen_keys:
-                    seen_keys.add(key)
-                    overrides.extend(["-c", f"{key}="])
+                for raw_line in decode_console(stdout_b).splitlines():
+                    key = raw_line.strip()
+                    if not key:
+                        continue
+                    first_dot = key.find(".")
+                    last_dot = key.rfind(".")
+                    if first_dot <= 0 or last_dot <= first_dot:
+                        continue
+                    section = key[:first_dot].lower()
+                    driver = key[first_dot + 1 : last_dot]
+                    leaf = key[last_dot + 1 :].lower()
 
-        for driver in filter_drivers:
-            overrides.extend(["-c", f"filter.{driver}.required=false"])
-        return overrides
+                    if section == "filter":
+                        if leaf in {"clean", "smudge", "process"}:
+                            if key not in seen_keys:
+                                seen_keys.add(key)
+                                overrides.extend(["-c", f"{key}="])
+                            if driver not in seen_drivers:
+                                seen_drivers.add(driver)
+                                filter_drivers.append(driver)
+                        elif leaf == "required":
+                            if driver not in seen_drivers:
+                                seen_drivers.add(driver)
+                                filter_drivers.append(driver)
+                    elif section == "diff":
+                        if leaf in {"command", "textconv"} and key not in seen_keys:
+                            seen_keys.add(key)
+                            overrides.extend(["-c", f"{key}="])
+
+                for driver in filter_drivers:
+                    overrides.extend(["-c", f"filter.{driver}.required=false"])
+                overrides_tuple = tuple(overrides)
+
+            if self.workspace_root == cache_key_root and self.write_ops == write_ops_before:
+                self._git_config_overrides_cache = (cache_key_root, write_ops_before, overrides_tuple)
+            return list(overrides_tuple)
 
     async def _run_git_readonly(
         self,
