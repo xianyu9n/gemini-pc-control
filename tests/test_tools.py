@@ -1295,3 +1295,128 @@ async def test_search_files_probes_64kib_before_reading_full_binary(mcp: McpEnv,
     assert read_calls_by_path[large_text] == 2
 
 
+async def test_search_files_uses_scandir_without_explicit_lstat(mcp: McpEnv, monkeypatch) -> None:
+    import os
+
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "scandir_tree"
+    (root / "pkg" / "sub").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".git" / "ignored.txt").write_text("SCANDIR_TARGET\n", encoding="utf-8")
+    (root / "pkg" / "a.py").write_text("line1\nSCANDIR_TARGET\n", encoding="utf-8")
+    (root / "pkg" / "sub" / "b.py").write_text("SCANDIR_TARGET again\n", encoding="utf-8")
+    (root / "pkg" / "miss.py").write_text("nothing here\n", encoding="utf-8")
+
+    def forbid_walk(*args, **kwargs):
+        raise AssertionError("search_files must use os.scandir, not os.walk")
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return real_scandir(path)
+
+    resolved_root = root.resolve()
+    entry_lstat_calls: list[str] = []
+    real_lstat = os.lstat
+
+    def spy_lstat(path, *args, **kwargs):
+        p = Path(os.fspath(path))
+        if p != resolved_root and resolved_root in p.parents:
+            entry_lstat_calls.append(str(p))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", forbid_walk)
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    monkeypatch.setattr(os, "lstat", spy_lstat)
+
+    payload = tools_fs.search_files(mcp.deps, "scandir_target", str(root))
+    assert scandir_calls >= 3
+    assert entry_lstat_calls == []
+    assert payload["scanned_files"] == 3
+    assert payload["count"] == 2
+    assert [(m["relative"], m["line"]) for m in payload["matches"]] == [
+        ("pkg/a.py", 2),
+        ("pkg/sub/b.py", 1),
+    ]
+
+
+async def test_search_files_single_pass_parity_with_splitlines(mcp: McpEnv) -> None:
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "parity_cases"
+    root.mkdir(parents=True, exist_ok=True)
+
+    files: dict[str, bytes] = {
+        "01_lf.txt": b"alpha beta\nfoo foo foo\na\nb\na b\n" + (b"x" * 220) + b" tail\n",
+        "02_lf_notrail.txt": b"first\nsecond_end",
+        "03_crlf.txt": b"header\r\nfoo\r\nstart_tok mid end_tok\r\na\r\na b\r\n",
+        "04_bare_cr.txt": b"cr_one\rcr_two end_tok\rcr_three",
+        "05_unicode_casefold.txt": "prefix \u0130stanbul\nsecond \u0130 token\n".encode("utf-8"),
+        "06_empty.txt": b"",
+        "07_only_lf.txt": b"\n\n",
+    }
+    for name, raw in files.items():
+        (root / name).write_bytes(raw)
+
+    def oracle(query: str, *, is_regex: bool, max_results: int = 50) -> list[dict[str, object]]:
+        line_pat = tools_fs.compile_safe_regex(query) if is_regex else None
+        needle = query.lower()
+        expected: list[dict[str, object]] = []
+        for name in sorted(files, key=str.lower):
+            text = files[name].decode("utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                hit = (
+                    line_pat.search(line) is not None
+                    if line_pat is not None
+                    else needle in line.lower()
+                )
+                if hit:
+                    snippet = line.strip()
+                    if len(snippet) > tools_fs.DEFAULT_TAIL_CHARS:
+                        snippet = snippet[: tools_fs.DEFAULT_TAIL_CHARS] + "…"
+                    expected.append({"relative": name, "line": lineno, "snippet": snippet})
+                    if len(expected) >= max_results:
+                        return expected
+        return expected
+
+    cases: list[tuple[str, bool, int]] = [
+        ("foo", False, 50),
+        ("tail", False, 50),
+        ("second_end", False, 50),
+        ("end_tok", False, 50),
+        ("token", False, 50),
+        ("i\u0307stanbul", False, 50),
+        ("alpha\nfoo", False, 50),
+        ("cr_one\rcr_two", False, 50),
+        (r"end_tok$", True, 50),
+        (r"^start_tok", True, 50),
+        (r"\Afoo", True, 50),
+        (r"second_end\Z", True, 50),
+        (r"(?-m:^foo$)", True, 50),
+        (r"a\s+b", True, 50),
+        (r"a[\s\S]*b", True, 50),
+        (r"foo.", True, 50),
+        (r"^", True, 50),
+        (r"$", True, 50),
+        (r"^$", True, 50),
+        (r"a*", True, 50),
+        ("foo", False, 1),
+        (r"^", True, 3),
+    ]
+
+    for query, is_regex, max_results in cases:
+        got = tools_fs.search_files(
+            mcp.deps, query, str(root), is_regex=is_regex, max_results=max_results,
+        )
+        exp = oracle(query, is_regex=is_regex, max_results=max_results)
+        assert got["matches"] == exp, f"Mismatch for query={query!r} is_regex={is_regex} max_results={max_results}"
+        assert got["count"] == len(exp)
+        if not is_regex and ("\n" in query or "\r" in query):
+            assert got["scanned_files"] == len(files)
+
+
+
