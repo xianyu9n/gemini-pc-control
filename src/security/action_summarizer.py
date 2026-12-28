@@ -105,6 +105,18 @@ def _display_host(url: str) -> str:
         return ""
 
 
+def _utf8_byte_len_ignore(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    n = len(text)
+    if n <= 65536:
+        return len(text.encode("utf-8", errors="ignore"))
+    total = 0
+    for idx in range(0, n, 65536):
+        total += len(text[idx : idx + 65536].encode("utf-8", errors="ignore"))
+    return total
+
+
 def _format_bytes(size: int) -> str:
     if size < 1024:
         return f"{size} B"
@@ -392,7 +404,7 @@ def summarize_action(
         display = _display_path(raw_path, workspaces)
         content = str(arguments.get("content") or "")
         lines = content.count("\n") + (1 if content else 0)
-        size_str = _format_bytes(len(content.encode("utf-8", errors="ignore")))
+        size_str = _format_bytes(_utf8_byte_len_ignore(content))
         existed = False
         if raw_path:
             try:

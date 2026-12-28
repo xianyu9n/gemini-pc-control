@@ -22,7 +22,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
-from .approval import ApprovalQueue, redact_arguments
+from .approval import ApprovalQueue, _needs_async_hash_offload, redact_arguments
 from .audit import AuditLog, async_build_io_metrics, build_io_metrics
 from .decision import Reviewer, ReviewRequest, local_mock, review
 from .sandbox import SecurityError
@@ -65,7 +65,11 @@ class ToolGuard:
         client_id, subject = _current_client()
         snapshot = self.state.snapshot()
         workspaces: Sequence[str] = snapshot.get("workspaces") or ()
-        summary = summarize_action(tool, arguments, workspaces=workspaces)
+        summary = (
+            await asyncio.to_thread(summarize_action, tool, arguments, workspaces=workspaces)
+            if _needs_async_hash_offload(tool, arguments)
+            else summarize_action(tool, arguments, workspaces=workspaces)
+        )
 
         if snapshot["emergency_stop"]:
             await self._audit_failure(
@@ -95,7 +99,7 @@ class ToolGuard:
                 raise ToolError(str(exc)) from exc
 
         if effective_risk == "critical":
-            return self._build_chat_proposal(
+            return await self._build_chat_proposal(
                 tool=tool,
                 arguments=arguments,
                 effective_risk=effective_risk,
@@ -155,7 +159,7 @@ class ToolGuard:
                     _assert_current()
                     return await action()
 
-                return self._build_chat_proposal(
+                return await self._build_chat_proposal(
                     tool=tool, arguments=arguments, effective_risk=effective_risk,
                     risk_reason="本地模拟复核需要人工确认：" + result.reason,
                     action=_confirmed_action, client_id=client_id, subject=subject, summary=summary,
@@ -214,7 +218,7 @@ class ToolGuard:
         )
         return value
 
-    def _build_chat_proposal(
+    async def _build_chat_proposal(
         self,
         *,
         tool: str,
@@ -227,7 +231,7 @@ class ToolGuard:
         summary: ActionSummary,
     ) -> dict[str, Any]:
         requires_pin = effective_risk == "critical"
-        proposal = self.approvals.create_proposal(
+        proposal = await self.approvals.async_create_proposal(
             tool,
             arguments,
             risk_level=effective_risk,

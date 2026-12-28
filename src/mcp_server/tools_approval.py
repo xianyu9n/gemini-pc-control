@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 
 from ..security.action_summarizer import summarize_action
-from ..security.approval import VALID_LEASE_CAPABILITIES, canonical_payload_hash, redact_arguments
+from ..security.approval import VALID_LEASE_CAPABILITIES, async_canonical_payload_hash, redact_arguments
 from ..security.audit import async_build_io_metrics
 from ..security.gate import _current_client
 from ..security.sandbox import SecurityError
@@ -116,10 +116,16 @@ async def confirm_pending_action(
     if proposal.tool != "request_work_lease" and not latest["tool_switches"].get(proposal.tool, True):
         raise ToolError("工具已在桌面面板关闭: " + proposal.tool)
 
-    actual_hash = canonical_payload_hash(proposal.tool, proposal.arguments)
+    actual_hash = await async_canonical_payload_hash(proposal.tool, proposal.arguments)
     if not hmac.compare_digest(actual_hash, proposal.payload_hash):
         deps.approvals.reject_proposal(approval_id)
         raise ToolError("提案参数完整性校验失败，已取消")
+
+    latest = deps.state.snapshot()
+    if latest["emergency_stop"]:
+        raise ToolError("Emergency stop is active")
+    if proposal.tool != "request_work_lease" and not latest["tool_switches"].get(proposal.tool, True):
+        raise ToolError("工具已在桌面面板关闭: " + proposal.tool)
 
     popped = deps.approvals.pop_proposal(approval_id)
     if popped is None:

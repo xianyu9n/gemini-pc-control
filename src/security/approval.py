@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol
 
 from ..oauth.store import AttemptLimiter
 from .redaction import HIDDEN, redact_inline
@@ -23,6 +24,9 @@ MAX_PROPOSAL_PREVIEW_CHARS = 2000
 MAX_ACTIVE_PROPOSALS = 32
 MAX_PROPOSAL_CACHE_BYTES = 32 * 1024 * 1024
 DEFAULT_LEASE_IDLE_SECONDS = 600.0
+_UTF8_CHUNK_CHARS = 65536
+_ASYNC_OFFLOAD_STR_THRESHOLD = 16384
+_ASYNC_OFFLOAD_CONTAINER_THRESHOLD = 32
 
 VALID_LEASE_CAPABILITIES = frozenset({
     "workspace_write",
@@ -226,6 +230,20 @@ def _estimate_arguments_bytes(arguments: Mapping[str, Any]) -> int:
     return total
 
 
+class _DigestLike(Protocol):
+    def update(self, data: bytes, /) -> object: ...
+
+
+def _update_digest_str(digest: _DigestLike, text: str, *, errors: str = "strict") -> None:
+    """Encode *text* to UTF-8 in fixed chunks so giant payloads do not allocate a full bytes copy."""
+    n = len(text)
+    if n <= _UTF8_CHUNK_CHARS:
+        digest.update(text.encode("utf-8", errors=errors))
+        return
+    for idx in range(0, n, _UTF8_CHUNK_CHARS):
+        digest.update(text[idx : idx + _UTF8_CHUNK_CHARS].encode("utf-8", errors=errors))
+
+
 def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
     """Compute canonical SHA-256 incrementally without duplicating giant string payloads."""
     digest = hashlib.sha256()
@@ -237,16 +255,68 @@ def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
         val = arguments[key]
         if isinstance(val, str):
             digest.update(b"s:")
-            digest.update(val.encode("utf-8", errors="surrogatepass"))
+            _update_digest_str(digest, val, errors="surrogatepass")
         elif isinstance(val, (bytes, bytearray)):
             digest.update(b"b:")
             digest.update(val)
         else:
             encoded = json.dumps(val, sort_keys=True, ensure_ascii=False, default=str)
             digest.update(b"j:")
-            digest.update(encoded.encode("utf-8"))
+            _update_digest_str(digest, encoded)
         digest.update(b"\x1e")
     return digest.hexdigest()
+
+
+def _value_needs_hash_offload(value: Any, depth: int = 0) -> bool:
+    """Fast shallow heuristic to decide if hashing a nested value should offload to a worker thread."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return False
+    if isinstance(value, (str, bytes, bytearray)):
+        return len(value) > _ASYNC_OFFLOAD_STR_THRESHOLD
+    if isinstance(value, Mapping):
+        if len(value) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+            return True
+        if depth >= 2:
+            return len(value) > 0
+        shallow_chars = 0
+        for k, v in value.items():
+            if isinstance(k, str):
+                shallow_chars += len(k)
+            if isinstance(v, (str, bytes, bytearray)):
+                shallow_chars += len(v)
+                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                    return True
+            elif _value_needs_hash_offload(v, depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        if len(value) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+            return True
+        if depth >= 2:
+            return len(value) > 0
+        shallow_chars = 0
+        for item in value:
+            if isinstance(item, (str, bytes, bytearray)):
+                shallow_chars += len(item)
+                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                    return True
+            elif _value_needs_hash_offload(item, depth + 1):
+                return True
+        return False
+    return False
+
+
+def _needs_async_hash_offload(tool: str, arguments: Mapping[str, Any]) -> bool:
+    if len(tool) + _estimate_arguments_bytes(arguments) > _ASYNC_OFFLOAD_STR_THRESHOLD:
+        return True
+    return _value_needs_hash_offload(arguments)
+
+
+async def async_canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 asynchronously, offloading large payloads off the event loop."""
+    if _needs_async_hash_offload(tool, arguments):
+        return await asyncio.to_thread(canonical_payload_hash, tool, arguments)
+    return canonical_payload_hash(tool, arguments)
 
 
 _SENSITIVE_KEYS = ("password", "passwd", "secret", "token", "key", "pin", "authorization", "cookie", "credential")
@@ -366,6 +436,7 @@ class ApprovalQueue:
         client_id: str | None = None,
         action_category: str = "",
         action_summary: str = "",
+        payload_hash: str | None = None,
     ) -> PendingProposal:
         if self._closed:
             raise RuntimeError("审批队列已关闭")
@@ -384,7 +455,7 @@ class ApprovalQueue:
             risk_level=risk_level,
             requires_pin=requires_pin,
             reason=reason,
-            payload_hash=canonical_payload_hash(tool, args_dict),
+            payload_hash=payload_hash if payload_hash is not None else canonical_payload_hash(tool, args_dict),
             created_at=now,
             expires_at=now + ttl_sec,
             action=action,
@@ -397,6 +468,38 @@ class ApprovalQueue:
         self._notify({"type": "proposal_created", "approval": proposal.public_view()})
         logger.info("已生成对话内待确认提案: %s (%s, requires_pin=%s)", tool, proposal_id, requires_pin)
         return proposal
+
+    async def async_create_proposal(
+        self,
+        tool: str,
+        arguments: Mapping[str, Any],
+        *,
+        risk_level: str,
+        requires_pin: bool,
+        reason: str,
+        action: Callable[[], Awaitable[Any]],
+        ttl: float | None = None,
+        client_id: str | None = None,
+        action_category: str = "",
+        action_summary: str = "",
+    ) -> PendingProposal:
+        if self._closed:
+            raise RuntimeError("审批队列已关闭")
+        args_dict = dict(arguments)
+        payload_hash = await async_canonical_payload_hash(tool, args_dict)
+        return self.create_proposal(
+            tool,
+            args_dict,
+            risk_level=risk_level,
+            requires_pin=requires_pin,
+            reason=reason,
+            action=action,
+            ttl=ttl,
+            client_id=client_id,
+            action_category=action_category,
+            action_summary=action_summary,
+            payload_hash=payload_hash,
+        )
 
     def _enforce_proposal_bounds(self, incoming_bytes: int) -> None:
         while len(self._proposals) >= MAX_ACTIVE_PROPOSALS:
