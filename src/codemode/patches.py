@@ -1,11 +1,14 @@
 """Deterministic, all-or-nothing hunk matching on normalized text."""
 from __future__ import annotations
 
+import difflib
 import re
+from collections.abc import Sequence
 from typing import Any
 
 MAX_HUNKS = 64
 _HSPACE_RE = re.compile(r"[ \t]+")
+PatchSpan = tuple[int, int, str]
 
 
 def _compile_flexible_pattern(needle: str) -> tuple[re.Pattern[str], bool]:
@@ -39,8 +42,8 @@ def _find_flexible_match(
         pos = core_start + 1
 
 
-def replace_hunks(text: str, params: dict[str, Any]) -> str:
-    """Resolve every hunk against the same source and reject overlap/ambiguity."""
+def replace_hunks_with_spans(text: str, params: dict[str, Any]) -> tuple[str, list[PatchSpan]]:
+    """Resolve every hunk against the same source, reject overlap/ambiguity, and return (updated_text, sorted_spans)."""
     chunks = params.get("hunks")
     if chunks is None:
         chunks = [{"old_text": params.get("old_text"), "new_text": params.get("new_text")}]
@@ -51,7 +54,7 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
     flexible = params.get("ignore_whitespace", False)
     if not isinstance(flexible, bool):
         raise ValueError("ignore_whitespace must be a boolean")
-    spans: list[tuple[int, int, str]] = []
+    spans: list[PatchSpan] = []
     for number, hunk in enumerate(chunks, 1):
         if not isinstance(hunk, dict) or set(hunk) != {"old_text", "new_text"}:
             raise ValueError("each hunk must contain exactly old_text and new_text")
@@ -77,12 +80,136 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
                 raise ValueError(f"hunk {number}: old_text 重复，请提供更长上下文以唯一匹配")
             end = start + len(needle)
         spans.append((start, end, new.replace("\r\n", "\n").replace("\r", "\n")))
+    sorted_spans = sorted(spans)
     prev = 0
     parts: list[str] = []
-    for start, end, replacement in sorted(spans):
+    for start, end, replacement in sorted_spans:
         if start < prev:
             raise ValueError("hunks overlap")
         parts.extend((text[prev:start], replacement))
         prev = end
     parts.append(text[prev:])
-    return "".join(parts)
+    return "".join(parts), sorted_spans
+
+
+def replace_hunks(text: str, params: dict[str, Any]) -> str:
+    """Resolve every hunk against the same source and reject overlap/ambiguity."""
+    updated_text, _ = replace_hunks_with_spans(text, params)
+    return updated_text
+
+
+def _format_range_unified(start: int, stop: int) -> str:
+    """Format a 0-based [start, stop) line range per the unified diff spec."""
+    beginning = start + 1
+    length = stop - start
+    if length == 1:
+        return f"{beginning}"
+    if not length:
+        beginning -= 1
+    return f"{beginning},{length}"
+
+
+def _span_window(text: str, span: PatchSpan, context: int) -> tuple[int, int]:
+    """Expand a character span to full line boundaries plus ``context`` lines on each side."""
+    start, end, replacement = span
+    text_len = len(text)
+    line_start = text.rfind("\n", 0, start) + 1
+    if end > start and text[end - 1] == "\n" and (
+        replacement.endswith("\n") or (replacement == "" and start == line_start)
+    ):
+        line_end = end
+    else:
+        next_nl = text.find("\n", end)
+        line_end = text_len if next_nl < 0 else next_nl + 1
+
+    win_start = line_start
+    for _ in range(context):
+        if win_start == 0:
+            break
+        win_start = text.rfind("\n", 0, win_start - 1) + 1
+
+    win_end = line_end
+    for _ in range(context):
+        if win_end >= text_len:
+            break
+        next_nl = text.find("\n", win_end)
+        if next_nl < 0:
+            win_end = text_len
+            break
+        win_end = next_nl + 1
+
+    return win_start, win_end
+
+
+def unified_diff_from_spans(
+    text: str,
+    spans: Sequence[PatchSpan],
+    *,
+    fromfile: str,
+    tofile: str,
+    context: int = 3,
+) -> str:
+    """Generate a unified diff strictly from merged context windows around resolved spans."""
+    if not spans:
+        return ""
+    context = max(0, context)
+    sorted_spans = sorted(spans)
+
+    merged_windows: list[tuple[int, int, list[PatchSpan]]] = []
+    for span in sorted_spans:
+        win_start, win_end = _span_window(text, span, context)
+        if merged_windows and win_start <= merged_windows[-1][1]:
+            prev_start, prev_end, prev_spans = merged_windows[-1]
+            merged_windows[-1] = (prev_start, max(prev_end, win_end), prev_spans)
+            prev_spans.append(span)
+        else:
+            merged_windows.append((win_start, win_end, [span]))
+
+    out: list[str] = []
+    started = False
+    old_base_line = 0
+    prev_win_start = 0
+    line_delta = 0
+
+    for win_start, win_end, win_spans in merged_windows:
+        old_window = text[win_start:win_end]
+        parts: list[str] = []
+        cursor = win_start
+        for start, end, replacement in win_spans:
+            parts.append(text[cursor:start])
+            parts.append(replacement)
+            cursor = end
+        parts.append(text[cursor:win_end])
+        new_window = "".join(parts)
+
+        if old_window == new_window:
+            continue
+
+        old_base_line += text.count("\n", prev_win_start, win_start)
+        prev_win_start = win_start
+        new_base_line = old_base_line + line_delta
+
+        old_lines = old_window.splitlines(keepends=True)
+        new_lines = new_window.splitlines(keepends=True)
+
+        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+        for group in matcher.get_grouped_opcodes(context):
+            if not started:
+                out.append(f"--- {fromfile}\n")
+                out.append(f"+++ {tofile}\n")
+                started = True
+            first, last = group[0], group[-1]
+            file1_range = _format_range_unified(old_base_line + first[1], old_base_line + last[2])
+            file2_range = _format_range_unified(new_base_line + first[3], new_base_line + last[4])
+            out.append(f"@@ -{file1_range} +{file2_range} @@\n")
+            for tag, i1, i2, j1, j2 in group:
+                if tag == "equal":
+                    out.extend(" " + line for line in old_lines[i1:i2])
+                if tag in {"replace", "delete"}:
+                    out.extend("-" + line for line in old_lines[i1:i2])
+                if tag in {"replace", "insert"}:
+                    out.extend("+" + line for line in new_lines[j1:j2])
+
+        line_delta += len(new_lines) - len(old_lines)
+
+    return "".join(out)

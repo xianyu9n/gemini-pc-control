@@ -13,7 +13,7 @@ import pytest
 from src.codemode import scratch
 from src.codemode.bridge import WorkspaceBridge
 from src.codemode.checks import _authorize, _checked_targets
-from src.codemode.patches import replace_hunks
+from src.codemode.patches import MAX_HUNKS, replace_hunks, replace_hunks_with_spans, unified_diff_from_spans
 from src.codemode.runner import IsolatedRunner, RunnerConfig
 from src.codemode.scratch import ScratchSession
 from src.mcp_server import tools_codemode
@@ -976,5 +976,269 @@ async def test_run_check_cleans_up_scratch_on_timeout_cancellation_and_attach_fa
     assert len(created_paths) == 1 and not created_paths[0].exists()
     assert events.index("job.close") < events.index("scratch.cleanup")
     assert events.index("close_transport") < events.index("scratch.cleanup")
+
+
+def _full_unified_diff(old_text: str, new_text: str, *, rel_path: str = "sample.txt") -> str:
+    import difflib
+
+    return "".join(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+        )
+    )
+
+
+def test_replace_hunks_with_spans_matches_replace_hunks() -> None:
+    text = "alpha\nbeta\ngamma\ndelta\n"
+    params = {
+        "hunks": [
+            {"old_text": "delta", "new_text": "DELTA"},
+            {"old_text": "alpha", "new_text": "ALPHA"},
+        ]
+    }
+    updated, spans = replace_hunks_with_spans(text, params)
+    assert updated == replace_hunks(text, params)
+    assert spans == [(0, 5, "ALPHA"), (17, 22, "DELTA")]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "params"),
+    [
+        (
+            "single_hunk",
+            "".join(f"line_{i:02d}\n" for i in range(20)),
+            {"old_text": "line_10\n", "new_text": "line_10_modified\n"},
+        ),
+        (
+            "adjacent_6_line_gap_merged",
+            "".join(f"line_{i:02d}\n" for i in range(25)),
+            {
+                "hunks": [
+                    {"old_text": "line_05", "new_text": "LINE_05"},
+                    {"old_text": "line_12", "new_text": "LINE_12"},
+                ]
+            },
+        ),
+        (
+            "separated_7_line_gap_two_hunks",
+            "".join(f"line_{i:02d}\n" for i in range(25)),
+            {
+                "hunks": [
+                    {"old_text": "line_05", "new_text": "LINE_05"},
+                    {"old_text": "line_13", "new_text": "LINE_13"},
+                ]
+            },
+        ),
+        (
+            "noop_single_hunk",
+            "one\ntwo\nthree\n",
+            {"old_text": "two", "new_text": "two"},
+        ),
+        (
+            "mixed_noop_and_real_hunk",
+            "".join(f"row_{i:02d}\n" for i in range(20)),
+            {
+                "hunks": [
+                    {"old_text": "row_02", "new_text": "row_02"},
+                    {"old_text": "row_15", "new_text": "ROW_15"},
+                ]
+            },
+        ),
+        (
+            "first_and_last_line_edits",
+            "".join(f"item_{i:02d}\n" for i in range(15)),
+            {
+                "hunks": [
+                    {"old_text": "item_00", "new_text": "ITEM_00"},
+                    {"old_text": "item_14", "new_text": "ITEM_14"},
+                ]
+            },
+        ),
+        (
+            "pure_insertion_multiline",
+            "".join(f"k_{i:02d}\n" for i in range(15)),
+            {"old_text": "k_07\n", "new_text": "k_07\ninserted_a\ninserted_b\n"},
+        ),
+        (
+            "pure_deletion_whole_line",
+            "".join(f"k_{i:02d}\n" for i in range(15)),
+            {"old_text": "k_07\n", "new_text": ""},
+        ),
+        (
+            "pure_deletion_entire_file",
+            "only_a\nonly_b\n",
+            {"old_text": "only_a\nonly_b\n", "new_text": ""},
+        ),
+        (
+            "remove_newline_merges_following_line",
+            "".join(f"seg_{i:02d}\n" for i in range(15)),
+            {"old_text": "seg_05\n", "new_text": "seg_05_joined_"},
+        ),
+        (
+            "midline_newline_deletion_merges_lines",
+            "".join(f"prefix_{i:02d}\n" for i in range(15)),
+            {"old_text": "05\n", "new_text": ""},
+        ),
+        (
+            "missing_trailing_newline_edit_last_line",
+            "".join(f"end_{i:02d}\n" for i in range(10)) + "final_no_nl",
+            {"old_text": "final_no_nl", "new_text": "FINAL_NO_NL"},
+        ),
+        (
+            "missing_trailing_newline_edit_earlier_line",
+            "".join(f"end_{i:02d}\n" for i in range(10)) + "final_no_nl",
+            {"old_text": "end_02", "new_text": "END_02"},
+        ),
+        (
+            "drop_trailing_newline_at_eof",
+            "a\nb\nc\n",
+            {"old_text": "c\n", "new_text": "c"},
+        ),
+        (
+            "ignore_whitespace_hunks",
+            "hdr\n  foo \t bar\nmid_1\nmid_2\nmid_3\nmid_4\nmid_5\nmid_6\nmid_7\nmid_8\n\tbaz   qux\n",
+            {
+                "hunks": [
+                    {"old_text": " foo bar", "new_text": "  FOO_BAR"},
+                    {"old_text": " baz qux", "new_text": "  BAZ_QUX"},
+                ],
+                "ignore_whitespace": True,
+            },
+        ),
+        (
+            "multiline_hunk_with_internal_unchanged_lines",
+            "".join(f"m_{i:02d}\n" for i in range(20)),
+            {
+                "old_text": "m_08\nm_09\nm_10\nm_11\n",
+                "new_text": "m_08\nm_09_changed\nm_10\nm_11\n",
+            },
+        ),
+        (
+            "two_hunks_on_same_line",
+            "before\nleft middle right\nafter\n",
+            {
+                "hunks": [
+                    {"old_text": "left", "new_text": "LEFT"},
+                    {"old_text": "right", "new_text": "RIGHT"},
+                ]
+            },
+        ),
+    ],
+)
+def test_unified_diff_from_spans_parity_with_difflib(name: str, text: str, params: dict[str, Any]) -> None:
+    updated, spans = replace_hunks_with_spans(text, params)
+    actual = unified_diff_from_spans(text, spans, fromfile="a/sample.txt", tofile="b/sample.txt")
+    expected = _full_unified_diff(text, updated, rel_path="sample.txt")
+    assert actual == expected, f"mismatch for case {name}"
+    if name == "adjacent_6_line_gap_merged":
+        assert actual.count("@@ ") == 1
+    elif name == "separated_7_line_gap_two_hunks":
+        assert actual.count("@@ ") == 2
+    elif name == "noop_single_hunk":
+        assert actual == ""
+
+
+def test_unified_diff_from_spans_64_hunks_and_direct_pure_insertion() -> None:
+    # 64 hunks (MAX_HUNKS) with mixed insertions, deletions, and replacements
+    lines = [f"rec_{i:04d} = {i}\n" for i in range(700)]
+    text = "".join(lines)
+    hunks = []
+    for k in range(MAX_HUNKS):
+        idx = k * 10 + 3
+        if k % 3 == 0:
+            hunks.append({"old_text": f"rec_{idx:04d} = {idx}\n", "new_text": f"rec_{idx:04d} = {idx}\nextra_{k}\n"})
+        elif k % 3 == 1:
+            hunks.append({"old_text": f"rec_{idx:04d} = {idx}\n", "new_text": ""})
+        else:
+            hunks.append({"old_text": f"rec_{idx:04d} = {idx}", "new_text": f"rec_{idx:04d} = UPDATED_{k}"})
+    updated, spans = replace_hunks_with_spans(text, {"hunks": hunks})
+    actual = unified_diff_from_spans(text, spans, fromfile="a/many.py", tofile="b/many.py")
+    assert actual == _full_unified_diff(text, updated, rel_path="many.py")
+
+    # Direct zero-width pure insertion span and empty spans
+    base = "l1\nl2\nl3\nl4\nl5\n"
+    ins_pos = base.index("l3\n")
+    ins_new = base[:ins_pos] + "inserted\n" + base[ins_pos:]
+    assert unified_diff_from_spans(
+        base, [(ins_pos, ins_pos, "inserted\n")], fromfile="a/f.txt", tofile="b/f.txt"
+    ) == _full_unified_diff(base, ins_new, rel_path="f.txt")
+    assert unified_diff_from_spans(base, [], fromfile="a/f.txt", tofile="b/f.txt") == ""
+
+
+async def test_apply_patch_uses_span_windowed_diff_without_full_file_unified_diff(
+    mcp: McpEnv, monkeypatch,
+) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    target = mcp.workspace / "patched.py"
+    original = "".join(f"val_{i:03d} = {i}\n" for i in range(40))
+    target.write_text(original, encoding="utf-8")
+
+    params = {
+        "path": target.name,
+        "hunks": [
+            {"old_text": "val_005 = 5", "new_text": "val_005 = 500"},
+            {"old_text": "val_030 = 30\n", "new_text": "val_030 = 300\nval_030_b = 301\n"},
+        ],
+    }
+    expected_updated = replace_hunks(original, params)
+    expected_diff = _full_unified_diff(original, expected_updated, rel_path=target.name)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("difflib.unified_diff should not be called by _op_apply_patch")
+
+    monkeypatch.setattr(bridge_mod.difflib, "unified_diff", fail_if_called)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    dry_res = await bridge.dispatch("ws.apply_patch", {**params, "dry_run": True})
+    assert dry_res == {"path": target.name, "dry_run": True, "diff": expected_diff}
+    assert bridge.dry_run_diffs == [{"path": target.name, "created": False, "diff": expected_diff}]
+    assert target.read_text(encoding="utf-8") == original
+
+    real_res = await bridge.dispatch("ws.apply_patch", params)
+    bridge.journal.finish(rollback=False)
+    assert real_res["dry_run"] is False
+    assert real_res["diff"] == expected_diff
+    assert target.read_text(encoding="utf-8") == expected_updated
+
+
+def test_span_windowed_diff_repetitive_20k_lines_compact_and_fast() -> None:
+    import time
+
+    # 4-line-cycle 20,000-line file: full-file difflib.unified_diff triggers autojunk (~1.1 MB bloat)
+    rep4_lines = [f"    \"field_{i % 4}\": \"value_{i % 4}\",\n" for i in range(20_000)]
+    rep4_lines[10_000] = "    \"target_key\": \"before_value\",\n"
+    rep4_text = "".join(rep4_lines)
+    _, rep4_spans = replace_hunks_with_spans(
+        rep4_text,
+        {"old_text": "\"target_key\": \"before_value\"", "new_text": "\"target_key\": \"after_value\""},
+    )
+    t0 = time.perf_counter()
+    rep4_diff = unified_diff_from_spans(rep4_text, rep4_spans, fromfile="a/data.json", tofile="b/data.json")
+    rep4_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(rep4_diff.encode("utf-8")) < 1024, f"autojunk bloat detected: {len(rep4_diff)} bytes"
+    assert "@@ -9998,7 +9998,7 @@\n" in rep4_diff
+    assert '-\t'.replace("\t", "    ") + '"target_key": "before_value",\n' in rep4_diff
+    assert '+\t'.replace("\t", "    ") + '"target_key": "after_value",\n' in rep4_diff
+    assert rep4_ms < 5.0, f"4-line-cycle 20k diff took {rep4_ms:.3f} ms (expected < 5 ms)"
+
+    # 120-line-cycle 20,000-line file: full-file difflib.unified_diff takes ~930 ms
+    rep120_lines = [f"row_{i % 120:03d} = {i % 120}\n" for i in range(20_000)]
+    rep120_lines[10_000] = "target_120 = old\n"
+    rep120_text = "".join(rep120_lines)
+    _, rep120_spans = replace_hunks_with_spans(
+        rep120_text,
+        {"old_text": "target_120 = old", "new_text": "target_120 = new"},
+    )
+    t0 = time.perf_counter()
+    rep120_diff = unified_diff_from_spans(rep120_text, rep120_spans, fromfile="a/rep.txt", tofile="b/rep.txt")
+    rep120_ms = (time.perf_counter() - t0) * 1000.0
+    assert "@@ -9998,7 +9998,7 @@\n" in rep120_diff
+    assert "-target_120 = old\n+target_120 = new\n" in rep120_diff
+    assert rep120_ms < 5.0, f"120-line-cycle 20k diff took {rep120_ms:.3f} ms (expected < 5 ms)"
+
 
 
