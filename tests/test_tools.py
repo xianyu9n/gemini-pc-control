@@ -381,6 +381,264 @@ async def test_read_file_streamed_slice_and_edge_cases(mcp: McpEnv, monkeypatch)
     assert "单次最多读取 2000 行" in text_of(too_many)
 
 
+def test_text_line_index_cache_lru_stat_and_thread_safety(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.mcp_server.common import TextLineIndex, TextLineIndexCache
+
+    cache = TextLineIndexCache(max_entries=2)
+    p1, p2, p3 = tmp_path / "a.txt", tmp_path / "b.txt", tmp_path / "c.txt"
+    sig1 = (1, 1, 100, 1000)
+    sig2 = (1, 2, 200, 2000)
+    sig3 = (1, 3, 300, 3000)
+    idx1 = TextLineIndex(sig=sig1, total_lines=500, checkpoints=((1, 0), (201, 4000), (401, 8000)))
+    idx2 = TextLineIndex(sig=sig2, total_lines=100, checkpoints=((1, 0),))
+    idx3 = TextLineIndex(sig=sig3, total_lines=300, checkpoints=((1, 0), (201, 5000)))
+
+    # nearest_checkpoint lookups
+    assert idx1.nearest_checkpoint(1) == (1, 0)
+    assert idx1.nearest_checkpoint(200) == (1, 0)
+    assert idx1.nearest_checkpoint(201) == (201, 4000)
+    assert idx1.nearest_checkpoint(450) == (401, 8000)
+    assert TextLineIndex(sig=sig1, total_lines=0, checkpoints=()).nearest_checkpoint(1) == (1, 0)
+
+    # LRU eviction and promotion
+    cache.put(p1, idx1)
+    cache.put(p2, idx2)
+    assert cache.get(p1, sig1) == idx1  # promotes p1
+    cache.put(p3, idx3)  # evicts p2
+    assert cache.get(p1, sig1) == idx1
+    assert cache.get(p2, sig2) is None
+    assert cache.get(p3, sig3) == idx3
+
+    # stat_signature mismatch evicts stale entry
+    stale_sig = (1, 1, 101, 1000)
+    assert cache.get(p1, stale_sig) is None
+    assert cache.get(p1, sig1) is None
+
+    # explicit invalidate
+    cache.invalidate(p3)
+    assert cache.get(p3, sig3) is None
+
+    # Thread safety under concurrent get/put/invalidate
+    concurrent_cache = TextLineIndexCache(max_entries=8)
+    paths = [tmp_path / f"f{i}.txt" for i in range(16)]
+    sigs = [(1, i, 100 + i, 1000 + i) for i in range(16)]
+    indexes = [TextLineIndex(sig=sigs[i], total_lines=200 + i, checkpoints=((1, 0),)) for i in range(16)]
+
+    def worker(worker_id: int) -> None:
+        for step in range(80):
+            i = (worker_id + step) % len(paths)
+            concurrent_cache.put(paths[i], indexes[i])
+            got = concurrent_cache.get(paths[i], sigs[i])
+            assert got is None or got == indexes[i]
+            if step % 7 == 0:
+                concurrent_cache.invalidate(paths[i])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(worker, range(8)))
+
+
+async def test_read_file_line_index_invalidation_on_write_edit_and_external_change(mcp: McpEnv) -> None:
+    from src.mcp_server.common import stat_signature
+
+    target = mcp.workspace / "mutable.txt"
+    initial_lines = [f"v1_line_{i}" for i in range(1, 451)]
+    target.write_text("\n".join(initial_lines) + "\n", encoding="utf-8")
+
+    sig_v1 = stat_signature(target.stat())
+    res1 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(target), "start_line": 1, "end_line": 5})))
+    assert res1["total_lines"] == 450
+    cached_v1 = mcp.deps.line_index_cache.get(target, sig_v1)
+    assert cached_v1 is not None
+    assert cached_v1.total_lines == 450
+    assert [cp[0] for cp in cached_v1.checkpoints] == [1, 201, 401]
+
+    # edit_file must explicitly invalidate cache
+    edit_res = await call_tool(
+        mcp, "edit_file", {"path": str(target), "old_text": "v1_line_205", "new_text": "v2_line_205\nextra_line"},
+    )
+    assert edit_res["isError"] is False
+    assert mcp.deps.line_index_cache.get(target, sig_v1) is None
+
+    res2 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(target), "start_line": 205, "end_line": 206})))
+    assert res2["total_lines"] == 451
+    assert res2["content"] == "205|v2_line_205\n206|extra_line"
+    sig_v2 = stat_signature(target.stat())
+    assert mcp.deps.line_index_cache.get(target, sig_v2) is not None
+
+    # write_file(overwrite=True) must explicitly invalidate cache
+    write_res = await call_tool(
+        mcp, "write_file", {"path": str(target), "content": "fresh_1\nfresh_2\nfresh_3\n", "overwrite": True},
+    )
+    assert write_res["isError"] is False
+    assert mcp.deps.line_index_cache.get(target, sig_v2) is None
+
+    res3 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(target), "start_line": 1, "end_line": 10})))
+    assert res3["total_lines"] == 3
+    assert res3["content"] == "1|fresh_1\n2|fresh_2\n3|fresh_3"
+
+    # External edit (bypassing MCP tools) must invalidate via stat_signature mismatch
+    target.write_text("ext_1\next_2\next_3\next_4\next_5\n", encoding="utf-8")
+    res4 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(target), "start_line": 4, "end_line": 5})))
+    assert res4["total_lines"] == 5
+    assert res4["content"] == "4|ext_4\n5|ext_5"
+
+
+async def test_read_file_warm_and_cold_edge_cases_match(mcp: McpEnv) -> None:
+    from src.mcp_server import tools_fs
+    from src.mcp_server.common import stat_signature
+
+    chunk_sz = tools_fs._READ_CHUNK_BYTES
+
+    # 1. Cross-chunk CRLF where a checkpoint (line 201) lands directly on the chunk boundary
+    #    Line 1..199 take fixed bytes; line 200 is padded so its '\r' is byte chunk_sz - 1 and '\n' is byte chunk_sz.
+    crlf_cp_file = mcp.workspace / "crlf_checkpoint_boundary.txt"
+    prefix = b"".join(f"L{i:03d}\r\n".encode("ascii") for i in range(1, 200))
+    pad_len = chunk_sz - len(prefix) - 1  # leaves room for '\r' at index chunk_sz - 1
+    assert pad_len > 0
+    line_200 = b"P" * pad_len + b"\r\n"
+    suffix = b"line201_body\r\nline202_body\r\nline203_tail"
+    crlf_cp_file.write_bytes(prefix + line_200 + suffix)
+
+    # Cold read (lines 1..3) populates checkpoints
+    cold_head = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(crlf_cp_file), "start_line": 1, "end_line": 3})))
+    assert cold_head["total_lines"] == 203
+    cached = mcp.deps.line_index_cache.get(crlf_cp_file, stat_signature(crlf_cp_file.stat()))
+    assert cached is not None
+    # Checkpoint 201 must point past the '\n' at chunk_sz, i.e., chunk_sz + 1
+    assert (201, chunk_sz + 1) in cached.checkpoints
+
+    # Warm read starting right at line 201 must match cold read identically
+    warm_201 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(crlf_cp_file), "start_line": 201, "end_line": 203})))
+    assert warm_201["total_lines"] == 203
+    assert warm_201["content"] == "201|line201_body\n202|line202_body\n203|line203_tail"
+
+    mcp.deps.line_index_cache.invalidate(crlf_cp_file)
+    cold_201 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(crlf_cp_file), "start_line": 201, "end_line": 203})))
+    assert warm_201 == cold_201
+
+    # 2. UTF-8 BOM file: cold vs warm
+    bom_file = mcp.workspace / "bom_warm.txt"
+    bom_file.write_bytes(b"\xef\xbb\xbfalpha\nbeta\ngamma\n")
+    cold_bom = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(bom_file), "start_line": 1, "end_line": 2})))
+    warm_bom = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(bom_file), "start_line": 1, "end_line": 2})))
+    assert cold_bom == warm_bom
+    assert warm_bom["content"] == "1|alpha\n2|beta"
+    assert warm_bom["total_lines"] == 3
+
+    # 3. BOM-only empty file: cold vs warm both report 0 lines
+    bom_only = mcp.workspace / "bom_only.txt"
+    bom_only.write_bytes(b"\xef\xbb\xbf")
+    cold_bom_only = await call_tool(mcp, "read_file", {"path": str(bom_only), "start_line": 1, "end_line": 1})
+    warm_bom_only = await call_tool(mcp, "read_file", {"path": str(bom_only), "start_line": 1, "end_line": 1})
+    assert cold_bom_only["isError"] is True
+    assert warm_bom_only["isError"] is True
+    assert "超出文件总行数 0" in text_of(cold_bom_only)
+    assert "超出文件总行数 0" in text_of(warm_bom_only)
+
+    # 4. GBK file: cold vs warm
+    gbk_file = mcp.workspace / "gbk_warm.txt"
+    gbk_file.write_bytes("第一行\n第二行\n第三行\n".encode("gbk"))
+    cold_gbk = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(gbk_file), "start_line": 2, "end_line": 3})))
+    warm_gbk = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(gbk_file), "start_line": 2, "end_line": 3})))
+    assert cold_gbk == warm_gbk
+    assert warm_gbk["content"] == "2|第二行\n3|第三行"
+
+    # 5. Out-of-range start_line: cold vs warm
+    cold_oob = await call_tool(mcp, "read_file", {"path": str(gbk_file), "start_line": 10, "end_line": 20})
+    assert cold_oob["isError"] is True
+    assert "超出文件总行数 3" in text_of(cold_oob)
+
+    # 6. Late NUL byte within 1 MiB: never cached, both calls raise binary ToolError
+    late_nul = mcp.workspace / "late_nul_no_cache.bin"
+    late_nul.write_bytes(b"line1\nline2\n" + (b"y" * 100_000) + b"\x00tail\n")
+    first_nul = await call_tool(mcp, "read_file", {"path": str(late_nul), "start_line": 1, "end_line": 1})
+    assert first_nul["isError"] is True
+    assert "NUL" in text_of(first_nul)
+    assert mcp.deps.line_index_cache.get(late_nul, stat_signature(late_nul.stat())) is None
+    second_nul = await call_tool(mcp, "read_file", {"path": str(late_nul), "start_line": 1, "end_line": 1})
+    assert second_nul["isError"] is True
+    assert "NUL" in text_of(second_nul)
+
+
+async def test_read_file_warm_paginated_reads_seek_and_stop_at_end_line(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.mcp_server import tools_fs
+
+    big_file = mcp.workspace / "paginated_multi_mb.txt"
+    total_lines = 36_000
+    with big_file.open("wb") as fh:
+        for i in range(1, total_lines + 1):
+            fh.write(f"row_{i:06d}_".encode("ascii") + (b"z" * 60) + b"\n")
+    file_size = big_file.stat().st_size
+    assert file_size > 2 * 1024 * 1024
+
+    bytes_read_per_call: list[int] = []
+    seeks_per_call: list[list[int]] = []
+    real_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, fh: Any) -> None:
+            self._fh = fh
+            self._bytes = 0
+            self._seeks: list[int] = []
+
+        def read(self, n: int = -1) -> bytes:
+            data = self._fh.read(n)
+            self._bytes += len(data)
+            return data
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            self._seeks.append(offset)
+            return self._fh.seek(offset, whence)
+
+        def __enter__(self) -> TrackingReader:
+            return self
+
+        def __exit__(self, *args: Any) -> Any:
+            bytes_read_per_call.append(self._bytes)
+            seeks_per_call.append(self._seeks)
+            return self._fh.__exit__(*args)
+
+    def tracking_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        fh = real_open(self, mode, *args, **kwargs)
+        if self == big_file and mode == "rb":
+            return TrackingReader(fh)
+        return fh
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    # Cold call reads entire file once
+    p1 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 1, "end_line": 200})))
+    assert p1["total_lines"] == total_lines
+    assert bytes_read_per_call[-1] == file_size
+    assert seeks_per_call[-1] == []
+
+    # Warm call in middle seeks past byte 0 and stops at end_line (<= 2 chunks)
+    p2 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 10001, "end_line": 10200})))
+    assert p2["total_lines"] == total_lines
+    assert p2["content"].splitlines()[0].startswith("10001|row_010001_")
+    assert p2["content"].splitlines()[-1].startswith("10200|row_010200_")
+    assert len(seeks_per_call[-1]) == 1 and seeks_per_call[-1][0] > 0
+    assert bytes_read_per_call[-1] <= 2 * tools_fs._READ_CHUNK_BYTES
+
+    # Warm call deeper in file seeks further forward and stops at end_line
+    p3 = json.loads(text_of(await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": 25001, "end_line": 25200})))
+    assert p3["total_lines"] == total_lines
+    assert p3["content"].splitlines()[0].startswith("25001|row_025001_")
+    assert p3["content"].splitlines()[-1].startswith("25200|row_025200_")
+    assert len(seeks_per_call[-1]) == 1 and seeks_per_call[-1][0] > seeks_per_call[-2][0]
+    assert bytes_read_per_call[-1] <= 2 * tools_fs._READ_CHUNK_BYTES
+
+    # Warm out-of-range call does not even open the file
+    calls_before_oob = len(bytes_read_per_call)
+    oob = await call_tool(mcp, "read_file", {"path": str(big_file), "start_line": total_lines + 5, "end_line": total_lines + 10})
+    assert oob["isError"] is True
+    assert len(bytes_read_per_call) == calls_before_oob
+
+
 async def test_search_files_case_insensitive_literal_and_truncation(mcp: McpEnv) -> None:
     root = mcp.workspace / "search_case"
     root.mkdir(parents=True, exist_ok=True)

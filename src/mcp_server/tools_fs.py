@@ -31,7 +31,7 @@ from mcp.types import TextContent, ToolAnnotations
 
 from ..security.sandbox import is_critical_write_target, is_reparse_or_symlink, is_within
 from ..security.undo import UndoEntry
-from .common import ToolDeps, compact_json_text
+from .common import StatSignature, TextLineIndex, TextLineIndexCache, ToolDeps, compact_json_text, stat_signature
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 MAX_READ_BYTES = 8 * 1024 * 1024
@@ -46,6 +46,7 @@ MAX_SEARCH_SECONDS = 10.0
 DEFAULT_TAIL_CHARS = 200
 _READ_CHUNK_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1024 * 1024
+_LINE_INDEX_STRIDE = 200
 
 _is_reparse_or_symlink = is_reparse_or_symlink
 
@@ -214,43 +215,243 @@ def _next_line_break_end(chunk: bytes, pos: int, has_cr: bool) -> int:
     return -1 if idx_n == -1 else idx_n + 1
 
 
-def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[list[str], int]:
+def _finalize_slice_lines(slice_bytes: bytes, start_line: int) -> list[str]:
+    if slice_bytes.endswith(b"\r\n"):
+        slice_bytes = slice_bytes[:-2]
+    elif slice_bytes.endswith((b"\n", b"\r")):
+        slice_bytes = slice_bytes[:-1]
+
+    encodings = ("utf-8-sig", "utf-8", "gbk") if start_line == 1 else ("utf-8", "gbk")
+    slice_text = _decode_text(slice_bytes, encodings)
+    if "\r" in slice_text:
+        return slice_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return slice_text.split("\n")
+
+
+def _scan_chunk_checkpoints(
+    chunk: bytes,
+    pos: int,
+    chunk_base: int,
+    line_breaks_seen: int,
+    next_cp_break: int,
+    checkpoints: list[tuple[int, int]],
+) -> tuple[int, int, int | None, bool]:
+    """Count line breaks from *pos* to end of *chunk* and record sparse checkpoints."""
+    chunk_len = len(chunk)
+    pending_cp_line: int | None = None
+    has_cr = b"\r" in chunk
+    if not has_cr:
+        view = chunk if pos == 0 else chunk[pos:]
+        parts = view.split(b"\n")
+        chunk_breaks = len(parts) - 1
+        new_breaks = line_breaks_seen + chunk_breaks
+        if new_breaks < next_cp_break:
+            return new_breaks, next_cp_break, None, False
+        offset = pos
+        prev_k = 0
+        while next_cp_break <= new_breaks:
+            k = next_cp_break - line_breaks_seen
+            offset += sum(map(len, parts[prev_k:k])) + (k - prev_k)
+            prev_k = k
+            if offset < chunk_len:
+                checkpoints.append((next_cp_break + 1, chunk_base + offset))
+            else:
+                pending_cp_line = next_cp_break + 1
+            next_cp_break += _LINE_INDEX_STRIDE
+        return new_breaks, next_cp_break, pending_cp_line, False
+
+    view = chunk if pos == 0 else chunk[pos:]
+    chunk_breaks, next_ended_cr = _count_chunk_line_breaks(view, False)
+    if line_breaks_seen + chunk_breaks < next_cp_break:
+        return line_breaks_seen + chunk_breaks, next_cp_break, None, next_ended_cr
+    while pos < chunk_len:
+        next_pos = _next_line_break_end(chunk, pos, True)
+        if next_pos == -1:
+            break
+        line_breaks_seen += 1
+        pos = next_pos
+        if line_breaks_seen == next_cp_break:
+            if pos < chunk_len:
+                checkpoints.append((next_cp_break + 1, chunk_base + pos))
+            else:
+                pending_cp_line = next_cp_break + 1
+            next_cp_break += _LINE_INDEX_STRIDE
+    return line_breaks_seen, next_cp_break, pending_cp_line, chunk[-1] == 0x0D
+
+
+def _read_slice_from_index(
+    target: Path,
+    start_line: int,
+    end_line: int,
+    index: TextLineIndex,
+) -> tuple[list[str], int]:
+    """Seek to the nearest cached checkpoint and stream only until *end_line*."""
+    total = index.total_lines
+    if start_line > total:
+        raise ToolError("起始行 " + str(start_line) + " 超出文件总行数 " + str(total))
+
+    cp_line, cp_offset = index.nearest_checkpoint(start_line)
+    line_breaks_seen = cp_line - 1
+    prev_ended_cr = False
+    collecting = cp_line == start_line
+    slice_chunks: list[bytes] = []
+
+    with target.open("rb") as handle:
+        if cp_offset > 0:
+            handle.seek(cp_offset)
+        while True:
+            chunk = handle.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            chunk_len = len(chunk)
+            pos = 1 if (prev_ended_cr and chunk[0] == 0x0A) else 0
+            if pos >= chunk_len:
+                prev_ended_cr = False
+                continue
+
+            has_cr = b"\r" in chunk
+            if not collecting:
+                view = chunk if pos == 0 else chunk[pos:]
+                if not has_cr:
+                    chunk_breaks = view.count(b"\n")
+                    next_ended_cr = False
+                else:
+                    chunk_breaks, next_ended_cr = _count_chunk_line_breaks(view, False)
+                if line_breaks_seen + chunk_breaks < start_line - 1:
+                    line_breaks_seen += chunk_breaks
+                    prev_ended_cr = next_ended_cr
+                    continue
+
+            if not has_cr:
+                find = chunk.find
+                target_start_breaks = start_line - 1
+                while not collecting and pos < chunk_len:
+                    idx = find(b"\n", pos)
+                    if idx == -1:
+                        pos = chunk_len
+                        break
+                    line_breaks_seen += 1
+                    pos = idx + 1
+                    if line_breaks_seen == target_start_breaks:
+                        collecting = True
+
+                if not collecting:
+                    prev_ended_cr = False
+                    continue
+
+                slice_start = pos
+                while pos < chunk_len and line_breaks_seen < end_line:
+                    idx = find(b"\n", pos)
+                    if idx == -1:
+                        pos = chunk_len
+                        break
+                    line_breaks_seen += 1
+                    pos = idx + 1
+            else:
+                while not collecting and pos < chunk_len:
+                    next_pos = _next_line_break_end(chunk, pos, True)
+                    if next_pos == -1:
+                        pos = chunk_len
+                        break
+                    line_breaks_seen += 1
+                    pos = next_pos
+                    if line_breaks_seen == start_line - 1:
+                        collecting = True
+
+                if not collecting:
+                    prev_ended_cr = chunk[-1] == 0x0D
+                    continue
+
+                slice_start = pos
+                while pos < chunk_len and line_breaks_seen < end_line:
+                    next_pos = _next_line_break_end(chunk, pos, True)
+                    if next_pos == -1:
+                        pos = chunk_len
+                        break
+                    line_breaks_seen += 1
+                    pos = next_pos
+
+            if pos > slice_start:
+                slice_chunks.append(chunk[slice_start:pos])
+
+            if line_breaks_seen == end_line:
+                break
+            prev_ended_cr = chunk[-1] == 0x0D
+
+    slice_bytes = b"".join(slice_chunks)
+    return _finalize_slice_lines(slice_bytes, start_line), total
+
+
+def _read_sliced_lines(
+    target: Path,
+    start_line: int,
+    end_line: int,
+    *,
+    line_index_cache: TextLineIndexCache | None = None,
+    sig: StatSignature | None = None,
+) -> tuple[list[str], int]:
     """Stream raw bytes to check NULs in the first 1 MiB, decode only start_line..end_line, and count total lines."""
+    if line_index_cache is not None and sig is not None:
+        cached = line_index_cache.get(target, sig)
+        if cached is not None:
+            return _read_slice_from_index(target, start_line, end_line, cached)
+
     bytes_seen = 0
     line_breaks_seen = 0
     prev_ended_cr = False
     last_byte: int | None = None
+    head_bytes = b""
     slice_chunks: list[bytes] = []
     collecting = start_line == 1
     done_collecting = False
+    checkpoints: list[tuple[int, int]] = [(1, 0)]
+    next_cp_break = _LINE_INDEX_STRIDE
+    pending_cp_line: int | None = None
 
     with target.open("rb") as handle:
         while True:
             chunk = handle.read(_READ_CHUNK_BYTES)
             if not chunk:
                 break
-            if bytes_seen < _NUL_CHECK_BYTES:
-                if b"\x00" in chunk[: _NUL_CHECK_BYTES - bytes_seen]:
+            chunk_base = bytes_seen
+            chunk_len = len(chunk)
+            if chunk_base == 0:
+                head_bytes = chunk[:3]
+            if chunk_base < _NUL_CHECK_BYTES:
+                if b"\x00" in chunk[: _NUL_CHECK_BYTES - chunk_base]:
                     raise ToolError("检测到 NUL 字节，文件是二进制格式，请改用 read_binary_file")
-            bytes_seen += len(chunk)
+            bytes_seen += chunk_len
             last_byte = chunk[-1]
 
+            pos = 1 if (prev_ended_cr and chunk[0] == 0x0A) else 0
+            if pos >= chunk_len:
+                prev_ended_cr = False
+                continue
+
+            if pending_cp_line is not None:
+                checkpoints.append((pending_cp_line, chunk_base + pos))
+                pending_cp_line = None
+
             if done_collecting:
-                chunk_breaks, prev_ended_cr = _count_chunk_line_breaks(chunk, prev_ended_cr)
-                line_breaks_seen += chunk_breaks
+                line_breaks_seen, next_cp_break, pending_cp_line, prev_ended_cr = _scan_chunk_checkpoints(
+                    chunk, pos, chunk_base, line_breaks_seen, next_cp_break, checkpoints,
+                )
                 continue
 
             if not collecting:
-                chunk_breaks, next_ended_cr = _count_chunk_line_breaks(chunk, prev_ended_cr)
+                view = chunk if pos == 0 else chunk[pos:]
+                chunk_breaks, next_ended_cr = _count_chunk_line_breaks(view, False)
                 if line_breaks_seen + chunk_breaks < start_line - 1:
-                    line_breaks_seen += chunk_breaks
-                    prev_ended_cr = next_ended_cr
+                    if line_breaks_seen + chunk_breaks < next_cp_break:
+                        line_breaks_seen += chunk_breaks
+                        prev_ended_cr = next_ended_cr
+                    else:
+                        line_breaks_seen, next_cp_break, pending_cp_line, prev_ended_cr = _scan_chunk_checkpoints(
+                            chunk, pos, chunk_base, line_breaks_seen, next_cp_break, checkpoints,
+                        )
                     continue
 
             has_cr = b"\r" in chunk
-            chunk_len = len(chunk)
-            pos = 1 if (prev_ended_cr and chunk[0] == 0x0A) else 0
-
             while not collecting and pos < chunk_len:
                 next_pos = _next_line_break_end(chunk, pos, has_cr)
                 if next_pos == -1:
@@ -258,6 +459,12 @@ def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[li
                     break
                 line_breaks_seen += 1
                 pos = next_pos
+                if line_breaks_seen == next_cp_break:
+                    if pos < chunk_len:
+                        checkpoints.append((next_cp_break + 1, chunk_base + pos))
+                    else:
+                        pending_cp_line = next_cp_break + 1
+                    next_cp_break += _LINE_INDEX_STRIDE
                 if line_breaks_seen == start_line - 1:
                     collecting = True
 
@@ -273,6 +480,12 @@ def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[li
                     break
                 line_breaks_seen += 1
                 pos = next_pos
+                if line_breaks_seen == next_cp_break:
+                    if pos < chunk_len:
+                        checkpoints.append((next_cp_break + 1, chunk_base + pos))
+                    else:
+                        pending_cp_line = next_cp_break + 1
+                    next_cp_break += _LINE_INDEX_STRIDE
 
             if pos > slice_start:
                 slice_chunks.append(chunk[slice_start:pos])
@@ -281,8 +494,9 @@ def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[li
                 done_collecting = True
                 collecting = False
                 if pos < chunk_len:
-                    rem_breaks, prev_ended_cr = _count_chunk_line_breaks(chunk[pos:], False)
-                    line_breaks_seen += rem_breaks
+                    line_breaks_seen, next_cp_break, pending_cp_line, prev_ended_cr = _scan_chunk_checkpoints(
+                        chunk, pos, chunk_base, line_breaks_seen, next_cp_break, checkpoints,
+                    )
                 else:
                     prev_ended_cr = chunk[-1] == 0x0D
             else:
@@ -296,25 +510,25 @@ def _read_sliced_lines(target: Path, start_line: int, end_line: int) -> tuple[li
         total = line_breaks_seen + 1
 
     slice_bytes = b"".join(slice_chunks)
-    if total == 1 and bytes_seen == 3 and slice_bytes == b"\xef\xbb\xbf":
+    if total == 1 and bytes_seen == 3 and head_bytes == b"\xef\xbb\xbf":
         total = 0
         slice_bytes = b""
+
+    if line_index_cache is not None and sig is not None:
+        cached_checkpoints = tuple(checkpoints) if total > 0 else ()
+        try:
+            if stat_signature(target.stat()) == sig:
+                line_index_cache.put(
+                    target,
+                    TextLineIndex(sig=sig, total_lines=total, checkpoints=cached_checkpoints),
+                )
+        except OSError:
+            pass
 
     if start_line > total:
         raise ToolError("起始行 " + str(start_line) + " 超出文件总行数 " + str(total))
 
-    if slice_bytes.endswith(b"\r\n"):
-        slice_bytes = slice_bytes[:-2]
-    elif slice_bytes.endswith((b"\n", b"\r")):
-        slice_bytes = slice_bytes[:-1]
-
-    encodings = ("utf-8-sig", "utf-8", "gbk") if start_line == 1 else ("utf-8", "gbk")
-    slice_text = _decode_text(slice_bytes, encodings)
-    if "\r" in slice_text:
-        slice_lines = slice_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    else:
-        slice_lines = slice_text.split("\n")
-    return slice_lines, total
+    return _finalize_slice_lines(slice_bytes, start_line), total
 
 
 def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
@@ -323,7 +537,8 @@ def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 20
         raise ToolError("文件不存在: " + str(target))
     if not target.is_file():
         raise ToolError("不是文件: " + str(target))
-    size = target.stat().st_size
+    st = target.stat()
+    size = st.st_size
     if size > MAX_READ_BYTES:
         raise ToolError("文件过大（" + str(size) + " 字节），请改用 read_binary_file 分片读取")
     start_line = max(1, int(start_line))
@@ -332,7 +547,14 @@ def read_file(deps: ToolDeps, path: str, start_line: int = 1, end_line: int = 20
         raise ToolError("end_line 必须大于等于 start_line")
     if end_line - start_line + 1 > MAX_READ_LINES:
         raise ToolError("单次最多读取 " + str(MAX_READ_LINES) + " 行，请缩小范围")
-    slice_lines, total = _read_sliced_lines(target, start_line, end_line)
+    sig = stat_signature(st)
+    slice_lines, total = _read_sliced_lines(
+        target,
+        start_line,
+        end_line,
+        line_index_cache=deps.line_index_cache,
+        sig=sig,
+    )
     end_line = min(end_line, total)
     out_lines: list[str] = []
     char_budget = MAX_READ_OUTPUT_CHARS
@@ -388,6 +610,7 @@ def write_file(deps: ToolDeps, path: str, content: str, overwrite: bool = False)
             )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
+    deps.line_index_cache.invalidate(target)
     result: dict[str, Any] = {
         "path": str(target),
         "bytes": len(payload),
@@ -446,6 +669,7 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
             )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
+    deps.line_index_cache.invalidate(target)
     result: dict[str, Any] = {
         "path": str(target),
         "occurrences_before": occurrences,
