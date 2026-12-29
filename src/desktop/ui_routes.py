@@ -30,6 +30,17 @@ def _json(payload: Any, status: int = 200) -> JSONResponse:
     return JSONResponse(payload, status_code=status, headers={"Cache-Control": "no-store"})
 
 
+def _parse_bool_query(value: str | None, *, default: bool = True) -> bool:
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    return default
+
+
 async def _body(request: Request) -> dict[str, Any]:
     try:
         payload = await request.json()
@@ -120,7 +131,8 @@ def build_admin_routes(
 
     # -- system / tasks ----------------------------------------------------
     async def system_status(request: Request) -> JSONResponse:
-        payload = await asyncio.to_thread(get_system_status, deps)
+        include_policy = _parse_bool_query(request.query_params.get("include_policy"), default=True)
+        payload = await asyncio.to_thread(get_system_status, deps, include_policy=include_policy)
         return _json(payload)
 
     async def tasks(request: Request) -> JSONResponse:

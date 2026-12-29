@@ -8,11 +8,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import heapq
 import io
 import platform
 import socket
+import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator
 
 import psutil
 from mcp.server.mcpserver import Image, MCPServer
@@ -23,31 +26,173 @@ from ..security.gate import Risk, _current_client
 from .common import ToolDeps, compact_json_text, compact_tool_result
 
 _cpu_primed = False
+_deps_cache_lock = threading.Lock()
+SYSTEM_STATUS_CACHE_TTL_SECONDS = 2.0
 MAX_SCREENSHOT_INLINE_BASE64_BYTES = 2 * 1024 * 1024
 
 
-def _process_table() -> tuple[list[dict[str, Any]], int]:
-    rows: list[tuple[int, int, str]] = []
-    total_count = 0
-    for process in psutil.process_iter(["pid", "name", "memory_info"]):
-        total_count += 1
-        try:
-            info = process.info
-            memory = info.get("memory_info")
-            if memory is None:
+@dataclass(frozen=True)
+class _StaticHostMetadata:
+    system: str
+    hostname: str
+    release: str
+    version: str
+    machine: str
+    boot_time_epoch: float
+    boot_time_iso: str
+    cores_logical: int | None
+    cores_physical: int | None
+
+
+class _Flight:
+    __slots__ = ("event", "snapshot", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.snapshot: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
+def _copy_telemetry(snapshot: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "os": dict(snapshot["os"]),
+        "cpu": dict(snapshot["cpu"]),
+        "memory": dict(snapshot["memory"]),
+        "disks": [dict(disk) for disk in snapshot["disks"]],
+        "top_processes": [dict(proc) for proc in snapshot["top_processes"]],
+        "process_count": snapshot["process_count"],
+    }
+
+
+class SystemStatusCache:
+    """Thread-safe short-TTL singleflight cache for host telemetry snapshots."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = SYSTEM_STATUS_CACHE_TTL_SECONDS,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._snapshot: dict[str, Any] | None = None
+        self._expires_at: float = 0.0
+        self._in_flight: _Flight | None = None
+        self._static_host: _StaticHostMetadata | None = None
+
+    def get_static_host(self, loader: Callable[[], _StaticHostMetadata]) -> _StaticHostMetadata:
+        host = self._static_host
+        if host is not None:
+            return host
+        with self._lock:
+            if self._static_host is None:
+                self._static_host = loader()
+            return self._static_host
+
+    def get_or_collect(self, collector: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        while True:
+            flight: _Flight | None = None
+            is_leader = False
+            with self._lock:
+                now = self._clock()
+                if self._snapshot is not None and now < self._expires_at:
+                    return _copy_telemetry(self._snapshot)
+                if self._in_flight is not None:
+                    flight = self._in_flight
+                else:
+                    flight = _Flight()
+                    self._in_flight = flight
+                    is_leader = True
+
+            if not is_leader:
+                flight.event.wait()
+                if flight.error is not None:
+                    raise flight.error
+                if flight.snapshot is not None:
+                    return _copy_telemetry(flight.snapshot)
                 continue
-            rows.append((int(memory.rss), int(info["pid"]), str(info.get("name") or "?")))
-        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-            continue
-    rows.sort(reverse=True)
+
+            try:
+                snapshot = collector()
+            except BaseException as exc:
+                flight.error = exc
+                with self._lock:
+                    if self._in_flight is flight:
+                        self._in_flight = None
+                flight.event.set()
+                raise
+
+            flight.snapshot = snapshot
+            with self._lock:
+                if self._in_flight is flight:
+                    self._snapshot = snapshot
+                    self._expires_at = self._clock() + self._ttl_seconds
+                    self._in_flight = None
+            flight.event.set()
+            return _copy_telemetry(snapshot)
+
+    def clear(self, *, include_static: bool = True) -> None:
+        with self._lock:
+            self._snapshot = None
+            self._expires_at = 0.0
+            self._in_flight = None
+            if include_static:
+                self._static_host = None
+
+
+def _get_system_status_cache(deps: ToolDeps) -> SystemStatusCache:
+    cache = deps.system_status_cache
+    if cache is not None:
+        return cache
+    with _deps_cache_lock:
+        cache = deps.system_status_cache
+        if cache is None:
+            cache = SystemStatusCache()
+            deps.system_status_cache = cache
+        return cache
+
+
+def _load_static_host() -> _StaticHostMetadata:
+    boot_time = float(psutil.boot_time())
+    return _StaticHostMetadata(
+        system=platform.system(),
+        hostname=socket.gethostname(),
+        release=platform.release(),
+        version=platform.version(),
+        machine=platform.machine(),
+        boot_time_epoch=boot_time,
+        boot_time_iso=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(boot_time)),
+        cores_logical=psutil.cpu_count(logical=True),
+        cores_physical=psutil.cpu_count(logical=False),
+    )
+
+
+def _process_table() -> tuple[list[dict[str, Any]], int]:
+    total_count = 0
+
+    def _iter_rows() -> Iterator[tuple[int, int, str]]:
+        nonlocal total_count
+        for process in psutil.process_iter(["pid", "name", "memory_info"]):
+            total_count += 1
+            try:
+                info = process.info
+                memory = info.get("memory_info")
+                if memory is None:
+                    continue
+                yield (int(memory.rss), int(info["pid"]), str(info.get("name") or "?"))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+
+    top_rows = heapq.nlargest(10, _iter_rows())
     top = [
         {"pid": pid, "name": name, "memory_mb": round(rss / (1024 * 1024), 1)}
-        for rss, pid, name in rows[:10]
+        for rss, pid, name in top_rows
     ]
     return top, total_count
 
 
-def get_system_status(deps: ToolDeps) -> dict[str, Any]:
+def _collect_telemetry(cache: SystemStatusCache) -> dict[str, Any]:
     global _cpu_primed
     if not _cpu_primed:
         cpu_percent = psutil.cpu_percent(interval=0.05)
@@ -72,21 +217,22 @@ def get_system_status(deps: ToolDeps) -> dict[str, Any]:
             "free_gb": round(usage.free / (1024 ** 3), 2),
             "percent": usage.percent,
         })
-    boot_time = psutil.boot_time()
+    host = cache.get_static_host(_load_static_host)
+    top_processes, process_count = _process_table()
     return {
         "os": {
-            "system": platform.system(),
-            "hostname": socket.gethostname(),
-            "release": platform.release(),
-            "version": platform.version(),
-            "machine": platform.machine(),
-            "boot_time": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(boot_time)),
-            "uptime_hours": round((time.time() - boot_time) / 3600.0, 2),
+            "system": host.system,
+            "hostname": host.hostname,
+            "release": host.release,
+            "version": host.version,
+            "machine": host.machine,
+            "boot_time": host.boot_time_iso,
+            "uptime_hours": round((time.time() - host.boot_time_epoch) / 3600.0, 2),
         },
         "cpu": {
             "percent": cpu_percent,
-            "cores_logical": psutil.cpu_count(logical=True),
-            "cores_physical": psutil.cpu_count(logical=False),
+            "cores_logical": host.cores_logical,
+            "cores_physical": host.cores_physical,
         },
         "memory": {
             "total_gb": round(memory.total / (1024 ** 3), 2),
@@ -95,9 +241,17 @@ def get_system_status(deps: ToolDeps) -> dict[str, Any]:
             "percent": memory.percent,
         },
         "disks": disks,
-        **(lambda pair: {"top_processes": pair[0], "process_count": pair[1]})(_process_table()),
-        "policy": deps.guard.policy_summary(),
+        "top_processes": top_processes,
+        "process_count": process_count,
     }
+
+
+def get_system_status(deps: ToolDeps, include_policy: bool = True) -> dict[str, Any]:
+    cache = _get_system_status_cache(deps)
+    payload = cache.get_or_collect(lambda: _collect_telemetry(cache))
+    if include_policy:
+        payload["policy"] = deps.guard.policy_summary()
+    return payload
 
 
 def take_screenshot(

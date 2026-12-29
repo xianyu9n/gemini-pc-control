@@ -848,7 +848,7 @@ td.right { text-align:right; }
   // ---------- system ----------
   function refreshSystem() {
     return runGuarded('system', function () {
-      return fetchJson(API + '/system').then(renderSystem).catch(function () {});
+      return fetchJson(API + '/system?include_policy=0').then(renderSystem).catch(function () {});
     });
   }
 
