@@ -8,7 +8,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mcp.server.mcpserver import Audio, Image
 from mcp.types import AudioContent, EmbeddedResource, ImageContent, ResourceLink, TextContent
@@ -37,6 +37,9 @@ from .proc import (
     truncate_text,
 )
 from .tasks import BackgroundTaskManager
+
+if TYPE_CHECKING:
+    from .tools_system import SystemStatusCache
 
 __all__ = [
     "CREATE_NO_WINDOW",
@@ -181,9 +184,12 @@ class ToolDeps:
     guard: ToolGuard
     undo: UndoStore
     hash_cache: FileHashCache = field(default_factory=FileHashCache)
+    system_status_cache: SystemStatusCache | None = None
 
     @classmethod
     def build(cls, settings: Settings, state: StateStore) -> "ToolDeps":
+        from .tools_system import SystemStatusCache
+
         sandbox = Sandbox(settings, state)
         audit = AuditLog(settings.data_dir / "audit.jsonl")
         approvals = ApprovalQueue(
@@ -203,4 +209,5 @@ class ToolDeps:
             guard=guard,
             undo=undo,
             hash_cache=FileHashCache(),
+            system_status_cache=SystemStatusCache(),
         )
