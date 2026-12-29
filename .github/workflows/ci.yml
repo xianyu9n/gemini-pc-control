@@ -3,7 +3,25 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - 'benchmarks/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'benchmarks/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'LICENSE'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/pull_request_template.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -25,11 +43,12 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Lint (ruff)
-        run: uv run ruff check src tests
+      - parallel:
+          - name: Lint (ruff)
+            run: uv run --no-sync ruff check src tests
 
-      - name: Type check (mypy)
-        run: uv run mypy
+          - name: Type check (mypy)
+            run: uv run --no-sync mypy
 
-      - name: Run tests (pytest)
-        run: uv run pytest
+          - name: Run tests (pytest)
+            run: uv run --no-sync pytest
