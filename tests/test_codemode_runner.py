@@ -16,7 +16,11 @@ from typing import Any
 import psutil
 import pytest
 
-from src.codemode.guest.bootstrap import _scrub_bootstrap_globals, make_audit_hook
+from src.codemode.guest.bootstrap import (
+    _scrub_bootstrap_globals,
+    _scrub_ctypes_modules,
+    make_audit_hook,
+)
 from src.codemode.job_object import WindowsJobObject
 from src.codemode.runner import (
     IsolatedRunner,
@@ -126,6 +130,68 @@ def test_validator_rejects_generator_frame_escape_chain() -> None:
     assert {issue.code for issue in res.issues} == {"forbidden_frame_attr"}
 
 
+@pytest.mark.parametrize(
+    "attr",
+    ["__name__", "__globals__", "__subclasses__", "__self__"],
+)
+def test_validator_rejects_match_class_dunder_attrs(attr: str) -> None:
+    script = f"""match emit:
+    case object({attr}=val):
+        emit("marker", val)
+"""
+    res = validate_script(script)
+    assert not res.ok
+    assert any(issue.code == "forbidden_dunder_attr" for issue in res.issues)
+
+
+@pytest.mark.parametrize(
+    "attr",
+    ["f_globals", "gi_frame"],
+)
+def test_validator_rejects_match_class_frame_attrs(attr: str) -> None:
+    script = f"""match obj:
+    case object({attr}=val):
+        emit("marker", val)
+"""
+    res = validate_script(script)
+    assert not res.ok
+    assert any(issue.code == "forbidden_frame_attr" for issue in res.issues)
+
+
+def test_validator_rejects_nested_match_class_and_forbidden_cls() -> None:
+    nested_script = """match obj:
+    case Point(inner=object(__globals__=g)):
+        emit("g", g)
+"""
+    nested_res = validate_script(nested_script)
+    assert not nested_res.ok
+    assert any(issue.code == "forbidden_dunder_attr" for issue in nested_res.issues)
+
+    cls_script = """match obj:
+    case eval(x=val):
+        emit("v", val)
+"""
+    cls_res = validate_script(cls_script)
+    assert not cls_res.ok
+    assert any(issue.code == "forbidden_builtin" for issue in cls_res.issues)
+
+
+def test_validator_allows_normal_match_class_patterns() -> None:
+    script = """class Point:
+    __match_args__ = ("x", "y")
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+p = Point(1, 2)
+match p:
+    case Point(1, y=val):
+        emit("y", val)
+"""
+    res = validate_script(script)
+    assert res.ok, res.summary
+
+
 # ---------------------------------------------------------------------------
 # 2. Minimal whitelist environment tests
 # ---------------------------------------------------------------------------
@@ -216,15 +282,33 @@ def test_scrub_bootstrap_globals_removes_sensitive_references() -> None:
         "_load_workspace_sdk_class": object(),
         "_require_low_integrity": object(),
         "_build_safe_builtins": object(),
+        "_scrub_ctypes_modules": object(),
         "_WORKSPACE_SDK_CLS": object(),
         "json": object(),
         "traceback": object(),
     }
     _scrub_bootstrap_globals(namespace)
-    for secret_name in ("builtins", "sys", "pathlib", "io", "importlib"):
+    for secret_name in ("builtins", "sys", "pathlib", "io", "importlib", "_scrub_ctypes_modules"):
         assert secret_name not in namespace
     assert "json" in namespace
     assert "traceback" in namespace
+
+
+def test_scrub_ctypes_modules_removes_ctypes_entries_only() -> None:
+    modules: dict[str, Any] = {
+        "ctypes": object(),
+        "ctypes.wintypes": object(),
+        "ctypes._endian": object(),
+        "_ctypes": object(),
+        "json": object(),
+        "re": object(),
+        "pathlib": object(),
+    }
+    _scrub_ctypes_modules(modules)
+    for removed in ("ctypes", "ctypes.wintypes", "ctypes._endian", "_ctypes"):
+        assert removed not in modules
+    for kept in ("json", "re", "pathlib"):
+        assert kept in modules
 
 
 def test_runner_config_low_integrity_defaults_by_platform(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,6 +381,52 @@ emit("name", p.name)
     assert len(rpc_calls) == 2
     assert result.temp_dir is not None
     assert not Path(result.temp_dir).exists()
+
+
+@pytest.mark.parametrize(
+    "match_attack_script",
+    [
+        "match emit:\n    case object(__name__=fn_name):\n        emit('marker', fn_name)\n",
+        "match emit:\n    case object(__globals__=g):\n        emit('marker', list(g))\n",
+        "match object:\n    case type(__subclasses__=sc):\n        emit('marker', len(sc()))\n",
+        "match ws.read_file:\n    case object(__self__=s):\n        emit('marker', str(s))\n",
+        "g = (x for x in range(1))\nmatch g:\n    case object(gi_frame=f):\n        emit('marker', str(f))\n",
+        "match object():\n    case object(f_globals=fg):\n        emit('marker', str(fg))\n",
+    ],
+)
+async def test_runner_rejects_match_class_forbidden_attrs(
+    tmp_path: Path,
+    match_attack_script: str,
+) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    runner = IsolatedRunner(RunnerConfig(timeout_sec=10.0, memory_limit_mb=256))
+    result = await runner.run(match_attack_script, workspace_root=workspace)
+    assert not result.ok
+    assert result.error_code == "ast_validation_failed"
+    assert result.pid is None
+    assert result.emitted == {}
+
+
+async def test_runner_allows_normal_match_class_pattern(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    script = """class Box:
+    def __init__(self, label, value):
+        self.label = label
+        self.value = value
+
+item = Box("ok", 7)
+match item:
+    case Box(label="ok", value=v):
+        emit("value", v)
+"""
+    runner = IsolatedRunner(RunnerConfig(timeout_sec=10.0, memory_limit_mb=256))
+    result = await runner.run(script, workspace_root=workspace)
+    assert result.ok, result.to_dict()
+    assert result.emitted == {"value": 7}
 
 
 @pytest.mark.parametrize(

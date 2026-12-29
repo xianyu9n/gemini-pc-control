@@ -185,19 +185,27 @@ class _AstPolicyVisitor(ast.NodeVisitor):
                     f"pathlib 仅允许导入 PurePath / PureWindowsPath，禁止导入: {alias.name}",
                 )
 
-    def visit_Attribute(self, node: ast.Attribute) -> None:
-        if node.attr.startswith("__"):
+    def _check_attr_name(self, node: ast.AST, attr: str) -> None:
+        if attr.startswith("__"):
             self._add(
                 node,
                 "forbidden_dunder_attr",
-                f"禁止访问双下划线属性: .{node.attr}",
+                f"禁止访问双下划线属性: .{attr}",
             )
-        elif node.attr in FORBIDDEN_FRAME_ATTRS:
+        elif attr in FORBIDDEN_FRAME_ATTRS:
             self._add(
                 node,
                 "forbidden_frame_attr",
-                f"禁止访问栈帧或代码对象内省属性: .{node.attr}",
+                f"禁止访问栈帧或代码对象内省属性: .{attr}",
             )
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._check_attr_name(node, node.attr)
+        self.generic_visit(node)
+
+    def visit_MatchClass(self, node: ast.MatchClass) -> None:
+        for attr in node.kwd_attrs:
+            self._check_attr_name(node, attr)
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:

@@ -124,6 +124,7 @@ _SENSITIVE_BOOTSTRAP_GLOBALS = frozenset({
     "_load_workspace_sdk_class",
     "_require_low_integrity",
     "_build_safe_builtins",
+    "_scrub_ctypes_modules",
     "_WORKSPACE_SDK_CLS",
 })
 
@@ -191,6 +192,13 @@ def _scrub_bootstrap_globals(namespace: dict[str, Any]) -> None:
     """Remove sensitive module-level references before executing untrusted code."""
     for name in _SENSITIVE_BOOTSTRAP_GLOBALS:
         namespace.pop(name, None)
+
+
+def _scrub_ctypes_modules(modules: dict[str, Any]) -> None:
+    """Remove ctypes modules imported during integrity lowering from *modules*."""
+    for name in tuple(modules):
+        if name == "ctypes" or name == "_ctypes" or name.startswith("ctypes."):
+            modules.pop(name, None)
 
 
 def _execute_user_code(compiled: types.CodeType, user_globals: dict[str, Any]) -> None:
@@ -487,6 +495,9 @@ def main() -> int:
         "host_rpc": rpc.call,
         "ws": ws_sdk,
     }
+
+    # Scrub ctypes modules loaded during integrity lowering before arming the audit hook.
+    _scrub_ctypes_modules(sys.modules)
 
     # Arm the irremovable runtime audit hook and scrub sensitive bootstrap globals right before exec().
     allow_tb = False
