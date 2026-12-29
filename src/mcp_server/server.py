@@ -98,7 +98,7 @@ def build_transport_security(settings: Settings) -> TransportSecuritySettings:
 
 
 def register_tools(server: MCPServer, deps: ToolDeps) -> None:
-    """Register the 18 controllable tools + in-chat approval tools through the shared ToolGuard pipeline."""
+    """Register all controllable and in-chat approval tools through the shared ToolGuard pipeline."""
     from .tools_approval import register as register_approval_tools
     from .tools_codemode import register as register_codemode_tools
     from .tools_fs import register as register_fs_tools

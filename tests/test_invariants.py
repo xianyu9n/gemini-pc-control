@@ -3,11 +3,22 @@
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from src.config import TOOL_NAMES, RuntimeState, Settings, StateStore
+from src.mcp_server.registry import (
+    ALWAYS_ON_TOOL_NAMES,
+    CONTROLLABLE_TOOL_NAMES,
+    TOOL_LABELS,
+    TOOL_SPEC_BY_NAME,
+    TOOL_SPECS,
+    tools_for_capability,
+)
 from src.mcp_server.server import build_service
 from src.oauth.store import REPLAY_GRACE_SECONDS
+from src.security import approval as approval_mod
+from src.security.action_summarizer import summarize_action
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -129,4 +140,51 @@ def test_mcp_tool_descriptions_are_clean_and_deduplicated(tmp_path: Path) -> Non
     ):
         assert "ws.help()" in desc, f"{name} should point agents to lazy ws.help()"
         assert "collections/itertools" not in desc, f"{name} must not inline full stdlib allowlist"
+
+
+def test_declarative_tool_registry_stays_1_to_1_with_mcp_and_security(tmp_path: Path) -> None:
+    """TOOL_SPECS must stay 1:1 aligned with MCP registrations, TOOL_NAMES, annotations, leases, and summaries."""
+    assert len(TOOL_SPECS) == len(TOOL_SPEC_BY_NAME), "Duplicate tool name in TOOL_SPECS"
+    assert CONTROLLABLE_TOOL_NAMES == TOOL_NAMES
+    assert ALWAYS_ON_TOOL_NAMES == frozenset({"confirm_pending_action", "request_work_lease"})
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(tmp_path)},
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "data" / "state.json", [str(tmp_path)])
+    service = build_service(settings, store)
+    registered = service.server._tool_manager._tools
+
+    assert set(TOOL_SPEC_BY_NAME) == set(registered)
+    for name, spec in TOOL_SPEC_BY_NAME.items():
+        assert spec.label.strip(), f"Tool {name} is missing a UI label"
+        ann = registered[name].annotations
+        assert ann is not None, f"Tool {name} is missing ToolAnnotations"
+        assert bool(ann.read_only_hint) is spec.read_only_hint, (
+            f"Tool {name} readOnlyHint ({ann.read_only_hint}) disagrees with registry ({spec.read_only_hint})"
+        )
+        if spec.lease_capability is not None:
+            assert spec.lease_capability in approval_mod.VALID_LEASE_CAPABILITIES
+
+    assert tools_for_capability("workspace_write") == approval_mod._WRITE_TOOLS
+    assert tools_for_capability("workspace_script") == approval_mod._CODEMODE_TOOLS
+    assert tools_for_capability("dev_commands") == approval_mod._SHELL_TOOLS
+    assert tools_for_capability("background_tasks") == approval_mod._TASK_TOOLS
+    assert tools_for_capability("screen_capture") == approval_mod._SCREEN_TOOLS
+
+    for name in (*CONTROLLABLE_TOOL_NAMES, "request_work_lease"):
+        summary = summarize_action(name, {})
+        assert summary.category != "工具调用", f"Tool {name} fell through to generic action summary"
+
+
+def test_desktop_ui_tool_labels_cover_all_controllable_tools() -> None:
+    """Desktop UI fallback TOOL_LABELS must cover every controllable tool in the registry."""
+    html = (SRC_DIR / "desktop" / "static" / "index.html").read_text(encoding="utf-8")
+    match = re.search(r"var TOOL_LABELS = \{(.*?)\};", html, re.S)
+    assert match is not None, "Could not locate TOOL_LABELS block in index.html"
+    ui_keys = set(re.findall(r"([a-z][a-z0-9_]*)\s*:", match.group(1)))
+    assert ui_keys == set(TOOL_LABELS)
+
 
