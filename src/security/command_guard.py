@@ -43,6 +43,8 @@ _DISK_CMD_BLOCKERS = {
 }
 
 _PWSH_REMOVE_CMDS = frozenset({"remove-item", "ri", "rm", "del", "rd", "rmdir", "erase"})
+_PWSH_PATH_PARAM_NAMES = ("-path", "-literalpath", "-pspath")
+_PWSH_PATH_PARAM_ALIASES = frozenset({"-lp"})
 _HOME_ROOT_PREFIXES = ("~", "$home", "${home}", "$env:userprofile", "%userprofile%")
 _PWSH_TRUE_SWITCH_VALUES = frozenset({"$true", "true", "1"})
 _REG_HIVES = frozenset({
@@ -81,8 +83,23 @@ def _resolve_relative_parts(rel_path: str) -> list[str]:
     return parts
 
 
+def _strip_pwsh_path_param_prefix(token: str) -> str:
+    """Strip a leading PowerShell colon-delimited path parameter prefix (e.g. ``-Path:`` or ``-LP:``)."""
+    t = token.strip()
+    if not t.startswith("-") or t.startswith("--") or ":" not in t:
+        return t
+    prefix, value = t.split(":", 1)
+    low = prefix.lower()
+    if len(low) >= 2 and (
+        low in _PWSH_PATH_PARAM_ALIASES
+        or any(name.startswith(low) for name in _PWSH_PATH_PARAM_NAMES)
+    ):
+        return value.strip()
+    return t
+
+
 def _is_root_target(token: str) -> bool:
-    t = token.strip().strip('"').strip("'")
+    t = _strip_pwsh_path_param_prefix(token).strip().strip('"').strip("'")
     if not t:
         return False
     norm = re.sub(r"/+", "/", t.replace("\\", "/"))
