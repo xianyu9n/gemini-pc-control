@@ -312,7 +312,9 @@ td.right { text-align:right; }
     search_files: '全文搜索', read_binary_file: '读取二进制', write_binary_file: '写入二进制',
     download_url_to_workspace: '下载到工作区', run_bash: 'Git Bash', run_powershell: 'PowerShell',
     run_command: '通用命令', start_background_task: '启动后台任务', get_task_status: '任务状态',
-    stop_background_task: '停止任务', get_system_status: '系统状态', take_screenshot: '截屏'
+    stop_background_task: '停止任务', get_system_status: '系统状态', take_screenshot: '截屏',
+    run_workspace_script: '工作区脚本', run_readonly_workspace_script: '只读脚本',
+    run_linux_sandbox: 'Linux 沙箱'
   };
   var API = '/api';
 
@@ -472,6 +474,9 @@ td.right { text-align:right; }
       text('mcp-url', state.config.mcp_url || '-');
       text('tunnel-provider', state.config.tunnel_provider || '-');
       text('footer-version', (data.config && data.config.version) ? ('Gemini PC Control v' + data.config.version) : 'Gemini PC Control');
+      if (data.tool_labels) {
+        Object.assign(TOOL_LABELS, data.tool_labels);
+      }
       applyState(data.state || {});
       setClass('pill-app', 'pill ok');
       text('pill-app', '运行中');
