@@ -98,6 +98,10 @@ class UndoEntry:
     staged: bool = False
     retry_after: str | None = None
     preimage_stat: StatSignature | None = None
+    postimage_stat: StatSignature | None = None
+    size_after: int | None = None
+    restoring: bool = False
+    _evicted: bool = False
 
     def matches_preimage(self, target: Path) -> bool:
         if not self.existed:
@@ -147,7 +151,10 @@ class UndoStore:
         self._max_file_bytes = max(65536, int(max_file_bytes))
         self._entries: deque[UndoEntry] = deque()
         self._total_bytes = 0
-        self._lock = threading.RLock()
+        # Lock order: always acquire _io_lock before _registry_lock; never acquire
+        # _io_lock while holding _registry_lock.
+        self._registry_lock = threading.Lock()
+        self._io_lock = threading.RLock()
 
     def snapshot_before_write(
         self,
@@ -236,7 +243,7 @@ class UndoStore:
     @contextmanager
     def serialized(self) -> Iterator[None]:
         """Serialize an individual write or a rollback with desktop restores."""
-        with self._lock:
+        with self._io_lock:
             yield
 
     @contextmanager
@@ -252,7 +259,7 @@ class UndoStore:
         preimage_stat: os.stat_result | None = None,
     ) -> Iterator[UndoEntry | None]:
         """Never expose an in-progress write to the undo UI or evict an existing record on failure."""
-        with self._lock:
+        with self._io_lock:
             entry = self.snapshot_before_write(
                 target,
                 tool=tool,
@@ -269,65 +276,128 @@ class UndoStore:
                 if entry is not None:
                     self.discard(entry)
                 raise
-            if entry is not None and not defer_publish:
-                self.publish([entry])
+            if entry is not None:
+                try:
+                    post_stat = os.lstat(target)
+                except OSError:
+                    post_stat = None
+                if (
+                    post_stat is not None
+                    and stat_mod.S_ISREG(post_stat.st_mode)
+                    and not stat_mod.S_ISLNK(post_stat.st_mode)
+                ):
+                    entry.postimage_stat = _stat_signature(post_stat)
+                    entry.size_after = post_stat.st_size
+                if not defer_publish:
+                    self.publish([entry])
 
     def publish(self, entries: Iterable[UndoEntry]) -> None:
-        with self._lock:
+        evicted_backups: list[str] = []
+        with self._registry_lock:
             for entry in entries:
                 if not entry.staged or entry.restored:
                     raise RuntimeError("撤销记录已结算")
                 entry.staged = False
                 self._entries.append(entry)
                 self._total_bytes += entry.size_bytes
-            self._evict_locked()
+            evicted_backups = self._evict_locked()
+        for backup_path in evicted_backups:
+            self._unlink_backup(backup_path)
 
     def discard(self, entry: UndoEntry) -> None:
         """Retire an unpublished snapshot, including those superseded by rollback."""
-        with self._lock:
+        backup_to_unlink: str | None = None
+        with self._registry_lock:
             if entry.staged:
                 entry.staged = False
-                self._unlink_backup(entry.backup_path)
+                backup_to_unlink = entry.backup_path
+        if backup_to_unlink:
+            self._unlink_backup(backup_to_unlink)
 
-    def _evict_locked(self) -> None:
+    def _evict_locked(self) -> list[str]:
+        evicted_backups: list[str] = []
         while len(self._entries) > self._max_entries or (
             self._total_bytes > self._max_total_bytes and len(self._entries) > 1
         ):
             oldest = self._entries.popleft()
             self._total_bytes = max(0, self._total_bytes - oldest.size_bytes)
-            self._unlink_backup(oldest.backup_path)
+            if oldest.restoring:
+                oldest._evicted = True
+            elif oldest.backup_path:
+                evicted_backups.append(oldest.backup_path)
+        return evicted_backups
 
     def list_entries(self, limit: int = 30) -> list[dict[str, Any]]:
         limit = max(1, min(int(limit), self._max_entries))
-        with self._lock:
+        with self._registry_lock:
             items = list(self._entries)[-limit:]
             return [item.public_view() for item in reversed(items)]
 
     def restore(self, entry_id: str, sandbox: Sandbox) -> dict[str, Any]:
-        with self._lock:
+        with self._registry_lock:
             entry = next((item for item in self._entries if item.id == entry_id), None)
             if entry is None:
                 raise KeyError("撤销记录不存在: " + entry_id)
             if entry.restored:
                 raise ValueError("该记录已撤销: " + entry_id)
+            if entry.restoring:
+                raise ValueError("该记录正在撤销中: " + entry_id)
             if entry.retry_after is not None and not any(
                 item.id == entry.retry_after and item.restored for item in self._entries
             ):
                 raise ValueError("须先恢复同一文件的较新记录: " + entry.retry_after)
-            return self._restore_locked(entry, sandbox)
+            entry.restoring = True
+
+        restored_ok = False
+        unlink_after: str | None = None
+        try:
+            with self._io_lock:
+                result = self._restore_locked(entry, sandbox)
+            restored_ok = True
+            return result
+        finally:
+            with self._registry_lock:
+                entry.restoring = False
+                if restored_ok:
+                    entry.restored = True
+                if entry._evicted:
+                    unlink_after = entry.backup_path
+            if unlink_after:
+                self._unlink_backup(unlink_after)
 
     def _restore_locked(self, entry: UndoEntry, sandbox: Sandbox) -> dict[str, Any]:
         entry_id = entry.id
         target = sandbox.check_write(entry.path)
 
+        def precheck_target() -> os.stat_result | None:
+            if entry.sha256_after is None:
+                return None
+            if target != Path(entry.path) or sandbox.check_write(entry.path) != target:
+                raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id)
+            try:
+                st = os.lstat(target)
+            except OSError as exc:
+                raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id) from exc
+            if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
+                raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id)
+            if entry.size_after is not None and st.st_size != entry.size_after:
+                raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id)
+            return st
+
         def verify_target() -> None:
-            if entry.sha256_after is not None and (
-                target != Path(entry.path) or sandbox.check_write(entry.path) != target
-                or not target.is_file() or target.is_symlink() or _file_sha256(target) != entry.sha256_after
+            st = precheck_target()
+            if st is None:
+                return
+            if (
+                entry.postimage_stat is not None
+                and _stat_signature(st) == entry.postimage_stat
+                and _is_mtime_safe(st.st_mtime_ns)
             ):
+                return
+            if _file_sha256(target) != entry.sha256_after:
                 raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id)
 
-        verify_target()
+        precheck_target()
         if entry.existed:
             if not entry.backup_path or not Path(entry.backup_path).exists():
                 raise FileNotFoundError("备份文件已失效: " + entry_id)
@@ -351,6 +421,5 @@ class UndoStore:
                 verify_target()
                 target.unlink()
             action = "deleted_created_file"
-        entry.restored = True
         logger.info("已撤销文件修改: %s (%s -> %s)", entry.id, entry.path, action)
         return {"id": entry.id, "path": str(target), "action": action}

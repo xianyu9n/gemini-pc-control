@@ -406,3 +406,267 @@ def test_snapshot_before_write_reads_source_at_most_once_and_preserves_metadata(
     assert abs(Path(mem_entry.backup_path).stat().st_mtime - target_stat.st_mtime) < 1.0
     undo.discard(mem_entry)
 
+
+def test_undo_restore_single_pass_verification_and_external_edit_rejection(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch,
+) -> None:
+    import hashlib
+    import os
+
+    import pytest
+
+    from src.mcp_server.tools_fs import _atomic_write_text
+    from src.security import undo as undo_mod
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    sandbox = Sandbox(settings, store)
+    undo = UndoStore(tmp_path / "undo")
+
+    target = ws / "tracked.txt"
+    before = b"before-content-0001\n"
+    after = b"after--content-0002\n"
+    after_sha = hashlib.sha256(after).hexdigest()
+
+    sha_calls = 0
+    real_file_sha256 = undo_mod._file_sha256
+
+    def counting_sha(path: Path) -> str:
+        nonlocal sha_calls
+        sha_calls += 1
+        return real_file_sha256(path)
+
+    monkeypatch.setattr(undo_mod, "_file_sha256", counting_sha)
+
+    # 1. Uncached/fresh timestamp: _file_sha256 is called at most once.
+    target.write_bytes(before)
+    with undo.staged_write(target, tool="write_file", sha256_after=after_sha) as entry_uncached:
+        _atomic_write_text(target, after)
+    assert entry_uncached is not None
+    assert entry_uncached.postimage_stat is not None
+    assert entry_uncached.size_after == len(after)
+
+    monkeypatch.setattr(undo_mod, "_is_mtime_safe", lambda _mtime, _now=None: False)
+    sha_calls = 0
+    res = undo.restore(entry_uncached.id, sandbox)
+    assert res["action"] == "restored"
+    assert target.read_bytes() == before
+    assert sha_calls == 1
+
+    # 2. Mtime-safe postimage_stat fast path: _file_sha256 is called zero times.
+    with undo.staged_write(target, tool="write_file", sha256_after=after_sha) as entry_safe:
+        _atomic_write_text(target, after)
+    assert entry_safe is not None
+    old_mtime = time.time() - 60.0
+    os.utime(target, (old_mtime, old_mtime))
+    entry_safe.postimage_stat = undo_mod._stat_signature(os.lstat(target))
+
+    monkeypatch.setattr(undo_mod, "_is_mtime_safe", undo_mod._is_mtime_safe)
+    monkeypatch.undo()
+    monkeypatch.setattr(undo_mod, "_file_sha256", counting_sha)
+    sha_calls = 0
+    res_safe = undo.restore(entry_safe.id, sandbox)
+    assert res_safe["action"] == "restored"
+    assert target.read_bytes() == before
+    assert sha_calls == 0
+
+    # 3. External size-changing edit before restore fails fast without copying backup or hashing.
+    with undo.staged_write(target, tool="write_file", sha256_after=after_sha) as entry_size_edit:
+        _atomic_write_text(target, after)
+    assert entry_size_edit is not None
+    target.write_bytes(b"externally resized content!!!")
+
+    copy_calls = 0
+    real_copy = undo_mod._copy_and_sha256
+
+    def counting_copy(src, dst):
+        nonlocal copy_calls
+        copy_calls += 1
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(undo_mod, "_copy_and_sha256", counting_copy)
+    sha_calls = 0
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(entry_size_edit.id, sandbox)
+    assert copy_calls == 0
+    assert sha_calls == 0
+    assert target.read_bytes() == b"externally resized content!!!"
+
+    # 4. External same-size edit before restore is rejected even when size_after matches.
+    monkeypatch.setattr(undo_mod, "_copy_and_sha256", real_copy)
+    target.write_bytes(before)
+    with undo.staged_write(target, tool="write_file", sha256_after=after_sha) as entry_same_size:
+        _atomic_write_text(target, after)
+    assert entry_same_size is not None
+    same_size_ext = b"EXTER--content-9999\n"
+    assert len(same_size_ext) == len(after)
+    target.write_bytes(same_size_ext)
+    sha_calls = 0
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(entry_same_size.id, sandbox)
+    assert sha_calls <= 1
+    assert target.read_bytes() == same_size_ext
+    assert not list(ws.glob(".undo-restore-*.tmp"))
+
+    # 5. External edit arriving during backup copy is rejected before os.replace().
+    target.write_bytes(before)
+    with undo.staged_write(target, tool="write_file", sha256_after=after_sha) as entry_during_copy:
+        _atomic_write_text(target, after)
+    assert entry_during_copy is not None
+    during_ext = b"MIDCP--content-7777\n"
+    assert len(during_ext) == len(after)
+
+    def mutating_copy(src, dst):
+        result = real_copy(src, dst)
+        target.write_bytes(during_ext)
+        return result
+
+    monkeypatch.setattr(undo_mod, "_copy_and_sha256", mutating_copy)
+    with pytest.raises(ValueError, match="变化"):
+        undo.restore(entry_during_copy.id, sandbox)
+    assert target.read_bytes() == during_ext
+    assert not list(ws.glob(".undo-restore-*.tmp"))
+
+
+def test_undo_list_entries_unblocked_during_slow_io_and_restoring_guard(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch,
+) -> None:
+    import hashlib
+    import threading
+
+    import pytest
+
+    from src.codemode.transaction import WriteJournal
+    from src.mcp_server.tools_fs import _atomic_write_text
+    from src.security import undo as undo_mod
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    sandbox = Sandbox(settings, store)
+    undo = UndoStore(tmp_path / "undo", max_entries=2)
+
+    # 1. Slow staged_write() does not block list_entries().
+    f1 = ws / "f1.txt"
+    f1.write_bytes(b"v0")
+    after_v1 = b"v1"
+    entered_write = threading.Event()
+    release_write = threading.Event()
+
+    def slow_staged_write() -> None:
+        with undo.staged_write(f1, tool="write_file", sha256_after=hashlib.sha256(after_v1).hexdigest()):
+            entered_write.set()
+            assert release_write.wait(timeout=5.0)
+            _atomic_write_text(f1, after_v1)
+
+    t_write = threading.Thread(target=slow_staged_write)
+    t_write.start()
+    try:
+        assert entered_write.wait(timeout=5.0)
+        t0 = time.perf_counter()
+        entries = undo.list_entries(30)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 5.0
+        assert entries == []
+    finally:
+        release_write.set()
+        t_write.join(timeout=5.0)
+
+    listed = undo.list_entries(30)
+    assert len(listed) == 1
+    entry_id = listed[0]["id"]
+    orig_backup = Path(undo._entries[0].backup_path or "")
+    assert orig_backup.exists()
+
+    # 2. Slow restore(): list_entries() < 5 ms, duplicate restore raises ValueError,
+    #    and eviction while restoring skips unlinking .bak until restore finishes.
+    entered_restore = threading.Event()
+    release_restore = threading.Event()
+    real_copy = undo_mod._copy_and_sha256
+    restore_result: dict[str, object] = {}
+    restore_error: list[BaseException] = []
+
+    def blocking_copy(src, dst):
+        if str(src) == str(orig_backup):
+            entered_restore.set()
+            assert release_restore.wait(timeout=5.0)
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(undo_mod, "_copy_and_sha256", blocking_copy)
+
+    def run_restore() -> None:
+        try:
+            restore_result.update(undo.restore(entry_id, sandbox))
+        except BaseException as exc:  # noqa: BLE001
+            restore_error.append(exc)
+
+    t_restore = threading.Thread(target=run_restore)
+    t_restore.start()
+    try:
+        assert entered_restore.wait(timeout=5.0)
+        t0 = time.perf_counter()
+        cur = undo.list_entries(30)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 5.0
+        assert any(item["id"] == entry_id for item in cur)
+
+        # Concurrent restore of same entry_id fails immediately with ValueError.
+        with pytest.raises(ValueError, match="正在撤销"):
+            undo.restore(entry_id, sandbox)
+
+        # Publishing 2 more entries evicts entry_id (max_entries=2), but its .bak stays intact.
+        for idx in range(2):
+            extra = ws / f"extra_{idx}.txt"
+            extra.write_text(f"e{idx}", encoding="utf-8")
+            snap = undo.snapshot_before_write(extra, tool="write_file", staged=True)
+            assert snap is not None
+            undo.publish([snap])
+        assert orig_backup.exists()
+    finally:
+        release_restore.set()
+        t_restore.join(timeout=5.0)
+
+    assert not restore_error
+    assert restore_result.get("action") == "restored"
+    assert f1.read_bytes() == b"v0"
+    # Once restore completes, the evicted backup is cleaned up.
+    assert not orig_backup.exists()
+
+    # 3. Slow WriteJournal.finish(rollback=True) does not block list_entries().
+    monkeypatch.setattr(undo_mod, "_copy_and_sha256", real_copy)
+    rb_file = ws / "rb.txt"
+    rb_file.write_text("before-rb", encoding="utf-8")
+    journal = WriteJournal(sandbox, undo, ws)
+    journal.write(rb_file, b"before-rb", "after-rb", "\n")
+
+    entered_rb = threading.Event()
+    release_rb = threading.Event()
+    real_journal_restore = WriteJournal._restore
+
+    def blocking_journal_restore(self, change):
+        entered_rb.set()
+        assert release_rb.wait(timeout=5.0)
+        return real_journal_restore(self, change)
+
+    monkeypatch.setattr(WriteJournal, "_restore", blocking_journal_restore)
+
+    rb_out: dict[str, object] = {}
+
+    def run_rollback() -> None:
+        rb_out.update(journal.finish(rollback=True))
+
+    t_rb = threading.Thread(target=run_rollback)
+    t_rb.start()
+    try:
+        assert entered_rb.wait(timeout=5.0)
+        t0 = time.perf_counter()
+        _ = undo.list_entries(30)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 5.0
+    finally:
+        release_rb.set()
+        t_rb.join(timeout=5.0)
+
+    assert rb_out.get("status") == "rolled_back"
+    assert rb_file.read_text(encoding="utf-8") == "before-rb"
+
+

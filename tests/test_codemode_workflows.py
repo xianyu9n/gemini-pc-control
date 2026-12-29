@@ -978,3 +978,89 @@ async def test_run_check_cleans_up_scratch_on_timeout_cancellation_and_attach_fa
     assert events.index("close_transport") < events.index("scratch.cleanup")
 
 
+def test_write_journal_rollback_single_pass_and_mtime_safe_fast_path(
+    tmp_path, settings, store, monkeypatch,
+) -> None:
+    import hashlib
+    import os
+    import time
+    from pathlib import Path
+
+    from src.codemode import transaction
+    from src.codemode.transaction import WriteJournal
+    from src.security import undo as undo_mod
+    from src.security.sandbox import Sandbox
+    from src.security.undo import UndoStore
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    sandbox = Sandbox(settings, store)
+    undo = UndoStore(tmp_path / "undo")
+
+    digest_calls = 0
+    real_file_digest = hashlib.file_digest
+
+    def counting_digest(*args, **kwargs):
+        nonlocal digest_calls
+        digest_calls += 1
+        return real_file_digest(*args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", counting_digest)
+
+    # 1. Uncached timestamps: at most 1 file_digest call per file (3 modified + 1 created = 4).
+    journal = WriteJournal(sandbox, undo, ws)
+    files = [ws / f"mod_{i}.txt" for i in range(3)]
+    for idx, path in enumerate(files):
+        before = f"orig-{idx}\n".encode("utf-8")
+        path.write_bytes(before)
+        journal.write(path, before, f"new-{idx}\n", "\n", preimage_stat=os.lstat(path))
+    created = ws / "created.txt"
+    journal.write(created, None, "brand-new\n", "\n")
+
+    monkeypatch.setattr(transaction, "_is_mtime_safe", lambda _mtime, _now=None: False)
+    digest_calls = 0
+    out = journal.finish(rollback=True)
+    assert out["status"] == "rolled_back"
+    assert digest_calls == 4
+    for idx, path in enumerate(files):
+        assert path.read_text(encoding="utf-8") == f"orig-{idx}\n"
+    assert not created.exists()
+
+    # 2. Mtime-safe timestamps: 0 file_digest calls across all files.
+    monkeypatch.setattr(transaction, "_is_mtime_safe", undo_mod._is_mtime_safe)
+    journal_safe = WriteJournal(sandbox, undo, ws)
+    for idx, path in enumerate(files):
+        before = f"orig-{idx}\n".encode("utf-8")
+        journal_safe.write(path, before, f"safe-{idx}\n", "\n", preimage_stat=os.lstat(path))
+    journal_safe.write(created, None, "safe-new\n", "\n")
+
+    old_mtime = time.time() - 60.0
+    for change in journal_safe._changes:
+        assert change.after_stat is not None
+        assert change.size_after == os.lstat(change.target).st_size
+        os.utime(change.target, (old_mtime, old_mtime))
+        change.after_stat = undo_mod._stat_signature(os.lstat(change.target))
+
+    digest_calls = 0
+    out_safe = journal_safe.finish(rollback=True)
+    assert out_safe["status"] == "rolled_back"
+    assert digest_calls == 0
+    for idx, path in enumerate(files):
+        assert path.read_text(encoding="utf-8") == f"orig-{idx}\n"
+    assert not created.exists()
+
+    # 3. External size-changing edit fails fast with 0 file_digest calls and reports rollback_incomplete.
+    journal_ext = WriteJournal(sandbox, undo, ws)
+    ext_target = ws / "ext.txt"
+    ext_target.write_bytes(b"before\n")
+    journal_ext.write(ext_target, b"before\n", "after\n", "\n", preimage_stat=os.lstat(ext_target))
+    ext_target.write_bytes(b"external-much-longer-content\n")
+
+    digest_calls = 0
+    out_ext = journal_ext.finish(rollback=True)
+    assert out_ext["status"] == "rollback_incomplete"
+    assert digest_calls == 0
+    assert ext_target.read_bytes() == b"external-much-longer-content\n"
+
+
+

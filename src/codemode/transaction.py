@@ -34,6 +34,8 @@ class _Change:
     after_hash: str
     undo: UndoEntry
     new_dirs: list[Path]
+    after_stat: StatSignature | None = None
+    size_after: int | None = None
 
 
 def _same_image(
@@ -41,6 +43,7 @@ def _same_image(
     expected: str | None,
     *,
     expected_stat: StatSignature | None = None,
+    expected_size: int | None = None,
 ) -> bool:
     if expected is None:
         return not os.path.lexists(target)
@@ -49,6 +52,8 @@ def _same_image(
     except OSError:
         return False
     if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
+        return False
+    if expected_size is not None and st.st_size != expected_size:
         return False
     if (
         expected_stat is not None
@@ -84,9 +89,26 @@ class WriteJournal:
         expected: str | None,
         *,
         expected_stat: StatSignature | None = None,
+        expected_size: int | None = None,
     ) -> None:
         checked = self._validate_path(target)
-        if not _same_image(checked, expected, expected_stat=expected_stat):
+        if not _same_image(
+            checked,
+            expected,
+            expected_stat=expected_stat,
+            expected_size=expected_size,
+        ):
+            raise RuntimeError("concurrent edit; refusing to overwrite")
+
+    def _precheck_target(self, target: Path, expected_size: int | None) -> None:
+        checked = self._validate_path(target)
+        try:
+            st = checked.lstat()
+        except OSError as exc:
+            raise RuntimeError("concurrent edit; refusing to overwrite") from exc
+        if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
+            raise RuntimeError("concurrent edit; refusing to overwrite")
+        if expected_size is not None and st.st_size != expected_size:
             raise RuntimeError("concurrent edit; refusing to overwrite")
 
     def write(
@@ -131,17 +153,33 @@ class WriteJournal:
                 newline=newline,
                 before_replace=lambda: self._validate(target, expected, expected_stat=entry.preimage_stat),
             )
-            self._changes.append(_Change(target, before, after_hash, entry, parents))
+        self._changes.append(
+            _Change(
+                target,
+                before,
+                after_hash,
+                entry,
+                parents,
+                after_stat=entry.postimage_stat,
+                size_after=entry.size_after,
+            )
+        )
         self._latest[target] = after_hash
         self._size += size
         return entry.id
 
     def _restore(self, change: _Change) -> None:
         target = change.target
-        self._validate(target, change.after_hash)
         if change.before is None:
+            self._validate(
+                target,
+                change.after_hash,
+                expected_stat=change.after_stat,
+                expected_size=change.size_after,
+            )
             target.unlink()
         else:
+            self._precheck_target(target, change.size_after)
             tmp = target.with_name(".cm-restore-" + secrets.token_hex(8) + ".tmp")
             with tmp.open("xb") as handle:
                 try:
@@ -151,7 +189,12 @@ class WriteJournal:
                     tmp.unlink(missing_ok=True)
                     raise
             try:
-                self._validate(target, change.after_hash)
+                self._validate(
+                    target,
+                    change.after_hash,
+                    expected_stat=change.after_stat,
+                    expected_size=change.size_after,
+                )
                 os.replace(tmp, target)
             finally:
                 tmp.unlink(missing_ok=True)
