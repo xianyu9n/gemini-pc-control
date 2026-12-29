@@ -646,6 +646,8 @@ class WorkspaceBridge:
         else:
             needle = pattern.lower()
 
+        has_line_break_query = not is_regex and ("\n" in needle or "\r" in needle)
+
         matches: list[dict[str, Any]] = []
         deadline = time.monotonic() + MAX_SEARCH_SECONDS
         scanned_files = 0
@@ -687,8 +689,10 @@ class WorkspaceBridge:
                         tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
                         scanned_bytes += len(tail)
                         raw = head + tail
+                        del tail
                     else:
                         raw = head
+                    del head
             except OSError:
                 return
             scanned_files += 1
@@ -696,15 +700,135 @@ class WorkspaceBridge:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 text = raw.decode("gbk", errors="ignore")
+            finally:
+                del raw
+            if not text:
+                return
+
+            has_bare_cr = "\r" in text and text.count("\r") != text.count("\r\n")
+
             if regex is None:
-                if needle not in text.lower():
+                if has_line_break_query:
+                    return
+                lower_text = text.lower()
+                pos = lower_text.find(needle)
+                if pos == -1:
+                    return
+                if len(lower_text) == len(text) and not has_bare_cr:
+                    text_len = len(text)
+                    line_no = 1
+                    scan_pos = 0
+                    next_deadline_line = _SEARCH_DEADLINE_LINE_STRIDE
+                    while pos != -1:
+                        line_no += text.count("\n", scan_pos, pos)
+                        if line_no >= next_deadline_line:
+                            if time.monotonic() >= deadline:
+                                return
+                            next_deadline_line = (
+                                (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                            ) * _SEARCH_DEADLINE_LINE_STRIDE
+                        nl_before = text.rfind("\n", scan_pos, pos)
+                        line_start = scan_pos if nl_before == -1 else nl_before + 1
+                        line_end = text.find("\n", pos)
+                        raw_end = (
+                            line_end - 1
+                            if line_end != -1 and line_end > line_start and text[line_end - 1] == "\r"
+                            else (text_len if line_end == -1 else line_end)
+                        )
+                        matches.append({
+                            "path": ws_rel,
+                            "line": line_no,
+                            "text": text[line_start:raw_end][:300],
+                        })
+                        if len(matches) >= max_results or line_end == -1:
+                            return
+                        scan_pos = line_end + 1
+                        line_no += 1
+                        pos = lower_text.find(needle, scan_pos)
                     return
             elif (
                 prefilter_regex is not None
                 and not (has_dollar_anchor and "\r" in text)
-                and prefilter_regex.search(text) is None
+                and not has_bare_cr
             ):
+                text_len = len(text)
+                line_no = 1
+                scan_pos = 0
+                skip_until = 0
+                next_deadline_line = _SEARCH_DEADLINE_LINE_STRIDE
+                for m in prefilter_regex.finditer(text):
+                    start = m.start()
+                    end = m.end()
+                    if start < skip_until:
+                        continue
+                    if start == text_len and end == text_len and text[-1] == "\n":
+                        return
+                    line_no += text.count("\n", scan_pos, start)
+                    if line_no >= next_deadline_line:
+                        if time.monotonic() >= deadline:
+                            return
+                        next_deadline_line = (
+                            (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                        ) * _SEARCH_DEADLINE_LINE_STRIDE
+                    nl_before = text.rfind("\n", scan_pos, start)
+                    line_start = scan_pos if nl_before == -1 else nl_before + 1
+                    line_end = text.find("\n", start)
+                    raw_end = (
+                        line_end - 1
+                        if line_end != -1 and line_end > line_start and text[line_end - 1] == "\r"
+                        else (text_len if line_end == -1 else line_end)
+                    )
+                    if end <= raw_end:
+                        matches.append({
+                            "path": ws_rel,
+                            "line": line_no,
+                            "text": text[line_start:raw_end][:300],
+                        })
+                        if len(matches) >= max_results or line_end == -1:
+                            return
+                        scan_pos = line_end + 1
+                        skip_until = scan_pos
+                        line_no += 1
+                    else:
+                        cur_start = line_start
+                        cur_end = line_end
+                        cur_line_no = line_no
+                        while True:
+                            if cur_line_no >= next_deadline_line:
+                                if time.monotonic() >= deadline:
+                                    return
+                                next_deadline_line = (
+                                    (cur_line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                                ) * _SEARCH_DEADLINE_LINE_STRIDE
+                            cur_raw_end = (
+                                cur_end - 1
+                                if cur_end != -1 and cur_end > cur_start and text[cur_end - 1] == "\r"
+                                else (text_len if cur_end == -1 else cur_end)
+                            )
+                            raw_line = text[cur_start:cur_raw_end]
+                            if regex.search(raw_line) is not None:
+                                matches.append({
+                                    "path": ws_rel,
+                                    "line": cur_line_no,
+                                    "text": raw_line[:300],
+                                })
+                                if len(matches) >= max_results:
+                                    return
+                                skip_until = text_len + 1 if cur_end == -1 else cur_end + 1
+                            if cur_end == -1 or cur_end + 1 > end:
+                                scan_pos = cur_start
+                                line_no = cur_line_no
+                                break
+                            next_start = cur_end + 1
+                            scan_pos = next_start
+                            line_no = cur_line_no + 1
+                            if next_start == end:
+                                break
+                            cur_start = next_start
+                            cur_line_no += 1
+                            cur_end = text.find("\n", cur_start)
                 return
+
             for idx, line in enumerate(text.splitlines(), start=1):
                 if (idx & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
                     return
