@@ -250,16 +250,87 @@ def canonical_payload_hash(tool: str, arguments: Mapping[str, Any]) -> str:
 
 
 _SENSITIVE_KEYS = ("password", "passwd", "secret", "token", "key", "pin", "authorization", "cookie", "credential")
+MAX_PREVIEW_ITEMS = 64
+
+
+def _redact_key_name(raw_name: str, limit: int) -> str:
+    clipped = len(raw_name) > limit
+    if not clipped:
+        return redact_inline(raw_name)
+    return redact_inline(raw_name[:limit], clipped=True)[:limit]
+
+
+def _redacted_fields_budgeted(
+    arguments: Mapping[str, Any],
+    limit: int,
+    depth: int,
+    *,
+    char_budget: int | None,
+    max_items: int,
+) -> tuple[dict[str, Any], bool]:
+    redacted: dict[str, Any] = {}
+    rendered_chars = 2  # "{}"
+    visited = 0
+    truncated = False
+    for key, value in arguments.items():
+        if visited >= max_items or (char_budget is not None and rendered_chars > char_budget):
+            truncated = True
+            break
+        name = str(key)
+        sensitive = any(token in name.lower() for token in _SENSITIVE_KEYS)
+        safe_key = _redact_key_name(name, limit) if limit > 0 else ""
+        if sensitive:
+            val_preview = HIDDEN
+        else:
+            item_limit = max(0, char_budget - rendered_chars) if char_budget is not None else limit
+            val_preview = _preview(value, item_limit, depth)
+        redacted[safe_key] = val_preview
+        rendered_chars += len(repr(safe_key)) + 2 + len(repr(val_preview)) + 2
+        visited += 1
+    return redacted, truncated
 
 
 def _preview(value: Any, limit: int, depth: int = 0) -> str:
     """Mask named fields before stringifying a container; bound recursive previews."""
     if depth > 8:
         return HIDDEN
+    max_items = max(1, min(MAX_PREVIEW_ITEMS, limit // 2)) if limit > 0 else 0
     if isinstance(value, Mapping):
-        value = _redacted_fields(value, limit, depth + 1)
-    elif isinstance(value, (list, tuple)):
-        value = [_preview(item, limit, depth + 1) for item in value]
+        total_items = len(value)
+        preview_map, truncated = _redacted_fields_budgeted(
+            value,
+            limit,
+            depth + 1,
+            char_budget=limit,
+            max_items=max_items,
+        )
+        text = str(preview_map)
+        if truncated:
+            preview = redact_inline(text[:limit], clipped=True)
+            return preview[:limit] + f"…(共 {total_items} 项)"
+        clipped = len(text) > limit
+        preview = redact_inline(text[:limit], clipped=clipped)
+        return preview[:limit] + (f"…({len(text)} 字符)" if clipped else "")
+    if isinstance(value, (list, tuple)):
+        total_items = len(value)
+        preview_items: list[str] = []
+        rendered_chars = 2  # "[]"
+        truncated = False
+        for item in value:
+            if len(preview_items) >= max_items or rendered_chars > limit:
+                truncated = True
+                break
+            item_limit = max(0, limit - rendered_chars)
+            rendered = _preview(item, item_limit, depth + 1)
+            preview_items.append(rendered)
+            rendered_chars += len(repr(rendered)) + 2
+        text = str(preview_items)
+        if truncated:
+            preview = redact_inline(text[:limit], clipped=True)
+            return preview[:limit] + f"…(共 {total_items} 项)"
+        clipped = len(text) > limit
+        preview = redact_inline(text[:limit], clipped=clipped)
+        return preview[:limit] + (f"…({len(text)} 字符)" if clipped else "")
     text = value if isinstance(value, str) else str(value)
     clipped = len(text) > limit
     # Never scan a multi-megabyte file just to display a short prefix.
@@ -268,11 +339,18 @@ def _preview(value: Any, limit: int, depth: int = 0) -> str:
 
 
 def _redacted_fields(arguments: Mapping[str, Any], limit: int, depth: int) -> dict[str, Any]:
-    redacted: dict[str, Any] = {}
-    for key, value in arguments.items():
-        name = str(key)
-        sensitive = any(token in name.lower() for token in _SENSITIVE_KEYS)
-        redacted[redact_inline(name)] = HIDDEN if sensitive else _preview(value, limit, depth)
+    max_items = MAX_PREVIEW_ITEMS if depth == 0 else (max(1, min(MAX_PREVIEW_ITEMS, limit // 2)) if limit > 0 else 0)
+    char_budget = None if depth == 0 else limit
+    redacted, truncated = _redacted_fields_budgeted(
+        arguments,
+        limit,
+        depth,
+        char_budget=char_budget,
+        max_items=max_items,
+    )
+    if truncated and depth == 0:
+        marker_key = "..." if "..." not in redacted else "__truncated__"
+        redacted[marker_key] = f"…(共 {len(arguments)} 项)"
     return redacted
 
 

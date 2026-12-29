@@ -88,3 +88,99 @@ def test_drive_root_separator_normalization(separator: str) -> None:
     assert _is_root_target(root + "*")
     assert not _is_root_target(root + "project")
     assert not _is_root_target(root + "project/file.txt")
+
+
+async def test_chunked_utf8_byte_len_ascii_cjk_and_peak_memory() -> None:
+    import tracemalloc
+
+    from src.security.action_summarizer import _utf8_byte_len, async_measure_write_content
+
+    samples = [
+        "",
+        "hello world\nline 2",
+        "a" * 100_000,
+        "中" * 50_000 + "\n" + "文" * 20_000,
+        "prefix-" + "\ud800" + "-中文-" + "\udfff" + ("😀" * 5_000),
+    ]
+    for sample in samples:
+        expected_bytes = len(sample.encode("utf-8", errors="ignore"))
+        expected_lines = sample.count("\n") + (1 if sample else 0)
+        assert _utf8_byte_len(sample) == expected_bytes
+        assert await async_measure_write_content(sample) == (expected_lines, expected_bytes)
+
+    cjk_10mb = "中" * (10 * 1024 * 1024 // 3)
+    tracemalloc.start()
+    try:
+        summary = summarize_action("write_file", {"path": "sample.txt", "content": cjk_10mb}, target_exists=False)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 256 * 1024, f"Expected peak allocation < 256 KiB, got {peak_bytes / 1024:.1f} KiB"
+    assert "10.0 MB" in summary.summary
+
+
+def test_redact_arguments_early_exit_on_large_containers_without_leaking_secrets() -> None:
+    from collections.abc import Iterator, Mapping
+
+    class CountingMapping(Mapping[str, object]):
+        def __init__(self, data: dict[str, object]) -> None:
+            self._data = data
+            self.iter_count = 0
+
+        def __getitem__(self, key: str) -> object:
+            return self._data[key]
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def __iter__(self) -> Iterator[str]:
+            for key in self._data:
+                self.iter_count += 1
+                yield key
+
+    class CountingList(list[object]):
+        def __init__(self, items: list[object]) -> None:
+            super().__init__(items)
+            self.iter_count = 0
+
+        def __iter__(self) -> Iterator[object]:
+            for item in super().__iter__():
+                self.iter_count += 1
+                yield item
+
+    # 1. 10,000-element list exits early and masks visited secrets + boundary cuts
+    raw_list: list[object] = [
+        f"Bearer {_MARK}",
+        {"password": _MARK, "url": f"https://{_MARK}:pass@host.invalid/p"},
+        f"token={_MARK}" + ("x" * 500),
+    ] + [f"item_{i}" for i in range(9997)]
+    counting_list = CountingList(raw_list)
+    args_list = {"items": counting_list}
+    digest_before = canonical_payload_hash("bulk_list", {"items": raw_list})
+    redacted_list = redact_arguments(args_list)
+    assert counting_list.iter_count < 200, f"Expected early exit, iterated {counting_list.iter_count} items"
+    assert _MARK not in str(redacted_list)
+    assert HIDDEN in str(redacted_list)
+    assert "共 10000 项" in redacted_list["items"]
+    assert canonical_payload_hash("bulk_list", {"items": raw_list}) == digest_before
+
+    # 2. 10,000-key nested mapping exits early and masks visited secrets
+    nested_data: dict[str, object] = {"api_key": _MARK, "header": f"Authorization: Bearer {_MARK}"}
+    nested_data.update({f"k{i}": f"v{i}" for i in range(9998)})
+    counting_nested = CountingMapping(nested_data)
+    redacted_nested = redact_arguments({"payload": counting_nested})
+    assert counting_nested.iter_count < 200, f"Expected early exit, iterated {counting_nested.iter_count} keys"
+    assert _MARK not in str(redacted_nested)
+    assert HIDDEN in str(redacted_nested)
+    assert "共 10000 项" in redacted_nested["payload"]
+
+    # 3. 10,000-key top-level mapping exits early and masks visited secrets
+    top_data: dict[str, object] = {"secret_token": _MARK, "cmd": f"--passwd={_MARK}"}
+    top_data.update({f"arg_{i}": f"val_{i}" for i in range(9998)})
+    counting_top = CountingMapping(top_data)
+    redacted_top = redact_arguments(counting_top)
+    assert counting_top.iter_count < 200, f"Expected early exit, iterated {counting_top.iter_count} top-level keys"
+    assert redacted_top["secret_token"] == HIDDEN
+    assert _MARK not in str(redacted_top)
+    assert "共 10000 项" in str(redacted_top)
+

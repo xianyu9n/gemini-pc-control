@@ -21,7 +21,16 @@ from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import Settings, StateStore
-from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
+from .action_summarizer import (
+    _UTF8_CHUNK_CHARS,
+    ActionSummary,
+    ResolvedWorkspace,
+    _sanitize_snippet,
+    _summary_target_path,
+    async_measure_write_content,
+    resolve_workspaces,
+    summarize_action,
+)
 from .approval import ApprovalQueue, redact_arguments
 from .audit import AuditLog, async_build_io_metrics, build_io_metrics
 from .decision import Reviewer, ReviewRequest, local_mock, review
@@ -50,6 +59,9 @@ class ToolGuard:
         self.audit = audit
         self.approvals = approvals
         self._reviewer = reviewer
+        self._workspace_cache_key: tuple[str, ...] | None = None
+        self._resolved_workspaces: tuple[ResolvedWorkspace, ...] = ()
+        self._sorted_workspaces: tuple[tuple[str, str], ...] = ()
 
     async def run(
         self,
@@ -65,12 +77,89 @@ class ToolGuard:
         client_id, subject = _current_client()
         snapshot = self.state.snapshot()
         workspaces: Sequence[str] = snapshot.get("workspaces") or ()
-        summary = summarize_action(tool, arguments, workspaces=workspaces)
+        ws_key = tuple(str(w) for w in workspaces)
+        ws_cache_hit = ws_key == self._workspace_cache_key
+        resolved_workspaces = self._resolved_workspaces if ws_cache_hit else ()
+        sorted_workspaces = self._sorted_workspaces if ws_cache_hit else ()
+        resolved_paths: dict[str, Path | None] = {}
+
+        need_ws_resolve = not ws_cache_hit and bool(ws_key)
+        target_text = _summary_target_path(tool, arguments)
+        need_exists = tool == "write_file" and target_text is not None
+        content_stats: tuple[int, int] | None = None
+        if tool == "write_file":
+            raw_content = arguments.get("content")
+            if isinstance(raw_content, str) and len(raw_content) > _UTF8_CHUNK_CHARS:
+                content_stats = await async_measure_write_content(raw_content)
+
+        if need_ws_resolve or target_text is not None:
+            def _prepare_io() -> tuple[
+                tuple[ResolvedWorkspace, ...],
+                tuple[tuple[str, str], ...],
+                bool | None,
+            ]:
+                if need_ws_resolve:
+                    r_ws = resolve_workspaces(ws_key)
+                    s_ws = tuple(
+                        sorted(
+                            ((norm_ws, str(ws_path)) for norm_ws, ws_path in r_ws),
+                            key=lambda item: len(item[0]),
+                            reverse=True,
+                        )
+                    )
+                else:
+                    r_ws = resolved_workspaces
+                    s_ws = sorted_workspaces
+                t_exists: bool | None = None
+                if target_text is not None:
+                    expanded = os.path.expanduser(target_text)
+                    try:
+                        resolved_paths[target_text] = Path(os.path.realpath(expanded))
+                    except OSError:
+                        resolved_paths[target_text] = None
+                    if need_exists:
+                        try:
+                            t_exists = os.path.exists(expanded)
+                        except OSError:
+                            t_exists = False
+                elif tool == "write_file":
+                    t_exists = False
+                return r_ws, s_ws, t_exists
+
+            resolved_workspaces, sorted_workspaces, target_exists = await asyncio.to_thread(_prepare_io)
+            if not ws_cache_hit:
+                self._workspace_cache_key = ws_key
+                self._resolved_workspaces = resolved_workspaces
+                self._sorted_workspaces = sorted_workspaces
+            summary = summarize_action(
+                tool,
+                arguments,
+                workspaces=workspaces,
+                resolved_workspaces=resolved_workspaces,
+                resolved_paths=resolved_paths,
+                target_exists=target_exists,
+                content_stats=content_stats,
+            )
+        else:
+            if not ws_cache_hit:
+                self._workspace_cache_key = ws_key
+                self._resolved_workspaces = ()
+                self._sorted_workspaces = ()
+            summary = summarize_action(
+                tool,
+                arguments,
+                workspaces=workspaces,
+                resolved_workspaces=resolved_workspaces,
+                resolved_paths=resolved_paths,
+                target_exists=False if tool == "write_file" else None,
+                content_stats=content_stats,
+            )
 
         if snapshot["emergency_stop"]:
             await self._audit_failure(
                 tool, arguments, "Emergency stop is active", client_id, subject, started,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise ToolError("Emergency stop is active")
 
@@ -79,6 +168,7 @@ class ToolGuard:
             await self._audit_failure(
                 tool, arguments, message, client_id, subject, started,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise ToolError(message)
 
@@ -91,6 +181,7 @@ class ToolGuard:
                 await self._audit_failure(
                     tool, arguments, str(exc), client_id, subject, started,
                     summary=summary, workspaces=workspaces,
+                    sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
                 )
                 raise ToolError(str(exc)) from exc
 
@@ -133,6 +224,7 @@ class ToolGuard:
                 await self._audit_failure(
                     tool, arguments, message, client_id, subject, started, "offline_review_deny",
                     summary=summary, workspaces=workspaces,
+                    sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
                 )
                 raise ToolError(message)
 
@@ -174,18 +266,21 @@ class ToolGuard:
             await self._audit_failure(
                 tool, arguments, str(exc), client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise
         except SecurityError as exc:
             await self._audit_failure(
                 tool, arguments, str(exc), client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise ToolError(str(exc)) from exc
         except asyncio.CancelledError:
             self._audit_failure_sync(
                 tool, arguments, "cancelled", client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise
         except Exception as exc:
@@ -194,10 +289,17 @@ class ToolGuard:
             await self._audit_failure(
                 tool, arguments, message, client_id, subject, started, approval_reason,
                 summary=summary, workspaces=workspaces,
+                sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
             )
             raise ToolError(message) from exc
 
-        detail = await _build_tool_call_detail(arguments, value, workspaces)
+        detail = await _build_tool_call_detail(
+            arguments,
+            value,
+            workspaces,
+            sorted_workspaces=sorted_workspaces,
+            resolved_paths=resolved_paths,
+        )
         if approval_reason == "auto_guarded" and risk_reason.startswith("已匹配有效截屏租约 "):
             detail["lease_id"] = risk_reason.split()[-1]
         self.audit.tool_call(
@@ -319,16 +421,23 @@ class ToolGuard:
         *,
         summary: ActionSummary | None = None,
         workspaces: Sequence[str] = (),
+        workspace: str | None = None,
+        workspace_resolved: bool = False,
+        sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+        resolved_paths: dict[str, Path | None] | None = None,
     ) -> None:
-        workspace = _match_workspace(
-            workspaces,
-            (
-                arguments.get("cwd"),
-                arguments.get("workspace_root"),
-                arguments.get("path"),
-                arguments.get("dest_path"),
-            ),
-        )
+        if not workspace_resolved:
+            workspace = _match_workspace(
+                workspaces,
+                (
+                    arguments.get("cwd"),
+                    arguments.get("workspace_root"),
+                    arguments.get("path"),
+                    arguments.get("dest_path"),
+                ),
+                sorted_workspaces=sorted_workspaces,
+                resolved_paths=resolved_paths,
+            )
         if workspace is not None:
             detail["workspace"] = workspace
         self.audit.tool_call(
@@ -357,11 +466,14 @@ class ToolGuard:
         *,
         summary: ActionSummary | None = None,
         workspaces: Sequence[str] = (),
+        sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+        resolved_paths: dict[str, Path | None] | None = None,
     ) -> None:
         detail: dict[str, Any] = build_io_metrics(arguments, error)
         self._record_failure(
             tool, arguments, error, client_id, subject, started, approval, detail,
             summary=summary, workspaces=workspaces,
+            sorted_workspaces=sorted_workspaces, resolved_paths=resolved_paths,
         )
 
     async def _audit_failure(
@@ -376,11 +488,25 @@ class ToolGuard:
         *,
         summary: ActionSummary | None = None,
         workspaces: Sequence[str] = (),
+        sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+        resolved_paths: dict[str, Path | None] | None = None,
     ) -> None:
         detail: dict[str, Any] = await async_build_io_metrics(arguments, error)
+        candidates = (
+            arguments.get("cwd"),
+            arguments.get("workspace_root"),
+            arguments.get("path"),
+            arguments.get("dest_path"),
+        )
+        workspace = await _async_match_workspace(
+            workspaces,
+            candidates,
+            sorted_workspaces=sorted_workspaces,
+            resolved_paths=resolved_paths,
+        )
         self._record_failure(
             tool, arguments, error, client_id, subject, started, approval, detail,
-            summary=summary, workspaces=workspaces,
+            summary=summary, workspaces=workspaces, workspace=workspace, workspace_resolved=True,
         )
 
 
@@ -405,22 +531,40 @@ def _extract_error_preview(
     return sanitized
 
 
-def _match_workspace(workspaces: Sequence[str], candidates: Sequence[Any]) -> str | None:
+def _has_uncached_candidate(
+    candidates: Sequence[Any],
+    resolved_paths: dict[str, Path | None] | None,
+) -> bool:
+    for raw_candidate in candidates:
+        if not isinstance(raw_candidate, str):
+            continue
+        text = raw_candidate.strip()
+        if not text:
+            continue
+        if resolved_paths is None or text not in resolved_paths:
+            return True
+    return False
+
+
+def _match_workspace(
+    workspaces: Sequence[str],
+    candidates: Sequence[Any],
+    *,
+    sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+    resolved_paths: dict[str, Path | None] | None = None,
+) -> str | None:
     """Resolve the most specific whitelisted workspace covering any candidate path."""
-    normalized_workspaces: list[tuple[str, str]] = []
-    for ws in workspaces:
-        ws_clean = str(ws or "").strip()
-        if not ws_clean:
-            continue
-        try:
-            ws_resolved = Path(os.path.realpath(os.path.expanduser(ws_clean)))
-        except OSError:
-            continue
-        norm_ws = os.path.normcase(str(ws_resolved)).rstrip("\\/")
-        normalized_workspaces.append((norm_ws, str(ws_resolved)))
+    if sorted_workspaces is not None:
+        normalized_workspaces: Sequence[tuple[str, str]] = sorted_workspaces
+    else:
+        entries = [
+            (norm_ws, str(ws_resolved))
+            for norm_ws, ws_resolved in resolve_workspaces(workspaces)
+        ]
+        entries.sort(key=lambda item: len(item[0]), reverse=True)
+        normalized_workspaces = entries
     if not normalized_workspaces:
         return None
-    normalized_workspaces.sort(key=lambda item: len(item[0]), reverse=True)
 
     for raw_candidate in candidates:
         if not isinstance(raw_candidate, str):
@@ -428,10 +572,19 @@ def _match_workspace(workspaces: Sequence[str], candidates: Sequence[Any]) -> st
         text = raw_candidate.strip()
         if not text:
             continue
-        try:
-            resolved = Path(os.path.realpath(os.path.expanduser(text)))
-        except OSError:
-            continue
+        if resolved_paths is not None and text in resolved_paths:
+            resolved = resolved_paths[text]
+            if resolved is None:
+                continue
+        else:
+            try:
+                resolved = Path(os.path.realpath(os.path.expanduser(text)))
+            except OSError:
+                if resolved_paths is not None:
+                    resolved_paths[text] = None
+                continue
+            if resolved_paths is not None:
+                resolved_paths[text] = resolved
         norm_target = os.path.normcase(str(resolved)).rstrip("\\/")
         for norm_ws, ws_str in normalized_workspaces:
             if norm_target == norm_ws or norm_target.startswith(norm_ws + os.sep):
@@ -439,10 +592,38 @@ def _match_workspace(workspaces: Sequence[str], candidates: Sequence[Any]) -> st
     return None
 
 
+async def _async_match_workspace(
+    workspaces: Sequence[str],
+    candidates: Sequence[Any],
+    *,
+    sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+    resolved_paths: dict[str, Path | None] | None = None,
+) -> str | None:
+    if sorted_workspaces is not None and not sorted_workspaces:
+        return None
+    if sorted_workspaces is None or _has_uncached_candidate(candidates, resolved_paths):
+        return await asyncio.to_thread(
+            _match_workspace,
+            workspaces,
+            candidates,
+            sorted_workspaces=sorted_workspaces,
+            resolved_paths=resolved_paths,
+        )
+    return _match_workspace(
+        workspaces,
+        candidates,
+        sorted_workspaces=sorted_workspaces,
+        resolved_paths=resolved_paths,
+    )
+
+
 async def _build_tool_call_detail(
     arguments: Mapping[str, Any],
     value: Any,
     workspaces: Sequence[str],
+    *,
+    sorted_workspaces: Sequence[tuple[str, str]] | None = None,
+    resolved_paths: dict[str, Path | None] | None = None,
 ) -> dict[str, Any]:
     """Build structured observability detail for successful tool_call audit entries."""
     detail: dict[str, Any] = await async_build_io_metrics(arguments, value)
@@ -472,7 +653,12 @@ async def _build_tool_call_detail(
             arguments.get("dest_path"),
         )
     )
-    workspace = _match_workspace(workspaces, candidates)
+    workspace = await _async_match_workspace(
+        workspaces,
+        candidates,
+        sorted_workspaces=sorted_workspaces,
+        resolved_paths=resolved_paths,
+    )
     if workspace is not None:
         detail["workspace"] = workspace
 

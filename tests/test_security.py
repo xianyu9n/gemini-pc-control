@@ -3108,3 +3108,83 @@ async def test_shell_tools_require_pin_for_hardened_pwsh_vectors(
     assert payload["risk_level"] == "critical", (tool_name, label, payload)
     assert payload["requires_pin"] is True, (tool_name, label, payload)
 
+
+async def test_tool_guard_caches_workspace_realpaths_and_invalidates_on_patch(
+    settings: Settings,
+    store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog
+    from src.security.gate import ToolGuard
+
+    workspaces = []
+    for i in range(25):
+        ws_dir = tmp_path / f"ws_{i}"
+        ws_dir.mkdir()
+        workspaces.append(str(ws_dir))
+    store.patch({"workspaces": workspaces})
+
+    target = Path(workspaces[0]) / "demo.py"
+    target.write_text("print('ok')\n", encoding="utf-8")
+
+    audit = AuditLog(tmp_path / "audit_ws_cache.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+
+    orig_realpath = os.path.realpath
+    main_tid = threading.get_ident()
+    realpath_calls: list[bool] = []
+
+    def _counting_realpath(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> str:
+        realpath_calls.append(threading.get_ident() == main_tid)
+        return orig_realpath(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os.path, "realpath", _counting_realpath)
+
+    async def _noop() -> dict[str, object]:
+        return {"ok": True}
+
+    try:
+        # Cold call resolves all 25 workspaces once + 1 target path, all off the event loop.
+        await guard.run("read_file", {"path": str(target)}, "read_only", _noop)
+        assert len(realpath_calls) == 26
+        assert not any(realpath_calls), "Expected no synchronous os.path.realpath calls on the event loop"
+        assert audit.tail(1)[-1]["detail"]["workspace"] == str(Path(orig_realpath(workspaces[0])))
+
+        # Warm read_file and write_file calls resolve only the single target path (<= 1 realpath call each).
+        realpath_calls.clear()
+        await guard.run("read_file", {"path": str(target)}, "read_only", _noop)
+        assert len(realpath_calls) <= 1
+        assert not any(realpath_calls)
+
+        realpath_calls.clear()
+        await guard.run("write_file", {"path": str(target), "content": "x = 1\n"}, "reversible_write", _noop)
+        assert len(realpath_calls) <= 1
+        assert not any(realpath_calls)
+
+        # Updating workspaces via StateStore.patch invalidates the cache.
+        extra_ws = tmp_path / "ws_new"
+        extra_ws.mkdir()
+        extra_file = extra_ws / "added.py"
+        extra_file.write_text("y = 2\n", encoding="utf-8")
+        store.patch({"workspaces": [str(extra_ws)]})
+
+        realpath_calls.clear()
+        await guard.run("read_file", {"path": str(extra_file)}, "read_only", _noop)
+        assert len(realpath_calls) == 2  # 1 new workspace + 1 target path
+        assert not any(realpath_calls)
+        assert audit.tail(1)[-1]["detail"]["workspace"] == str(Path(orig_realpath(str(extra_ws))))
+
+        # Subsequent call against the updated workspace is cached again (<= 1 realpath call).
+        realpath_calls.clear()
+        await guard.run("read_file", {"path": str(extra_file)}, "read_only", _noop)
+        assert len(realpath_calls) <= 1
+        assert not any(realpath_calls)
+    finally:
+        audit.close()
+
+

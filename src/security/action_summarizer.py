@@ -7,6 +7,7 @@ inline secrets so neither chat proposals nor ``audit.jsonl`` leak credentials.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import shlex
@@ -19,6 +20,9 @@ from .command_classifier import _strip_exe
 from .redaction import redact_inline
 
 MAX_SUMMARY_SNIPPET = 120
+_UTF8_CHUNK_CHARS = 16384
+
+ResolvedWorkspace = tuple[str, Path]
 
 _SHELL_TOOLS = frozenset({"run_bash", "run_powershell", "run_command", "start_background_task"})
 _CD_CMDS = frozenset({"cd", "set-location", "sl", "chdir", "pushd"})
@@ -105,6 +109,46 @@ def _display_host(url: str) -> str:
         return ""
 
 
+def _utf8_byte_len(text: str) -> int:
+    """Count UTF-8 byte length with errors='ignore' without copying large strings."""
+    if text.isascii():
+        return len(text)
+    n = len(text)
+    if n <= _UTF8_CHUNK_CHARS:
+        return len(text.encode("utf-8", errors="ignore"))
+    total = 0
+    for idx in range(0, n, _UTF8_CHUNK_CHARS):
+        total += len(text[idx : idx + _UTF8_CHUNK_CHARS].encode("utf-8", errors="ignore"))
+    return total
+
+
+async def async_measure_write_content(text: str) -> tuple[int, int]:
+    """Cooperatively count (lines, utf8_bytes) for large write_file payloads without stalling the event loop."""
+    if not text:
+        return 0, 0
+    n = len(text)
+    if text.isascii():
+        ascii_chunk = _UTF8_CHUNK_CHARS * 4
+        if n <= ascii_chunk:
+            return text.count("\n") + 1, n
+        newlines = 0
+        for idx in range(0, n, ascii_chunk):
+            newlines += text.count("\n", idx, idx + ascii_chunk)
+            await asyncio.sleep(0)
+        return newlines + 1, n
+    if n <= _UTF8_CHUNK_CHARS:
+        return text.count("\n") + 1, len(text.encode("utf-8", errors="ignore"))
+    newlines = 0
+    total_bytes = 0
+    for step, idx in enumerate(range(0, n, _UTF8_CHUNK_CHARS)):
+        chunk = text[idx : idx + _UTF8_CHUNK_CHARS]
+        newlines += chunk.count("\n")
+        total_bytes += len(chunk.encode("utf-8", errors="ignore"))
+        if (step & 3) == 3:
+            await asyncio.sleep(0)
+    return newlines + 1, total_bytes
+
+
 def _format_bytes(size: int) -> str:
     if size < 1024:
         return f"{size} B"
@@ -113,15 +157,9 @@ def _format_bytes(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
-def _display_path(raw_path: Any, workspaces: Sequence[str] = ()) -> str:
-    text = str(raw_path or "").strip()
-    if not text:
-        return "<未指定路径>"
-    try:
-        resolved = Path(os.path.realpath(os.path.expanduser(text)))
-    except OSError:
-        return text
-    norm_target = os.path.normcase(str(resolved))
+def resolve_workspaces(workspaces: Sequence[str]) -> tuple[ResolvedWorkspace, ...]:
+    """Resolve and normalize configured workspaces in their original order."""
+    resolved_list: list[ResolvedWorkspace] = []
     for ws in workspaces:
         ws_clean = str(ws or "").strip()
         if not ws_clean:
@@ -131,12 +169,66 @@ def _display_path(raw_path: Any, workspaces: Sequence[str] = ()) -> str:
         except OSError:
             continue
         norm_ws = os.path.normcase(str(ws_resolved)).rstrip("\\/")
+        resolved_list.append((norm_ws, ws_resolved))
+    return tuple(resolved_list)
+
+
+def _display_path(
+    raw_path: Any,
+    workspaces: Sequence[str] = (),
+    *,
+    resolved_workspaces: Sequence[ResolvedWorkspace] | None = None,
+    resolved_paths: dict[str, Path | None] | None = None,
+) -> str:
+    text = str(raw_path or "").strip()
+    if not text:
+        return "<未指定路径>"
+    if resolved_paths is not None and text in resolved_paths:
+        resolved = resolved_paths[text]
+        if resolved is None:
+            return text
+    else:
+        try:
+            resolved = Path(os.path.realpath(os.path.expanduser(text)))
+        except OSError:
+            if resolved_paths is not None:
+                resolved_paths[text] = None
+            return text
+        if resolved_paths is not None:
+            resolved_paths[text] = resolved
+    norm_target = os.path.normcase(str(resolved))
+    ws_entries = resolved_workspaces if resolved_workspaces is not None else resolve_workspaces(workspaces)
+    for norm_ws, ws_resolved in ws_entries:
         if norm_target == norm_ws:
             return ws_resolved.name or str(ws_resolved)
         if norm_target.startswith(norm_ws + os.sep):
             rel = resolved.relative_to(ws_resolved).as_posix()
             return rel or ws_resolved.name
     return resolved.as_posix()
+
+
+def _summary_target_path(tool: str, arguments: Mapping[str, Any]) -> str | None:
+    """Return the stripped candidate path inspected by summarize_action, if any."""
+    raw: Any = None
+    if tool in {
+        "write_file",
+        "edit_file",
+        "write_binary_file",
+        "read_file",
+        "read_binary_file",
+        "list_directory",
+        "search_files",
+    }:
+        raw = arguments.get("path")
+    elif tool == "download_url_to_workspace":
+        raw = arguments.get("dest_path")
+    elif tool == "run_linux_sandbox":
+        raw = arguments.get("workspace_root")
+    elif tool in {"run_readonly_workspace_script", "run_workspace_script"}:
+        if not str(arguments.get("intent_summary") or "").strip():
+            raw = arguments.get("workspace_root")
+    text = str(raw or "").strip()
+    return text or None
 
 
 def _split_compound_commands(command: str, *, is_pwsh: bool = False) -> list[str]:
@@ -382,6 +474,10 @@ def summarize_action(
     arguments: Mapping[str, Any],
     *,
     workspaces: Sequence[str] = (),
+    resolved_workspaces: Sequence[ResolvedWorkspace] | None = None,
+    resolved_paths: dict[str, Path | None] | None = None,
+    target_exists: bool | None = None,
+    content_stats: tuple[int, int] | None = None,
 ) -> ActionSummary:
     """Produce a concise ``(category, summary)`` pair for any MCP tool call."""
     if tool in _SHELL_TOOLS:
@@ -389,21 +485,38 @@ def summarize_action(
 
     if tool == "write_file":
         raw_path = arguments.get("path")
-        display = _display_path(raw_path, workspaces)
-        content = str(arguments.get("content") or "")
-        lines = content.count("\n") + (1 if content else 0)
-        size_str = _format_bytes(len(content.encode("utf-8", errors="ignore")))
-        existed = False
-        if raw_path:
-            try:
-                existed = os.path.exists(os.path.expanduser(str(raw_path).strip()))
-            except OSError:
-                existed = False
+        display = _display_path(
+            raw_path,
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
+        if content_stats is not None:
+            lines, byte_len = content_stats
+        else:
+            content = str(arguments.get("content") or "")
+            lines = content.count("\n") + (1 if content else 0)
+            byte_len = _utf8_byte_len(content)
+        size_str = _format_bytes(byte_len)
+        if target_exists is not None:
+            existed = bool(target_exists)
+        else:
+            existed = False
+            if raw_path:
+                try:
+                    existed = os.path.exists(os.path.expanduser(str(raw_path).strip()))
+                except OSError:
+                    existed = False
         verb = "覆写" if existed else "新建"
         return ActionSummary("文件写入", f"[文件写入] {verb} {display}（{lines} 行 / {size_str}）")
 
     if tool == "edit_file":
-        display = _display_path(arguments.get("path"), workspaces)
+        display = _display_path(
+            arguments.get("path"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         old_text = str(arguments.get("old_text") or "")
         new_text = str(arguments.get("new_text") or "")
         old_lines = old_text.count("\n") + (1 if old_text else 0)
@@ -412,7 +525,12 @@ def summarize_action(
 
     if tool == "write_binary_file":
         raw_path = arguments.get("path")
-        display = _display_path(raw_path, workspaces)
+        display = _display_path(
+            raw_path,
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         append = bool(arguments.get("append", False))
         b64 = str(arguments.get("base64_data") or "")
         est_bytes = (len(b64.strip()) * 3) // 4
@@ -422,7 +540,12 @@ def summarize_action(
     if tool == "download_url_to_workspace":
         url = str(arguments.get("url") or "").strip()
         host = _display_host(url) or "<未知域名>"
-        display = _display_path(arguments.get("dest_path"), workspaces)
+        display = _display_path(
+            arguments.get("dest_path"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         return ActionSummary("下载文件", f"[下载文件] 从 {host} 下载到 {display}")
 
     if tool == "stop_background_task":
@@ -438,14 +561,24 @@ def summarize_action(
         intent = _sanitize_snippet(str(arguments.get("intent_summary") or "").strip(), max_len=MAX_SUMMARY_SNIPPET)
         if intent:
             return ActionSummary("code_mode_read", intent)
-        display = _display_path(arguments.get("workspace_root"), workspaces)
+        display = _display_path(
+            arguments.get("workspace_root"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         return ActionSummary("code_mode_read", f"[Code Mode] 只读分析 {display}")
 
     if tool == "run_linux_sandbox":
         cmd = _sanitize_snippet(str(arguments.get("command") or "").strip(), max_len=MAX_SUMMARY_SNIPPET)
         ws = arguments.get("workspace_root")
         if ws:
-            display = _display_path(ws, workspaces)
+            display = _display_path(
+                ws,
+                workspaces,
+                resolved_workspaces=resolved_workspaces,
+                resolved_paths=resolved_paths,
+            )
             return ActionSummary("linux_sandbox_read", f"[Linux 沙箱] 只读挂载 {display} 执行: {cmd}")
         return ActionSummary("linux_sandbox_read", f"[Linux 沙箱] 离线执行: {cmd}")
 
@@ -456,16 +589,31 @@ def summarize_action(
         intent = _sanitize_snippet(str(arguments.get("intent_summary") or "").strip(), max_len=MAX_SUMMARY_SNIPPET)
         if intent:
             return ActionSummary(category, intent)
-        display = _display_path(arguments.get("workspace_root"), workspaces)
+        display = _display_path(
+            arguments.get("workspace_root"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         mode_label = "只读分析" if category == "code_mode_read" else "工作区写入"
         return ActionSummary(category, f"[Code Mode] {mode_label} {display}")
 
     if tool in {"read_file", "read_binary_file"}:
-        display = _display_path(arguments.get("path"), workspaces)
+        display = _display_path(
+            arguments.get("path"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         return ActionSummary("文件读取", f"[文件读取] 读取 {display}")
 
     if tool in {"list_directory", "search_files"}:
-        display = _display_path(arguments.get("path"), workspaces)
+        display = _display_path(
+            arguments.get("path"),
+            workspaces,
+            resolved_workspaces=resolved_workspaces,
+            resolved_paths=resolved_paths,
+        )
         return ActionSummary("目录检索", f"[目录检索] 扫描 {display}")
 
     if tool == "take_screenshot":
