@@ -34,7 +34,7 @@ SandboxMode = Literal["whitelist", "full_disk"]
 ApprovalMode = Literal["gemini_chat"]
 TunnelProvider = Literal["tailscale", "ngrok", "none"]
 
-#: 18 controllable tools registered on the MCP server (order matches the spec table).
+#: Controllable tools registered on the MCP server (order matches src.mcp_server.registry.TOOL_SPECS).
 TOOL_NAMES: tuple[str, ...] = (
     "list_directory",
     "read_file",

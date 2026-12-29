@@ -228,6 +228,23 @@ async def test_system_audit_clients_endpoints(desktop: DesktopEnv) -> None:
     system = (await desktop.admin.get("/api/system")).json()
     assert system["cpu"]["percent"] >= 0
     assert system["memory"]["total_gb"] > 0
+    assert "policy" in system
+
+    compact = (await desktop.admin.get("/api/system?include_policy=0")).json()
+    assert compact["cpu"]["percent"] >= 0
+    assert compact["memory"]["total_gb"] > 0
+    assert "os" in compact
+    assert "disks" in compact
+    assert "top_processes" in compact
+    assert "process_count" in compact
+    assert "policy" not in compact
+
+    compact_false = (await desktop.admin.get("/api/system?include_policy=false")).json()
+    assert "policy" not in compact_false
+
+    html = (await desktop.admin.get("/ui")).text
+    assert "/system?include_policy=0" in html
+
     audit = (await desktop.admin.get("/api/audit")).json()
     assert isinstance(audit["entries"], list)
     clients = (await desktop.admin.get("/api/clients")).json()

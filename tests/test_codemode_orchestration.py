@@ -1491,6 +1491,77 @@ async def test_bridge_grep_probes_64kib_and_defers_budget_accounting(
     assert [h["path"] for h in capped_hits] == ["mixed_grep/z_large.txt"]
 
 
+async def test_bridge_grep_single_pass_parity_with_splitlines(mcp: McpEnv) -> None:  # noqa: F811
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server.tools_fs import compile_safe_regex
+
+    root = mcp.workspace / "grep_parity"
+    root.mkdir(parents=True, exist_ok=True)
+    files: dict[str, bytes] = {
+        "01_lf.txt": b"alpha beta\nfoo foo foo\na\nb\na b\n" + (b"y" * 340) + b" tail\n",
+        "02_lf_notrail.txt": b"first\nsecond_end",
+        "03_crlf.txt": b"header\r\nfoo\r\nstart_tok mid end_tok\r\na\r\na b\r\n",
+        "04_bare_cr.txt": b"cr_one\rcr_two end_tok\rcr_three",
+        "05_unicode_casefold.txt": "prefix \u0130stanbul\nsecond \u0130 token\n".encode("utf-8"),
+        "06_empty.txt": b"",
+        "07_only_lf.txt": b"\n\n",
+    }
+    for name, raw in files.items():
+        (root / name).write_bytes(raw)
+
+    def oracle(pattern: str, *, is_regex: bool, max_results: int = 200) -> list[dict[str, object]]:
+        line_pat = compile_safe_regex(pattern) if is_regex else None
+        needle = pattern.lower()
+        expected: list[dict[str, object]] = []
+        for name in sorted(files, key=str.lower):
+            text = files[name].decode("utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                hit = (
+                    line_pat.search(line) is not None
+                    if line_pat is not None
+                    else needle in line.lower()
+                )
+                if hit:
+                    expected.append({"path": f"grep_parity/{name}", "line": lineno, "text": line[:300]})
+                    if len(expected) >= max_results:
+                        return expected
+        return expected
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    cases: list[tuple[str, bool, int]] = [
+        ("foo", False, 200),
+        ("tail", False, 200),
+        ("second_end", False, 200),
+        ("end_tok", False, 200),
+        ("token", False, 200),
+        ("i\u0307stanbul", False, 200),
+        ("alpha\nfoo", False, 200),
+        ("cr_one\rcr_two", False, 200),
+        (r"end_tok$", True, 200),
+        (r"^start_tok", True, 200),
+        (r"\Afoo", True, 200),
+        (r"second_end\Z", True, 200),
+        (r"(?-m:^foo$)", True, 200),
+        (r"a\s+b", True, 200),
+        (r"a[\s\S]*b", True, 200),
+        (r"foo.", True, 200),
+        (r"^", True, 200),
+        (r"$", True, 200),
+        (r"^$", True, 200),
+        (r"a*", True, 200),
+        ("foo", False, 1),
+        (r"^", True, 3),
+    ]
+
+    for pattern, is_regex, max_results in cases:
+        got = await bridge.dispatch(
+            "ws.grep",
+            {"pattern": pattern, "path": "grep_parity", "is_regex": is_regex, "max_results": max_results},
+        )
+        exp = oracle(pattern, is_regex=is_regex, max_results=max_results)
+        assert got == exp, f"Mismatch for pattern={pattern!r} is_regex={is_regex} max_results={max_results}"
+
+
 # ---------------------------------------------------------------------------
 # 7. Head-bounded git stream helper, large diff/status truncation, and cleanup
 # ---------------------------------------------------------------------------

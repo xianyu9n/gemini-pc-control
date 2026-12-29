@@ -1200,6 +1200,250 @@ async def test_get_system_status_policy_summary(mcp: McpEnv, tmp_path: Path) -> 
         assert forbidden_key not in policy_after["leases"]["items"][0]
 
 
+def test_get_system_status_singleflight_coalesces_10_concurrent_callers(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import concurrent.futures
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from src.mcp_server import tools_system
+
+    cache = mcp.deps.system_status_cache
+    assert cache is not None
+    cache.clear()
+
+    process_iter_calls = 0
+    count_lock = threading.Lock()
+    entered_scan = threading.Event()
+    release_scan = threading.Event()
+    fake_rows = [
+        SimpleNamespace(info={"pid": 100 + i, "name": f"worker-{i}", "memory_info": SimpleNamespace(rss=(i + 1) * 1024 * 1024)})
+        for i in range(25)
+    ]
+
+    def slow_process_iter(attrs: list[str]):
+        nonlocal process_iter_calls
+        with count_lock:
+            process_iter_calls += 1
+        entered_scan.set()
+        release_scan.wait(timeout=5.0)
+        return iter(fake_rows)
+
+    monkeypatch.setattr(tools_system.psutil, "process_iter", slow_process_iter)
+    monkeypatch.setattr(tools_system, "_cpu_primed", True)
+
+    barrier = threading.Barrier(10)
+
+    def worker() -> dict[str, Any]:
+        barrier.wait(timeout=5.0)
+        return tools_system.get_system_status(mcp.deps, include_policy=False)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        futures = [pool.submit(worker) for _ in range(10)]
+        assert entered_scan.wait(timeout=5.0)
+        # Brief pause so follower threads attach to the in-flight singleflight event.
+        time.sleep(0.05)
+        release_scan.set()
+        results = [f.result(timeout=5.0) for f in futures]
+
+    assert process_iter_calls == 1
+    first = results[0]
+    for res in results[1:]:
+        assert res == first
+        assert res is not first
+        assert res["os"] is not first["os"]
+        assert res["disks"] is not first["disks"]
+        assert res["top_processes"] is not first["top_processes"]
+
+
+def test_get_system_status_reuses_cache_and_updates_policy_immediately(
+    mcp: McpEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from src.mcp_server import tools_system
+
+    now = [100.0]
+    mcp.deps.system_status_cache = tools_system.SystemStatusCache(ttl_seconds=2.0, clock=lambda: now[0])
+
+    scan_calls = 0
+    fake_rows = [
+        SimpleNamespace(info={"pid": 10, "name": "alpha", "memory_info": SimpleNamespace(rss=50 * 1024 * 1024)})
+    ]
+
+    def counting_process_iter(attrs: list[str]):
+        nonlocal scan_calls
+        scan_calls += 1
+        return iter(fake_rows)
+
+    monkeypatch.setattr(tools_system.psutil, "process_iter", counting_process_iter)
+    monkeypatch.setattr(tools_system, "_cpu_primed", True)
+
+    first = tools_system.get_system_status(mcp.deps)
+    assert scan_calls == 1
+    assert first["policy"]["leases"]["count"] == 0
+
+    # Mutate returned payload to verify defensive copy isolation.
+    first["os"]["hostname"] = "mutated-host"
+    first["top_processes"][0]["name"] = "mutated-proc"
+    first["disks"].append({"mountpoint": "/fake"})
+
+    # Apply workspace patch + grant lease within the 2-second TTL window.
+    extra_ws = tmp_path / "cached_extra_ws"
+    extra_ws.mkdir()
+    mcp.store.patch({"workspaces": [str(mcp.workspace), str(extra_ws)]})
+    lease = mcp.deps.approvals.grant_scoped_lease(
+        minutes=10,
+        workspaces=[str(extra_ws)],
+        capabilities=("workspace_write",),
+        summary="缓存命中即时租约测试",
+    )
+
+    now[0] += 0.5
+    second = tools_system.get_system_status(mcp.deps)
+    assert scan_calls == 1  # telemetry reused from cache
+    assert second["os"]["hostname"] != "mutated-host"
+    assert second["top_processes"][0]["name"] == "alpha"
+    assert all(d.get("mountpoint") != "/fake" for d in second["disks"])
+    assert str(extra_ws.resolve()) in second["policy"]["allowed_workspaces"]
+    assert second["policy"]["leases"]["active"] is True
+    assert second["policy"]["leases"]["count"] == 1
+    assert second["policy"]["leases"]["items"][0]["lease_id"] == lease.lease_id
+
+    # include_policy=False omits policy and does not call policy_summary().
+    def fail_policy() -> dict[str, Any]:
+        raise AssertionError("policy_summary() must not be called when include_policy=False")
+
+    monkeypatch.setattr(mcp.deps.guard, "policy_summary", fail_policy)
+    compact = tools_system.get_system_status(mcp.deps, include_policy=False)
+    assert "policy" not in compact
+    assert compact["process_count"] == 1
+
+
+def test_get_system_status_caches_static_host_metadata_and_updates_uptime(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.mcp_server import tools_system
+
+    mono = [10.0]
+    wall = [1_700_003_600.0]  # 1 hour after boot_time
+    mcp.deps.system_status_cache = tools_system.SystemStatusCache(ttl_seconds=2.0, clock=lambda: mono[0])
+
+    counts = {"system": 0, "hostname": 0, "boot_time": 0, "cpu_count": 0}
+
+    def fake_system() -> str:
+        counts["system"] += 1
+        return "TestOS"
+
+    def fake_hostname() -> str:
+        counts["hostname"] += 1
+        return "test-host"
+
+    def fake_boot_time() -> float:
+        counts["boot_time"] += 1
+        return 1_700_000_000.0
+
+    def fake_cpu_count(logical: bool = True) -> int:
+        counts["cpu_count"] += 1
+        return 8 if logical else 4
+
+    monkeypatch.setattr(tools_system.platform, "system", fake_system)
+    monkeypatch.setattr(tools_system.platform, "release", lambda: "1.0")
+    monkeypatch.setattr(tools_system.platform, "version", lambda: "1.0.0")
+    monkeypatch.setattr(tools_system.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(tools_system.socket, "gethostname", fake_hostname)
+    monkeypatch.setattr(tools_system.psutil, "boot_time", fake_boot_time)
+    monkeypatch.setattr(tools_system.psutil, "cpu_count", fake_cpu_count)
+    monkeypatch.setattr(tools_system.psutil, "process_iter", lambda attrs: iter([]))
+    monkeypatch.setattr(tools_system.time, "time", lambda: wall[0])
+    monkeypatch.setattr(tools_system, "_cpu_primed", True)
+
+    snap1 = tools_system.get_system_status(mcp.deps, include_policy=False)
+    assert snap1["os"]["uptime_hours"] == 1.0
+    assert snap1["cpu"]["cores_logical"] == 8
+    assert snap1["cpu"]["cores_physical"] == 4
+
+    # Advance past TTL and advance wall clock by 1.5 hours.
+    mono[0] += 5.0
+    wall[0] += 5400.0
+    snap2 = tools_system.get_system_status(mcp.deps, include_policy=False)
+    assert snap2["os"]["uptime_hours"] == 2.5
+    assert counts == {"system": 1, "hostname": 1, "boot_time": 1, "cpu_count": 2}
+
+
+def test_process_table_heapq_matches_full_sort_across_ties_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import psutil
+
+    from src.mcp_server import tools_system
+
+    class FakeProc:
+        def __init__(self, info: dict[str, Any] | None = None, exc: Exception | None = None) -> None:
+            self._info = info
+            self._exc = exc
+
+        @property
+        def info(self) -> dict[str, Any]:
+            if self._exc is not None:
+                raise self._exc
+            assert self._info is not None
+            return self._info
+
+    class FakeMem:
+        def __init__(self, rss: int) -> None:
+            self.rss = rss
+
+    mb = 1024 * 1024
+    raw_specs: list[FakeProc] = [
+        FakeProc(exc=psutil.NoSuchProcess(1)),
+        FakeProc(exc=psutil.AccessDenied(2)),
+        FakeProc(exc=psutil.ZombieProcess(3)),
+        FakeProc(info={"pid": 4, "name": "no-mem", "memory_info": None}),
+        # Ties on RSS (200 MB) with different PIDs and names
+        FakeProc(info={"pid": 100, "name": "beta", "memory_info": FakeMem(200 * mb)}),
+        FakeProc(info={"pid": 300, "name": "alpha", "memory_info": FakeMem(200 * mb)}),
+        FakeProc(info={"pid": 200, "name": "gamma", "memory_info": FakeMem(200 * mb)}),
+        # Ties on RSS + PID (synthetic edge case) with different names
+        FakeProc(info={"pid": 500, "name": "a-proc", "memory_info": FakeMem(150 * mb)}),
+        FakeProc(info={"pid": 500, "name": "z-proc", "memory_info": FakeMem(150 * mb)}),
+        # Missing/empty name fallback to "?"
+        FakeProc(info={"pid": 600, "name": "", "memory_info": FakeMem(350 * mb)}),
+        FakeProc(info={"pid": 601, "name": None, "memory_info": FakeMem(350 * mb)}),
+    ]
+    # Add 40 more varied processes
+    for i in range(40):
+        raw_specs.append(
+            FakeProc(info={"pid": 1000 + i, "name": f"p-{i}", "memory_info": FakeMem(((i * 37) % 300) * mb + 123456)})
+        )
+
+    # Compute exact reference result using original rows.sort(reverse=True)[:10] logic.
+    expected_rows: list[tuple[int, int, str]] = []
+    expected_count = 0
+    for proc in raw_specs:
+        expected_count += 1
+        try:
+            info = proc.info
+            mem = info.get("memory_info")
+            if mem is None:
+                continue
+            expected_rows.append((int(mem.rss), int(info["pid"]), str(info.get("name") or "?")))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+    expected_rows.sort(reverse=True)
+    expected_top = [
+        {"pid": pid, "name": name, "memory_mb": round(rss / (1024 * 1024), 1)}
+        for rss, pid, name in expected_rows[:10]
+    ]
+
+    monkeypatch.setattr(tools_system.psutil, "process_iter", lambda attrs: iter(raw_specs))
+    actual_top, actual_count = tools_system._process_table()
+    assert actual_count == expected_count
+    assert actual_top == expected_top
+
+
 async def test_take_screenshot_returns_jpeg(mcp: McpEnv) -> None:
     proposal_res = await call_tool(mcp, "take_screenshot", {"monitor": 0, "max_width": 800, "quality": 70})
     assert proposal_res["isError"] is False
@@ -1551,5 +1795,130 @@ async def test_search_files_probes_64kib_before_reading_full_binary(mcp: McpEnv,
     for sp in small_files:
         assert read_calls_by_path[sp] == 1
     assert read_calls_by_path[large_text] == 2
+
+
+async def test_search_files_uses_scandir_without_explicit_lstat(mcp: McpEnv, monkeypatch) -> None:
+    import os
+
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "scandir_tree"
+    (root / "pkg" / "sub").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".git" / "ignored.txt").write_text("SCANDIR_TARGET\n", encoding="utf-8")
+    (root / "pkg" / "a.py").write_text("line1\nSCANDIR_TARGET\n", encoding="utf-8")
+    (root / "pkg" / "sub" / "b.py").write_text("SCANDIR_TARGET again\n", encoding="utf-8")
+    (root / "pkg" / "miss.py").write_text("nothing here\n", encoding="utf-8")
+
+    def forbid_walk(*args, **kwargs):
+        raise AssertionError("search_files must use os.scandir, not os.walk")
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def counting_scandir(path="."):
+        nonlocal scandir_calls
+        scandir_calls += 1
+        return real_scandir(path)
+
+    resolved_root = root.resolve()
+    entry_lstat_calls: list[str] = []
+    real_lstat = os.lstat
+
+    def spy_lstat(path, *args, **kwargs):
+        p = Path(os.fspath(path))
+        if p != resolved_root and resolved_root in p.parents:
+            entry_lstat_calls.append(str(p))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", forbid_walk)
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    monkeypatch.setattr(os, "lstat", spy_lstat)
+
+    payload = tools_fs.search_files(mcp.deps, "scandir_target", str(root))
+    assert scandir_calls >= 3
+    assert entry_lstat_calls == []
+    assert payload["scanned_files"] == 3
+    assert payload["count"] == 2
+    assert [(m["relative"], m["line"]) for m in payload["matches"]] == [
+        ("pkg/a.py", 2),
+        ("pkg/sub/b.py", 1),
+    ]
+
+
+async def test_search_files_single_pass_parity_with_splitlines(mcp: McpEnv) -> None:
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "parity_cases"
+    root.mkdir(parents=True, exist_ok=True)
+
+    files: dict[str, bytes] = {
+        "01_lf.txt": b"alpha beta\nfoo foo foo\na\nb\na b\n" + (b"x" * 220) + b" tail\n",
+        "02_lf_notrail.txt": b"first\nsecond_end",
+        "03_crlf.txt": b"header\r\nfoo\r\nstart_tok mid end_tok\r\na\r\na b\r\n",
+        "04_bare_cr.txt": b"cr_one\rcr_two end_tok\rcr_three",
+        "05_unicode_casefold.txt": "prefix \u0130stanbul\nsecond \u0130 token\n".encode("utf-8"),
+        "06_empty.txt": b"",
+        "07_only_lf.txt": b"\n\n",
+    }
+    for name, raw in files.items():
+        (root / name).write_bytes(raw)
+
+    def oracle(query: str, *, is_regex: bool, max_results: int = 50) -> list[dict[str, object]]:
+        line_pat = tools_fs.compile_safe_regex(query) if is_regex else None
+        needle = query.lower()
+        expected: list[dict[str, object]] = []
+        for name in sorted(files, key=str.lower):
+            text = files[name].decode("utf-8")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                hit = (
+                    line_pat.search(line) is not None
+                    if line_pat is not None
+                    else needle in line.lower()
+                )
+                if hit:
+                    snippet = line.strip()
+                    if len(snippet) > tools_fs.DEFAULT_TAIL_CHARS:
+                        snippet = snippet[: tools_fs.DEFAULT_TAIL_CHARS] + "…"
+                    expected.append({"relative": name, "line": lineno, "snippet": snippet})
+                    if len(expected) >= max_results:
+                        return expected
+        return expected
+
+    cases: list[tuple[str, bool, int]] = [
+        ("foo", False, 50),
+        ("tail", False, 50),
+        ("second_end", False, 50),
+        ("end_tok", False, 50),
+        ("token", False, 50),
+        ("i\u0307stanbul", False, 50),
+        ("alpha\nfoo", False, 50),
+        ("cr_one\rcr_two", False, 50),
+        (r"end_tok$", True, 50),
+        (r"^start_tok", True, 50),
+        (r"\Afoo", True, 50),
+        (r"second_end\Z", True, 50),
+        (r"(?-m:^foo$)", True, 50),
+        (r"a\s+b", True, 50),
+        (r"a[\s\S]*b", True, 50),
+        (r"foo.", True, 50),
+        (r"^", True, 50),
+        (r"$", True, 50),
+        (r"^$", True, 50),
+        (r"a*", True, 50),
+        ("foo", False, 1),
+        (r"^", True, 3),
+    ]
+
+    for query, is_regex, max_results in cases:
+        got = tools_fs.search_files(
+            mcp.deps, query, str(root), is_regex=is_regex, max_results=max_results,
+        )
+        exp = oracle(query, is_regex=is_regex, max_results=max_results)
+        assert got["matches"] == exp, f"Mismatch for query={query!r} is_regex={is_regex} max_results={max_results}"
+        assert got["count"] == len(exp)
+        if not is_regex and ("\n" in query or "\r" in query):
+            assert got["scanned_files"] == len(files)
+
 
 

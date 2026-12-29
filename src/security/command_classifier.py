@@ -57,8 +57,27 @@ _FIND_CRITICAL_FLAGS = frozenset({
 })
 _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS = frozenset({"-L", "-H"})
 
-_RG_FORBIDDEN_PREFIXES = ("--pre", "-f", "--file", "--ignore-file", "--follow")
-_SORT_FORBIDDEN_PREFIXES = ("-o", "--output", "--compress-program", "--files0-from")
+_RG_FORBIDDEN_SHORT_FLAGS = "fL"
+_RG_FORBIDDEN_LONG_FLAGS = ("--pre", "--pre-glob", "--file", "--ignore-file", "--follow")
+_GREP_FORBIDDEN_SHORT_FLAGS = "fR"
+_GREP_FORBIDDEN_LONG_FLAGS = ("--dereference-recursive", "--file", "--exclude-from")
+_SORT_FORBIDDEN_SHORT_FLAGS = "oT"
+_SORT_FORBIDDEN_LONG_FLAGS = (
+    "--output",
+    "--compress-program",
+    "--files0-from",
+    "--random-source",
+    "--temporary-directory",
+)
+_FILE_FORBIDDEN_SHORT_FLAGS = "fmCL"
+_FILE_FORBIDDEN_LONG_FLAGS = ("--files-from", "--magic-file", "--compile", "--dereference")
+_TREE_FORBIDDEN_SHORT_FLAGS = "lo"
+_TREE_FORBIDDEN_LONG_FLAGS = ("--fromfile",)
+_DU_FORBIDDEN_SHORT_FLAGS = "LX"
+_DU_FORBIDDEN_LONG_FLAGS = ("--dereference", "--files0-from", "--exclude-from")
+_WC_FORBIDDEN_LONG_FLAGS = ("--files0-from",)
+_DATE_FORBIDDEN_SHORT_FLAGS = "fs"
+_DATE_FORBIDDEN_LONG_FLAGS = ("--file", "--set")
 
 _BASH_READONLY_CMDS = frozenset({
     "pwd", "ls", "ll", "dir", "tree", "cat", "head", "tail", "wc",
@@ -216,20 +235,47 @@ def _strip_wrapping_quotes(token: str) -> str:
     return token
 
 
-def _extract_path_candidates(arg: str) -> list[str]:
+_FLAG_PATH_INDICATORS = ("/", "\\", "~", "..")
+
+
+def _extract_path_candidates(arg: str, *, shell: str = "git_bash") -> list[str] | None:
+    """Extract path candidates from a token, or return ``None`` to fail closed.
+
+    When a ``-``-prefixed flag token contains attached path indicators
+    (``/``, ``\\``, ``~``, ``..``, or drive prefixes) that cannot be safely
+    separated and verified by ``sandbox.check_read``, returns ``None``.
+    """
     candidates: list[str] = []
+    if arg in ("-", "--"):
+        return candidates
     if arg.startswith("-"):
         # Inspect value portion of --flag=value, -f=value, or PowerShell -Param:value
         if "=" in arg:
-            _, val = arg.split("=", 1)
+            flag_part, val = arg.split("=", 1)
+            if any(sep in flag_part for sep in _FLAG_PATH_INDICATORS) or ":" in flag_part:
+                return None
             val = _strip_wrapping_quotes(val)
             if val:
                 candidates.append(val)
-        elif ":" in arg:
-            _, val = arg.split(":", 1)
+            return candidates
+        if ":" in arg:
+            flag_part, val = arg.split(":", 1)
+            if flag_part.startswith("--") or any(sep in flag_part for sep in _FLAG_PATH_INDICATORS):
+                return None
+            if not val:
+                return candidates
+            if shell != "pwsh":
+                # In POSIX/git_bash, short flags with ':' and a trailing value
+                # (e.g. -fC:/outside/file or -fC:secret.txt) are ambiguous or
+                # carry attached Windows drive paths; fail closed.
+                return None
             val = _strip_wrapping_quotes(val)
             if val:
                 candidates.append(val)
+            return candidates
+        if any(sep in arg for sep in _FLAG_PATH_INDICATORS):
+            # Attached path in short/long flag (e.g. -uo/outside/file, -f../secret, -f~/x)
+            return None
         return candidates
     cleaned = _strip_wrapping_quotes(arg)
     if cleaned:
@@ -237,7 +283,14 @@ def _extract_path_candidates(arg: str) -> list[str]:
     return candidates
 
 
-def _args_safe_for_readonly(args: list[str], sandbox: Sandbox, *, cwd: Path | None = None) -> bool:
+def _args_safe_for_readonly(
+    args: list[str],
+    sandbox: Sandbox,
+    *,
+    cwd: Path | None = None,
+    shell: str = "git_bash",
+) -> bool:
+    after_double_dash = False
     for arg in args:
         low = arg.lower()
         if any(tok in low for tok in _SENSITIVE_PATH_TOKENS):
@@ -246,7 +299,17 @@ def _args_safe_for_readonly(args: list[str], sandbox: Sandbox, *, cwd: Path | No
             return False
         if "%" in arg:
             return False
-        for candidate in _extract_path_candidates(arg):
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if after_double_dash:
+            cleaned = _strip_wrapping_quotes(arg)
+            candidates: list[str] | None = [cleaned] if cleaned else []
+        else:
+            candidates = _extract_path_candidates(arg, shell=shell)
+        if candidates is None:
+            return False
+        for candidate in candidates:
             translated = translate_msys_path(candidate)
             if not translated:
                 continue
@@ -281,14 +344,21 @@ def _has_forbidden_flags(
     short_chars: str = "",
     long_flags: tuple[str, ...] = (),
 ) -> bool:
-    """Return True if *args* (before ``--``) contain any forbidden short or long flags."""
+    """Return True if *args* (before ``--``) contain any forbidden short or long flags.
+
+    Short flags are matched anywhere inside bundled short-flag clusters (e.g.
+    ``o`` in ``-uo<path>`` or ``f`` in ``-if<path>``). Long flags are matched
+    fail-closed against GNU long-option abbreviations (any ``--<prefix>``
+    before ``=`` where a forbidden long option starts with that prefix).
+    """
     for arg in args:
         if arg == "--":
             break
-        low = arg.lower()
-        if any(low == flag or low.startswith(flag + "=") for flag in long_flags):
-            return True
-        if short_chars and arg.startswith("-") and not arg.startswith("--") and len(arg) >= 2:
+        if arg.startswith("--"):
+            opt = arg.lower().split("=", 1)[0]
+            if len(opt) >= 3 and any(flag.startswith(opt) for flag in long_flags):
+                return True
+        elif short_chars and arg.startswith("-") and len(arg) >= 2:
             if any(ch in arg[1:] for ch in short_chars):
                 return True
     return False
@@ -332,7 +402,7 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
         return False
     cmd = _strip_exe(tokens[0])
     args = tokens[1:]
-    if not _args_safe_for_readonly(args, sandbox, cwd=cwd):
+    if not _args_safe_for_readonly(args, sandbox, cwd=cwd, shell=shell):
         return False
     if cmd == "git":
         return _is_git_readonly(args)
@@ -360,29 +430,67 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
             return False
         return True
     if cmd == "rg":
-        if any(a.lower() == p or a.lower().startswith(p + "=") for a in args for p in _RG_FORBIDDEN_PREFIXES):
-            return False
-        if _has_forbidden_flags(args, short_chars="L"):
+        if _has_forbidden_flags(
+            args,
+            short_chars=_RG_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_RG_FORBIDDEN_LONG_FLAGS,
+        ):
             return False
         return True
     if cmd in {"grep", "egrep", "fgrep"}:
-        if _has_forbidden_flags(args, short_chars="R", long_flags=("--dereference-recursive",)):
+        if _has_forbidden_flags(
+            args,
+            short_chars=_GREP_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_GREP_FORBIDDEN_LONG_FLAGS,
+        ):
+            return False
+        return True
+    if cmd == "file":
+        if _has_forbidden_flags(
+            args,
+            short_chars=_FILE_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_FILE_FORBIDDEN_LONG_FLAGS,
+        ):
             return False
         return True
     if cmd == "tree":
-        if _has_forbidden_flags(args, short_chars="l"):
+        if _has_forbidden_flags(
+            args,
+            short_chars=_TREE_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_TREE_FORBIDDEN_LONG_FLAGS,
+        ):
             return False
         return True
     if cmd == "du":
-        if _has_forbidden_flags(args, short_chars="L", long_flags=("--dereference",)):
+        if _has_forbidden_flags(
+            args,
+            short_chars=_DU_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_DU_FORBIDDEN_LONG_FLAGS,
+        ):
+            return False
+        return True
+    if cmd == "wc":
+        if _has_forbidden_flags(args, long_flags=_WC_FORBIDDEN_LONG_FLAGS):
+            return False
+        return True
+    if cmd == "date":
+        if _has_forbidden_flags(
+            args,
+            short_chars=_DATE_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_DATE_FORBIDDEN_LONG_FLAGS,
+        ):
             return False
         return True
     if cmd == "sort":
-        if any(a.lower() == p or a.lower().startswith(p + "=") or (p == "-o" and a.startswith("-o")) for a in args for p in _SORT_FORBIDDEN_PREFIXES):
+        if _has_forbidden_flags(
+            args,
+            short_chars=_SORT_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_SORT_FORBIDDEN_LONG_FLAGS,
+        ):
             return False
         return True
     if cmd == "printf":
-        if any(a == "-v" or a.startswith("-v") for a in args):
+        if _has_forbidden_flags(args, short_chars="v"):
             return False
         return True
     return cmd in _BASH_READONLY_CMDS

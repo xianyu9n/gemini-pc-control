@@ -692,6 +692,11 @@ _RE2_UNSUPPORTED_FEATURE_RE = re.compile(
 
 class SafeRegexPattern(Protocol):
     def search(self, text: str) -> Any: ...
+    def finditer(self, text: str) -> Any: ...
+
+
+def _has_bare_cr(text: str) -> bool:
+    return "\r" in text and text.count("\r") != text.count("\r\n")
 
 
 def _normalize_re2_pattern(pattern: str) -> str:
@@ -783,6 +788,8 @@ def search_files(
     else:
         needle_lower = query.lower()
 
+    has_line_break_query = not is_regex and ("\n" in needle_lower or "\r" in needle_lower)
+
     matches: list[dict[str, Any]] = []
     scanned = 0
     total_read_bytes = 0
@@ -790,37 +797,48 @@ def search_files(
     truncate_reason: str | None = None
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
 
-    for current, dir_names, file_names in os.walk(root, followlinks=False):
+    queue: deque[Path] = deque([root])
+    while queue and not truncated:
         if time.monotonic() >= deadline:
             truncated = True
             truncate_reason = "time_budget"
             break
-        dir_names[:] = [
-            name for name in dir_names
-            if name not in SKIP_DIRS
-            and not _is_reparse_or_symlink(Path(current) / name)
-            and not deps.sandbox.is_protected_resolved(Path(current) / name)
-        ]
-        for name in sorted(file_names):
+        current = queue.popleft()
+        try:
+            with os.scandir(current) as it:
+                items = sorted(it, key=lambda item: item.name.lower())
+        except OSError:
+            continue
+        for item in items:
             if time.monotonic() >= deadline:
                 truncated = True
                 truncate_reason = "time_budget"
                 break
-            if scanned >= MAX_SEARCH_FILES:
-                truncated = True
-                truncate_reason = "max_files"
-                break
-            if total_read_bytes >= MAX_SEARCH_TOTAL_BYTES:
-                truncated = True
-                truncate_reason = "max_bytes"
-                break
-            file_path = Path(current) / name
             try:
-                st = os.lstat(file_path)
-                if _is_reparse_or_symlink(file_path, st=st) or deps.sandbox.is_protected_resolved(file_path):
+                if item.is_symlink():
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    if item.name in SKIP_DIRS:
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                    if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
+                        continue
+                    queue.append(Path(item.path))
+                    continue
+                if scanned >= MAX_SEARCH_FILES:
+                    truncated = True
+                    truncate_reason = "max_files"
+                    break
+                if total_read_bytes >= MAX_SEARCH_TOTAL_BYTES:
+                    truncated = True
+                    truncate_reason = "max_bytes"
+                    break
+                st = item.stat(follow_symlinks=False)
+                if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
                     continue
                 if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
                     continue
+                file_path = Path(item.path)
                 with file_path.open("rb") as handle:
                     head = handle.read(_READ_CHUNK_BYTES)
                     total_read_bytes += len(head)
@@ -830,8 +848,10 @@ def search_files(
                         tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
                         total_read_bytes += len(tail)
                         raw = head + tail
+                        del tail
                     else:
                         raw = head
+                    del head
                 try:
                     text = raw.decode("utf-8")
                 except UnicodeDecodeError:
@@ -839,48 +859,202 @@ def search_files(
                         text = raw.decode("gbk")
                     except UnicodeDecodeError:
                         continue
+                finally:
+                    del raw
                 scanned += 1
-                if line_pattern is None:
-                    if needle_lower not in text.lower():
-                        continue
-                elif (
-                    prefilter_pattern is not None
-                    and not (has_dollar_anchor and "\r" in text)
-                    and prefilter_pattern.search(text) is None
-                ):
+                if not text:
                     continue
+
                 relative: str | None = None
-                for number, line in enumerate(text.splitlines(), 1):
-                    if (number & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
-                        truncated = True
-                        truncate_reason = "time_budget"
-                        break
-                    matched = (
-                        needle_lower in line.lower()
-                        if line_pattern is None
-                        else line_pattern.search(line) is not None
-                    )
-                    if matched:
-                        snippet = line.strip()
-                        if len(snippet) > DEFAULT_TAIL_CHARS:
-                            snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
-                        if relative is None:
-                            relative = os.path.relpath(file_path, root).replace(os.sep, "/")
-                        matches.append({
-                            "relative": relative,
-                            "line": number,
-                            "snippet": snippet,
-                        })
-                        if len(matches) >= max_results:
-                            truncated = True
-                            truncate_reason = "max_results"
+                use_fallback = False
+
+                if line_pattern is None:
+                    if has_line_break_query:
+                        continue
+                    lower_text = text.lower()
+                    pos = lower_text.find(needle_lower)
+                    if pos == -1:
+                        continue
+                    if len(lower_text) != len(text) or _has_bare_cr(text):
+                        use_fallback = True
+                    else:
+                        text_len = len(text)
+                        line_no = 1
+                        scan_pos = 0
+                        next_deadline_line = _SEARCH_DEADLINE_LINE_STRIDE
+                        while pos != -1:
+                            line_no += text.count("\n", scan_pos, pos)
+                            if line_no >= next_deadline_line:
+                                if time.monotonic() >= deadline:
+                                    truncated = True
+                                    truncate_reason = "time_budget"
+                                    break
+                                next_deadline_line = (
+                                    (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                                ) * _SEARCH_DEADLINE_LINE_STRIDE
+                            nl_before = text.rfind("\n", scan_pos, pos)
+                            line_start = scan_pos if nl_before == -1 else nl_before + 1
+                            line_end = text.find("\n", pos)
+                            raw_end = (
+                                line_end - 1
+                                if line_end != -1 and line_end > line_start and text[line_end - 1] == "\r"
+                                else (text_len if line_end == -1 else line_end)
+                            )
+                            snippet = text[line_start:raw_end].strip()
+                            if len(snippet) > DEFAULT_TAIL_CHARS:
+                                snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
+                            if relative is None:
+                                relative = os.path.relpath(item.path, root).replace(os.sep, "/")
+                            matches.append({
+                                "relative": relative,
+                                "line": line_no,
+                                "snippet": snippet,
+                            })
+                            if len(matches) >= max_results:
+                                truncated = True
+                                truncate_reason = "max_results"
+                                break
+                            if line_end == -1:
+                                break
+                            scan_pos = line_end + 1
+                            line_no += 1
+                            pos = lower_text.find(needle_lower, scan_pos)
+                elif (
+                    prefilter_pattern is None
+                    or (has_dollar_anchor and "\r" in text)
+                    or _has_bare_cr(text)
+                ):
+                    use_fallback = True
+                else:
+                    text_len = len(text)
+                    line_no = 1
+                    scan_pos = 0
+                    skip_until = 0
+                    next_deadline_line = _SEARCH_DEADLINE_LINE_STRIDE
+                    for m in prefilter_pattern.finditer(text):
+                        start = m.start()
+                        end = m.end()
+                        if start < skip_until:
+                            continue
+                        if start == text_len and end == text_len and text[-1] == "\n":
                             break
+                        line_no += text.count("\n", scan_pos, start)
+                        if line_no >= next_deadline_line:
+                            if time.monotonic() >= deadline:
+                                truncated = True
+                                truncate_reason = "time_budget"
+                                break
+                            next_deadline_line = (
+                                (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                            ) * _SEARCH_DEADLINE_LINE_STRIDE
+                        nl_before = text.rfind("\n", scan_pos, start)
+                        line_start = scan_pos if nl_before == -1 else nl_before + 1
+                        line_end = text.find("\n", start)
+                        raw_end = (
+                            line_end - 1
+                            if line_end != -1 and line_end > line_start and text[line_end - 1] == "\r"
+                            else (text_len if line_end == -1 else line_end)
+                        )
+                        if end <= raw_end:
+                            snippet = text[line_start:raw_end].strip()
+                            if len(snippet) > DEFAULT_TAIL_CHARS:
+                                snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
+                            if relative is None:
+                                relative = os.path.relpath(item.path, root).replace(os.sep, "/")
+                            matches.append({
+                                "relative": relative,
+                                "line": line_no,
+                                "snippet": snippet,
+                            })
+                            if len(matches) >= max_results:
+                                truncated = True
+                                truncate_reason = "max_results"
+                                break
+                            if line_end == -1:
+                                break
+                            scan_pos = line_end + 1
+                            skip_until = scan_pos
+                            line_no += 1
+                        else:
+                            cur_start = line_start
+                            cur_end = line_end
+                            cur_line_no = line_no
+                            while True:
+                                if cur_line_no >= next_deadline_line:
+                                    if time.monotonic() >= deadline:
+                                        truncated = True
+                                        truncate_reason = "time_budget"
+                                        break
+                                    next_deadline_line = (
+                                        (cur_line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
+                                    ) * _SEARCH_DEADLINE_LINE_STRIDE
+                                cur_raw_end = (
+                                    cur_end - 1
+                                    if cur_end != -1 and cur_end > cur_start and text[cur_end - 1] == "\r"
+                                    else (text_len if cur_end == -1 else cur_end)
+                                )
+                                raw_line = text[cur_start:cur_raw_end]
+                                if line_pattern.search(raw_line) is not None:
+                                    snippet = raw_line.strip()
+                                    if len(snippet) > DEFAULT_TAIL_CHARS:
+                                        snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
+                                    if relative is None:
+                                        relative = os.path.relpath(item.path, root).replace(os.sep, "/")
+                                    matches.append({
+                                        "relative": relative,
+                                        "line": cur_line_no,
+                                        "snippet": snippet,
+                                    })
+                                    if len(matches) >= max_results:
+                                        truncated = True
+                                        truncate_reason = "max_results"
+                                        break
+                                    skip_until = text_len + 1 if cur_end == -1 else cur_end + 1
+                                if cur_end == -1 or cur_end + 1 > end:
+                                    scan_pos = cur_start
+                                    line_no = cur_line_no
+                                    break
+                                next_start = cur_end + 1
+                                scan_pos = next_start
+                                line_no = cur_line_no + 1
+                                if next_start == end:
+                                    break
+                                cur_start = next_start
+                                cur_line_no += 1
+                                cur_end = text.find("\n", cur_start)
+                            if truncated:
+                                break
+
+                if use_fallback:
+                    for number, line in enumerate(text.splitlines(), 1):
+                        if (number & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
+                            truncated = True
+                            truncate_reason = "time_budget"
+                            break
+                        matched = (
+                            needle_lower in line.lower()
+                            if line_pattern is None
+                            else line_pattern.search(line) is not None
+                        )
+                        if matched:
+                            snippet = line.strip()
+                            if len(snippet) > DEFAULT_TAIL_CHARS:
+                                snippet = snippet[:DEFAULT_TAIL_CHARS] + "…"
+                            if relative is None:
+                                relative = os.path.relpath(item.path, root).replace(os.sep, "/")
+                            matches.append({
+                                "relative": relative,
+                                "line": number,
+                                "snippet": snippet,
+                            })
+                            if len(matches) >= max_results:
+                                truncated = True
+                                truncate_reason = "max_results"
+                                break
                 if truncated:
                     break
             except OSError:
                 continue
-        if truncated:
-            break
     payload: dict[str, Any] = {
         "query": query,
         "root": str(root),

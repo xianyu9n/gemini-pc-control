@@ -505,6 +505,79 @@ async def test_revocation_endpoint(oauth: LiveOAuth) -> None:
     assert check.status_code == 401
 
 
+@pytest.mark.parametrize("revoke_field", ["refresh_token", "access_token"])
+async def test_revocation_invalidates_previously_rotated_refresh_token(
+    oauth: LiveOAuth, revoke_field: str
+) -> None:
+    """Revoking a family via POST /revoke must prevent grace replay of prior rotated tokens."""
+    assert oauth.service.oauth_store.replay_grace_seconds > 0
+    client, tokens1, _code = await full_token_flow(oauth)
+
+    rotated = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens1["refresh_token"])
+    assert rotated.status_code == 200
+    tokens2 = rotated.json()
+
+    revoked = await oauth.client.post(
+        "/revoke",
+        data={
+            "token": tokens2[revoke_field],
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+        },
+    )
+    assert revoked.status_code == 200
+
+    # Submitting previously rotated R1 within grace window must fail with invalid_grant.
+    res = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens1["refresh_token"])
+    assert res.status_code == 400
+    assert res.json()["error"] == "invalid_grant"
+
+    # R2 and A2 must also remain rejected.
+    res_r2 = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens2["refresh_token"])
+    assert res_r2.status_code == 400
+    assert res_r2.json()["error"] == "invalid_grant"
+
+    check = await oauth.client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer " + tokens2["access_token"]},
+        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+    )
+    assert check.status_code == 401
+
+
+async def test_multihop_replay_detection_invalidates_intermediate_rotated_tokens(oauth: LiveOAuth) -> None:
+    """When R1 triggers refresh_replay after R1 -> R2 -> R3, intermediate rotated R2 cannot resurrect the family."""
+    oauth.service.oauth_store.replay_grace_seconds = 3600
+    oauth.service.oauth_store.max_grace_replays = 1
+    client, tokens1, _code = await full_token_flow(oauth)
+
+    res2 = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens1["refresh_token"])
+    assert res2.status_code == 200
+    tokens2 = res2.json()
+
+    res3 = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens2["refresh_token"])
+    assert res3.status_code == 200
+    tokens3 = res3.json()
+
+    # First replay of R1 consumes the single allowed grace replay.
+    grace = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens1["refresh_token"])
+    assert grace.status_code == 200
+
+    # Second replay of R1 exceeds max_grace_replays and revokes the entire family.
+    detected = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens1["refresh_token"])
+    assert detected.status_code == 400
+    assert detected.json()["error"] == "invalid_grant"
+
+    # Previously rotated intermediate R2 must also be rejected and cannot resurrect the family.
+    res_r2 = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens2["refresh_token"])
+    assert res_r2.status_code == 400
+    assert res_r2.json()["error"] == "invalid_grant"
+
+    res_r3 = await token(oauth, client, grant_type="refresh_token", refresh_token=tokens3["refresh_token"])
+    assert res_r3.status_code == 400
+    assert res_r3.json()["error"] == "invalid_grant"
+
+
 # ---------------------------------------------------------------------------
 # Store / limiter unit tests
 # ---------------------------------------------------------------------------
@@ -610,6 +683,112 @@ def test_store_replay_grace_caps_replay_count(tmp_path) -> None:
 
     assert store.load_refresh_token("cid", tokens.refresh_token) is None
     assert store.load_access_token(rotated.access_token) is None
+
+
+def test_store_revoke_family_overwrites_rotated_tokens(tmp_path) -> None:
+    """Explicit revocation strips 'rotated' from prior refresh tokens so grace replay cannot resurrect the family."""
+    from mcp.server.auth.provider import TokenError
+
+    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=3600)
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    t1 = store.exchange_authorization_code(loaded)
+    assert t1.refresh_token is not None
+
+    r1_model = store.load_refresh_token("cid", t1.refresh_token)
+    assert r1_model is not None
+    t2 = store.exchange_refresh_token(r1_model, ["mcp"])
+    assert t2.refresh_token is not None
+
+    store.revoke(RefreshToken(token=t2.refresh_token, client_id="cid", scopes=["mcp"]))
+
+    r1_record = store._tokens[store._digest(t1.refresh_token)]
+    assert r1_record.revoked_at is not None
+    assert r1_record.reason == "revoked"
+    assert store.load_refresh_token("cid", t1.refresh_token) is None
+    with pytest.raises(TokenError) as exc_info:
+        store.exchange_refresh_token(
+            RefreshToken(token=t1.refresh_token, client_id="cid", scopes=["mcp"]),
+            ["mcp"],
+        )
+    assert exc_info.value.error == "invalid_grant"
+
+
+def test_store_grace_replay_rejects_legacy_partially_revoked_family(tmp_path) -> None:
+    """Defense in depth: legacy persisted stores where R1 is still 'rotated' while R2 is 'revoked' reject grace replay."""
+    from mcp.server.auth.provider import TokenError
+
+    store_path = tmp_path / "oauth_store.json"
+    store = OAuthStore(store_path, "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=3600)
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    t1 = store.exchange_authorization_code(loaded)
+    assert t1.refresh_token is not None
+
+    r1_model = store.load_refresh_token("cid", t1.refresh_token)
+    assert r1_model is not None
+    t2 = store.exchange_refresh_token(r1_model, ["mcp"])
+    assert t2.refresh_token is not None
+
+    store.revoke(RefreshToken(token=t2.refresh_token, client_id="cid", scopes=["mcp"]))
+
+    # Simulate legacy persisted oauth_store.json where R1 kept reason="rotated" after family revocation.
+    raw = json.loads(store_path.read_text(encoding="utf-8"))
+    r1_digest = store._digest(t1.refresh_token)
+    raw["tokens"][r1_digest]["reason"] = "rotated"
+    store_path.write_text(json.dumps(raw) + "\n", encoding="utf-8")
+
+    reloaded = OAuthStore(store_path, "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=3600)
+    assert reloaded._tokens[r1_digest].reason == "rotated"
+    assert not reloaded._is_grace_replay(reloaded._tokens[r1_digest], int(time.time()))
+
+    with pytest.raises(TokenError) as exc_info:
+        reloaded.exchange_refresh_token(
+            RefreshToken(token=t1.refresh_token, client_id="cid", scopes=["mcp"]),
+            ["mcp"],
+        )
+    assert exc_info.value.error == "invalid_grant"
+    assert reloaded.load_refresh_token("cid", t1.refresh_token) is None
+    assert reloaded._tokens[r1_digest].reason == "refresh_replay"
+
+
+def test_store_multihop_refresh_replay_invalidates_intermediate_rotated(tmp_path) -> None:
+    """In R1 -> R2 -> R3, exceeding max_grace_replays on R1 must invalidate intermediate rotated R2 as well."""
+    store = OAuthStore(
+        tmp_path / "oauth_store.json",
+        "f" * 64,
+        "http://127.0.0.1:18765",
+        replay_grace_seconds=3600,
+        max_grace_replays=1,
+    )
+    code = store.issue_authorization_code("cid", ["mcp"], "chal", REDIRECT_URI, True, "http://127.0.0.1:18765/mcp")
+    loaded = store.load_authorization_code("cid", code)
+    assert loaded is not None
+    t1 = store.exchange_authorization_code(loaded)
+    assert t1.refresh_token is not None
+
+    r1_model = store.load_refresh_token("cid", t1.refresh_token)
+    assert r1_model is not None
+    t2 = store.exchange_refresh_token(r1_model, ["mcp"])
+    assert t2.refresh_token is not None
+
+    r2_model = store.load_refresh_token("cid", t2.refresh_token)
+    assert r2_model is not None
+    t3 = store.exchange_refresh_token(r2_model, ["mcp"])
+    assert t3.refresh_token is not None
+
+    # Consume the single grace replay on R1, then trigger refresh_replay.
+    r1_grace = store.load_refresh_token("cid", t1.refresh_token)
+    assert r1_grace is not None
+    store.exchange_refresh_token(r1_grace, ["mcp"])
+
+    assert store.load_refresh_token("cid", t1.refresh_token) is None
+    assert store._tokens[store._digest(t2.refresh_token)].reason == "refresh_replay"
+    assert store.load_refresh_token("cid", t2.refresh_token) is None
+    assert store.load_refresh_token("cid", t3.refresh_token) is None
+    assert store.load_access_token(t3.access_token) is None
 
 
 def test_attempt_limiter_locks_and_recovers() -> None:

@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from src.config import Settings, StateStore
-from src.hot_reload import SupervisorRuntime
+from src.hot_reload import SourceWatcher, SupervisorRuntime
 from src.main_server import AdminBootstrapStore
 from src.oauth.store import OAuthStore
 from src.security.approval import ApprovalQueue
@@ -390,4 +393,211 @@ async def test_reverse_proxy_keepalive_expiry_outlives_poll_intervals() -> None:
         assert keepalive_expiry > 15.0
     finally:
         await proxy.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 5. SourceWatcher: pruned os.scandir traversal & off-loop snapshotting
+# ---------------------------------------------------------------------------
+def test_source_watcher_snapshot_prunes_ignored_dirs_and_matches_watched_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "src"
+    (root / "pkg").mkdir(parents=True)
+    (root / "static").mkdir(parents=True)
+    for ignored in ("__pycache__", ".git", "node_modules"):
+        (root / ignored / "nested").mkdir(parents=True)
+        (root / ignored / "nested" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+
+    watched_files = [
+        root / "app.py",
+        root / "pkg" / "mod.PY",
+        root / "static" / "index.html",
+        root / "static" / "style.css",
+        root / "static" / "app.js",
+    ]
+    for path in watched_files:
+        path.write_text("ok\n", encoding="utf-8")
+
+    (root / "README.md").write_text("ignore\n", encoding="utf-8")
+    (root / "pkg" / "data.json").write_text("{}\n", encoding="utf-8")
+
+    # Symlink loop to parent must not be descended into.
+    symlink_loop = root / "pkg" / "loop_dir"
+    try:
+        symlink_loop.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pass
+
+    scanned_dirs: list[str] = []
+    real_scandir = os.scandir
+
+    def _recording_scandir(path: Any = ".") -> Any:
+        scanned_dirs.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _recording_scandir)
+
+    watcher = SourceWatcher(root, lambda: None)
+    snap = watcher._snapshot()
+
+    expected = {str(p): p.stat().st_mtime_ns for p in watched_files}
+    assert snap == expected
+    assert not any(
+        Path(d).name in {"__pycache__", ".git", "node_modules", "loop_dir"} for d in scanned_dirs
+    ), f"should not descend into ignored/symlink dirs: {scanned_dirs}"
+
+
+def test_source_watcher_snapshot_handles_missing_root_and_transient_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "does-not-exist"
+    assert SourceWatcher(missing, lambda: None)._snapshot() == {}
+
+    root = tmp_path / "src"
+    root.mkdir()
+    good = root / "good.py"
+    flaky = root / "flaky.py"
+    bad_dir = root / "unreadable"
+    bad_dir.mkdir()
+    good.write_text("ok = True\n", encoding="utf-8")
+    flaky.write_text("transient = True\n", encoding="utf-8")
+
+    real_scandir = os.scandir
+
+    class _FlakyEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
+            self._inner = inner
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            if self.name == "flaky.py":
+                raise FileNotFoundError("vanished during scan")
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    class _WrappedScandir:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> list[_FlakyEntry]:
+            return [_FlakyEntry(e) for e in self._inner.__enter__()]
+
+        def __exit__(self, *args: Any) -> Any:
+            return self._inner.__exit__(*args)
+
+    def _patched_scandir(path: Any = ".") -> Any:
+        if os.fspath(path) == os.fspath(bad_dir):
+            raise PermissionError("access denied")
+        return _WrappedScandir(real_scandir(path))
+
+    monkeypatch.setattr(os, "scandir", _patched_scandir)
+
+    snap = SourceWatcher(root, lambda: None)._snapshot()
+    assert snap == {str(good): good.stat().st_mtime_ns}
+
+
+async def test_source_watcher_offloads_snapshots_and_debounces_changes(tmp_path: Path) -> None:
+    root = tmp_path / "src"
+    root.mkdir()
+    target = root / "module.py"
+    target.write_text("v = 1\n", encoding="utf-8")
+
+    loop_thread_id = threading.get_ident()
+    snapshot_threads: list[int] = []
+    change_events: list[float] = []
+    change_triggered = asyncio.Event()
+
+    async def _on_change() -> None:
+        change_events.append(time.monotonic())
+        change_triggered.set()
+
+    watcher = SourceWatcher(root, _on_change, poll_interval=0.05, debounce_seconds=0.08)
+    real_snapshot = watcher._snapshot
+
+    def _slow_snapshot() -> dict[str, int]:
+        snapshot_threads.append(threading.get_ident())
+        time.sleep(0.08)
+        return real_snapshot()
+
+    watcher._snapshot = _slow_snapshot  # type: ignore[method-assign]
+
+    max_lag = 0.0
+    ticks = 0
+    stop_probe = asyncio.Event()
+
+    async def _lag_probe() -> None:
+        nonlocal max_lag, ticks
+        expected = time.monotonic() + 0.01
+        while not stop_probe.is_set():
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            lag = now - expected
+            if lag > max_lag:
+                max_lag = lag
+            ticks += 1
+            expected = now + 0.01
+
+    probe_task = asyncio.create_task(_lag_probe())
+    watcher.start()
+    try:
+        # Wait for baseline snapshot + at least one poll cycle.
+        deadline = time.monotonic() + 2.0
+        while len(snapshot_threads) < 2 and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(snapshot_threads) >= 2
+        assert all(tid != loop_thread_id for tid in snapshot_threads)
+
+        # Edit watched file with a distinct mtime_ns to trigger debounced reload.
+        edit_time = time.monotonic()
+        target.write_text("v = 2\n", encoding="utf-8")
+        st = target.stat()
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        await asyncio.wait_for(change_triggered.wait(), timeout=2.0)
+        assert len(change_events) == 1
+        assert (change_events[0] - edit_time) >= 0.07
+    finally:
+        stop_probe.set()
+        await probe_task
+        await watcher.stop()
+
+    assert ticks >= 5
+    # Each _slow_snapshot() sleeps 80 ms; if it ran on the event loop, max_lag would be >= 70 ms.
+    assert max_lag < 0.05, f"event loop blocked by SourceWatcher: max_lag={max_lag * 1000:.2f}ms"
+
+
+async def test_source_watcher_stop_cancels_inflight_snapshot_cleanly(tmp_path: Path) -> None:
+    root = tmp_path / "src"
+    root.mkdir()
+    started = threading.Event()
+    release = threading.Event()
+    called = False
+
+    def _on_change() -> None:
+        nonlocal called
+        called = True
+
+    watcher = SourceWatcher(root, _on_change, poll_interval=0.02, debounce_seconds=0.02)
+
+    def _blocking_snapshot() -> dict[str, int]:
+        started.set()
+        release.wait(timeout=2.0)
+        return {}
+
+    watcher._snapshot = _blocking_snapshot  # type: ignore[method-assign]
+    watcher.start()
+    try:
+        assert await asyncio.to_thread(started.wait, 2.0)
+        t0 = time.monotonic()
+        await asyncio.wait_for(watcher.stop(), timeout=1.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5
+        assert watcher._task is None
+        assert not called
+    finally:
+        release.set()
+
 
