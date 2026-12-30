@@ -3325,3 +3325,159 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     assert not out_write_bundled.exists()
     assert not in_write_abbrev.exists()
 
+
+# ---------------------------------------------------------------------------
+# Strict package manager flag allowlists in read-only classifier
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("command,shell", [
+    # pip / pip3 side-effecting, network, or non-allowlisted flags
+    ("pip list --log canary.ps1", "git_bash"),
+    ("pip list --log=canary.ps1", "git_bash"),
+    ("pip list --log canary.ps1", "pwsh"),
+    ("pip list --log-file canary.ps1", "git_bash"),
+    ("pip freeze --log existing.sh", "git_bash"),
+    ("pip freeze --log=existing.sh", "git_bash"),
+    ("pip show pydantic --log canary.ps1", "git_bash"),
+    ("pip3 list --log canary.ps1", "git_bash"),
+    ("pip list --python ./runner.sh", "git_bash"),
+    ("pip list --outdated", "git_bash"),
+    ("pip list -o", "git_bash"),
+    ("pip list --uptodate", "git_bash"),
+    ("pip list -u", "git_bash"),
+    ("pip list --index-url https://example.com/simple", "git_bash"),
+    ("pip list -i https://example.com/simple", "git_bash"),
+    ("pip list --extra-index-url https://example.com/simple", "git_bash"),
+    ("pip list --proxy http://127.0.0.1:8080", "git_bash"),
+    ("pip list --cert cert.pem", "git_bash"),
+    ("pip list --client-cert client.pem", "git_bash"),
+    ("pip list --cache-dir cache", "git_bash"),
+    ("pip list --find-links wheels", "git_bash"),
+    ("pip list --form=json", "git_bash"),
+    ("pip list --format", "git_bash"),
+    ("pip list --format=invalid", "git_bash"),
+    ("pip list -lo", "git_bash"),
+    ("pip list extra_positional", "git_bash"),
+    ("pip freeze -r requirements.txt", "git_bash"),
+    ("pip freeze --path ./site", "git_bash"),
+    ("pip show", "git_bash"),
+    ("pip show -f", "git_bash"),
+    ("pip show --unknown pydantic", "git_bash"),
+    # uv non-existent or extra-flag subcommands fail closed
+    ("uv list", "git_bash"),
+    ("uv list --log canary.ps1", "git_bash"),
+    ("uv freeze", "git_bash"),
+    ("uv show pydantic", "git_bash"),
+    ("uv pip list --log canary.ps1", "git_bash"),
+    # npm / pnpm / yarn side-effecting, network, or non-allowlisted flags
+    ("npm list --logs-dir out", "git_bash"),
+    ("npm list --logs-dir=out", "git_bash"),
+    ("npm list --userconfig .npmrc", "git_bash"),
+    ("npm list --globalconfig npmrc", "git_bash"),
+    ("npm list --cache cache_dir", "git_bash"),
+    ("npm list --registry https://registry.example.com", "git_bash"),
+    ("npm list --prefix other_dir", "git_bash"),
+    ("npm list --depth -1", "git_bash"),
+    ("npm list --depth=-1", "git_bash"),
+    ("npm list --depth=abc", "git_bash"),
+    ("npm list --depth", "git_bash"),
+    ("npm list --dep=0", "git_bash"),
+    ("npm ls -la", "git_bash"),
+    ("npm outdated", "git_bash"),
+    ("pnpm outdated", "git_bash"),
+    ("yarn outdated", "git_bash"),
+    ("pnpm list --logs-dir out", "git_bash"),
+    ("yarn list --registry https://registry.example.com", "git_bash"),
+])
+def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
+    command: str,
+    shell: str,
+    sandbox: Sandbox,
+    settings: Settings,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "high_risk", (command, shell, risk)
+
+
+@pytest.mark.parametrize("command,shell", [
+    ("pip --version", "git_bash"),
+    ("pip -V", "git_bash"),
+    ("pip3 --version", "git_bash"),
+    ("uv --version", "git_bash"),
+    ("uv -V", "git_bash"),
+    ("pip list", "git_bash"),
+    ("pip list --format=json", "git_bash"),
+    ("pip list --format json", "git_bash"),
+    ('pip list --format="json"', "pwsh"),
+    ("pip list --local --not-required", "git_bash"),
+    ("pip list -l -e", "git_bash"),
+    ("pip list --exclude-editable", "git_bash"),
+    ("pip list --include-editable --user", "git_bash"),
+    ("pip show pydantic", "git_bash"),
+    ("pip show -f pydantic httpx", "git_bash"),
+    ("pip show --files pydantic", "git_bash"),
+    ("pip freeze", "git_bash"),
+    ("pip freeze --local --exclude-editable", "git_bash"),
+    ("npm --version", "git_bash"),
+    ("npm -v", "git_bash"),
+    ("pnpm --version", "git_bash"),
+    ("yarn -v", "git_bash"),
+    ("npm list", "git_bash"),
+    ("npm ls", "git_bash"),
+    ("npm list --depth=0", "git_bash"),
+    ("npm list --depth 0 --json", "git_bash"),
+    ('npm list --depth="0"', "pwsh"),
+    ("npm list --prod --long react", "git_bash"),
+    ("pnpm list --depth=0 @types/node", "git_bash"),
+    ("yarn list --depth=1 --dev", "git_bash"),
+])
+def test_classifier_allows_safe_pkg_manager_readonly_commands(
+    command: str,
+    shell: str,
+    sandbox: Sandbox,
+    settings: Settings,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "read_only", (command, shell, risk)
+
+
+async def test_pip_log_flag_blocked_by_tool_guard_without_file_mutation(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from src.mcp_server.server import build_service
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    canary_create = ws / "canary.ps1"
+    existing_file = ws / "existing.sh"
+    existing_file.write_text("#!/bin/sh\necho original\n", encoding="utf-8")
+
+    store.set(default_shell="git_bash", enabled_shells=["git_bash", "pwsh"], gemini_decision_enabled=True)
+    service = build_service(settings, store)
+
+    async def deny_high_risk(*_args: object, **_kwargs: object) -> dict[str, object]:
+        return {"decision": "deny", "confidence": 1.0, "reason": "policy_denied"}
+
+    service.deps.guard._reviewer = deny_high_risk  # type: ignore[assignment]
+
+    for cmd in ("pip list --log canary.ps1", "pip list --log existing.sh"):
+        risk, _ = classify_command(cmd, "git_bash", service.deps.sandbox, cwd=ws)
+        assert risk == "high_risk", (cmd, risk)
+        with pytest.raises(ToolError, match="本地复核拒绝了本次操作"):
+            await service.server.call_tool("run_bash", {"command": cmd, "cwd": str(ws)})
+
+    assert not canary_create.exists()
+    assert existing_file.read_text(encoding="utf-8") == "#!/bin/sh\necho original\n"
+
+
