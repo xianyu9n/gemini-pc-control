@@ -3403,7 +3403,9 @@ def test_classifier_rejects_uniq_output_operands_and_elevates_critical_targets(
         "printf 'x\\n' | uniq - payload.ps1",
         "printf 'x\\n' | uniq -- - -.sh",
         "printf 'x\\n' | uniq -1 -- - -.sh",
-        f"printf 'x\\n' | uniq - {tmp_path / 'outside_write.txt'}",
+        f"printf 'x\\n' | uniq - {(tmp_path / 'outside_write.txt').as_posix()}",
+        f"printf 'x\\n' | uniq - '{tmp_path / 'outside_write.txt'}'",
+        "printf 'x\\n' | uniq - ../outside_write.txt",
     ]
     for cmd in critical_cmds:
         risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
