@@ -22,7 +22,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from .command_guard import check_command
-from .sandbox import Sandbox, SecurityError, translate_msys_path
+from .sandbox import Sandbox, SecurityError, is_critical_write_target, translate_msys_path
 from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_tokens
 
 CommandRisk = Literal["read_only", "high_risk", "critical"]
@@ -78,6 +78,19 @@ _DU_FORBIDDEN_LONG_FLAGS = ("--dereference", "--files0-from", "--exclude-from")
 _WC_FORBIDDEN_LONG_FLAGS = ("--files0-from",)
 _DATE_FORBIDDEN_SHORT_FLAGS = "fs"
 _DATE_FORBIDDEN_LONG_FLAGS = ("--file", "--set")
+_UNIQ_SHORT_BOOL_FLAGS = frozenset({"c", "d", "D", "i", "u", "z"})
+_UNIQ_SHORT_VALUE_FLAGS = frozenset({"f", "s", "w"})
+_UNIQ_LONG_BOOL_FLAGS = frozenset({
+    "--count",
+    "--repeated",
+    "--ignore-case",
+    "--unique",
+    "--zero-terminated",
+    "--help",
+    "--version",
+})
+_UNIQ_LONG_OPTVAL_FLAGS = frozenset({"--all-repeated", "--group"})
+_UNIQ_LONG_VALUE_FLAGS = frozenset({"--skip-fields", "--skip-chars", "--check-chars"})
 
 _BASH_READONLY_CMDS = frozenset({
     "pwd", "ls", "ll", "dir", "tree", "cat", "head", "tail", "wc",
@@ -364,6 +377,147 @@ def _has_forbidden_flags(
     return False
 
 
+def _parse_uniq_operands(args: list[str]) -> list[str] | None:
+    """Conservatively parse GNU ``uniq`` options and return positional operands.
+
+    Returns ``None`` on unknown, abbreviated, or malformed option structures so
+    callers can fail closed.
+    """
+    operands: list[str] = []
+    after_double_dash = False
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if after_double_dash:
+            operands.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            after_double_dash = True
+            idx += 1
+            continue
+        if tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+            idx += 1
+            continue
+        if tok.startswith("--"):
+            if "=" in tok:
+                opt, val = tok.split("=", 1)
+                if not val:
+                    return None
+                if opt in _UNIQ_LONG_VALUE_FLAGS or opt in _UNIQ_LONG_OPTVAL_FLAGS:
+                    idx += 1
+                    continue
+                return None
+            if tok in _UNIQ_LONG_BOOL_FLAGS or tok in _UNIQ_LONG_OPTVAL_FLAGS:
+                idx += 1
+                continue
+            if tok in _UNIQ_LONG_VALUE_FLAGS:
+                if idx + 1 >= n:
+                    return None
+                idx += 2
+                continue
+            return None
+        # Short option cluster (e.g. -c, -ci, -f 1, -f1, -cf1, -cf 1)
+        pos = 1
+        consumed_next = False
+        while pos < len(tok):
+            ch = tok[pos]
+            if ch in _UNIQ_SHORT_BOOL_FLAGS:
+                pos += 1
+                continue
+            if ch in _UNIQ_SHORT_VALUE_FLAGS:
+                if pos + 1 < len(tok):
+                    # Value is attached to the short option (rest of token)
+                    break
+                if idx + 1 >= n:
+                    return None
+                consumed_next = True
+                break
+            return None
+        idx += 2 if consumed_next else 1
+    return operands
+
+
+def _is_uniq_readonly(args: list[str]) -> bool:
+    """Allow ``uniq`` as read-only only when at most one positional operand is given."""
+    operands = _parse_uniq_operands(args)
+    return operands is not None and len(operands) <= 1
+
+
+def _check_critical_write_target(
+    raw: str,
+    *,
+    sandbox: Sandbox | None,
+    cwd: Path | None,
+) -> str | None:
+    """Return a critical reason if writing to *raw* hits an L3-protected target."""
+    cleaned = _strip_wrapping_quotes(raw).strip()
+    if not cleaned or cleaned == "-":
+        return None
+    translated = translate_msys_path(cleaned)
+    raw_path = Path(translated)
+    reason = is_critical_write_target(raw_path)
+    if reason is not None:
+        return reason
+    if "\\" in translated and os.name != "nt":
+        reason = is_critical_write_target(Path(translated.replace("\\", "/")))
+        if reason is not None:
+            return reason
+    expanded = os.path.expanduser(translated) if translated.startswith("~") else translated
+    expanded_path = Path(expanded)
+    candidate = expanded_path if expanded_path.is_absolute() else (cwd / expanded_path if cwd is not None else None)
+    if candidate is not None:
+        reason = is_critical_write_target(candidate)
+        if reason is not None:
+            return reason
+        try:
+            resolved = Path(os.path.realpath(str(candidate)))
+        except OSError:
+            return None
+        reason = is_critical_write_target(resolved)
+        if reason is not None:
+            return reason
+        if sandbox is not None:
+            try:
+                sandbox.check_write(str(candidate))
+            except SecurityError:
+                return f"写入受保护或越权目标路径 ({cleaned})，需要 PIN 确认"
+    return None
+
+
+def _uniq_critical_write_reason(
+    args: list[str],
+    *,
+    sandbox: Sandbox | None,
+    cwd: Path | None,
+) -> str | None:
+    """Return a critical reason when a file-writing ``uniq`` targets a critical path."""
+    operands = _parse_uniq_operands(args)
+    if operands is not None:
+        if len(operands) < 2:
+            return None
+        for target in operands[1:]:
+            reason = _check_critical_write_target(target, sandbox=sandbox, cwd=cwd)
+            if reason is not None:
+                return reason
+        return None
+
+    # Unparseable/obsolete options: inspect all non-option tokens (and all tokens after --)
+    after_double_dash = False
+    for tok in args:
+        if not after_double_dash and tok == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and tok.startswith("-") and tok != "-":
+            continue
+        reason = _check_critical_write_target(tok, sandbox=sandbox, cwd=cwd)
+        if reason is not None:
+            return reason
+    return None
+
+
 def _is_git_readonly(args: list[str]) -> bool:
     """Allow only git invocations that never read repository .git/config.
 
@@ -493,6 +647,8 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
         if _has_forbidden_flags(args, short_chars="v"):
             return False
         return True
+    if cmd == "uniq":
+        return _is_uniq_readonly(args)
     return cmd in _BASH_READONLY_CMDS
 
 
@@ -1303,6 +1459,10 @@ def _is_critical_segment(
         if sandbox is not None and _is_safe_find_tmp_delete(rest, sandbox, cwd=cwd):
             return None
         return "高危 find 执行/删除/写文件操作，需要 PIN 确认"
+    if cmd == "uniq":
+        uniq_reason = _uniq_critical_write_reason(rest, sandbox=sandbox, cwd=cwd)
+        if uniq_reason is not None:
+            return uniq_reason
     if cmd == "git" and _has_git_critical_flag(rest):
         return "高危 git 配置/执行覆盖参数，需要 PIN 确认"
     if _PYTHON_CMD_RE.fullmatch(cmd):
