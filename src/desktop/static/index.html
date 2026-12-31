@@ -457,6 +457,7 @@ td.right { text-align:right; }
         if (document.hidden) return;
         pollers.system.run(false);
         pollers.tasks.run(false);
+        scheduleLeaseCountdown();
         refreshLeases();
         refreshUndo();
         pollers.tunnel.schedule();
@@ -1164,9 +1165,12 @@ td.right { text-align:right; }
   var activeLeases = [];
   var leasesSyncedAt = 0;
   var leaseCountdownTimer = null;
-  var leaseExpiryReconciled = false;
+  var leaseRevision = 0;
+  var leaseRetryAt = 0;
+  var leaseRetryDelay = 1000;
   var leaseLabels = [];
   var undoRefreshTimer = null;
+  var undoDirty = false;
 
   function clearLeaseCountdown() {
     if (leaseCountdownTimer !== null) {
@@ -1191,24 +1195,15 @@ td.right { text-align:right; }
     leaseCountdownTimer = null;
     if (document.hidden || !activeLeases.length) return;
     var nowMs = Date.now();
-    var elapsedSec = leasesSyncedAt > 0 ? Math.max(0, Math.floor((nowMs - leasesSyncedAt) / 1000)) : 0;
-    var needsReconcile = false;
-    var anyPending = false;
+    var expired = false;
     leaseLabels.forEach(function (item) {
-      var base = Number(item.lease && item.lease.remaining_sec || 0);
-      var rem = Math.max(0, base - elapsedSec);
+      var rem = computeLeaseRemainingSec(item.lease, nowMs);
       item.el.textContent = (item.lease.summary || item.lease.lease_id) + ' · 剩余 ' + rem + 's';
-      if (elapsedSec > base) needsReconcile = true;
-      else anyPending = true;
+      if (rem === 0) expired = true;
     });
-    if (needsReconcile && !leaseExpiryReconciled) {
-      leaseExpiryReconciled = true;
-      refreshLeases();
-      return;
-    }
-    if (anyPending && !document.hidden) {
-      scheduleLeaseCountdown();
-    }
+    // Keep the local clock running even when calibration is slow or fails.
+    scheduleLeaseCountdown();
+    if (expired && nowMs >= leaseRetryAt && !inflight.leases) refreshLeases();
   }
 
   function renderLeases() {
@@ -1249,7 +1244,9 @@ td.right { text-align:right; }
   function applyLeases(leases) {
     activeLeases = Array.isArray(leases) ? leases.slice() : [];
     leasesSyncedAt = Date.now();
-    leaseExpiryReconciled = false;
+    leaseRevision++;
+    leaseRetryAt = 0;
+    leaseRetryDelay = 1000;
     renderLeases();
     scheduleLeaseCountdown();
   }
@@ -1257,18 +1254,21 @@ td.right { text-align:right; }
   function refreshLeases(force) {
     if (!force && document.hidden) return Promise.resolve();
     return runGuarded('leases', function () {
+      var revision = leaseRevision;
       return fetchJson(API + '/leases').then(function (data) {
-        applyLeases(data.leases || []);
-      }).catch(function () {});
+        if (revision === leaseRevision) applyLeases(data.leases || []);
+      }).catch(function () {
+        if (revision !== leaseRevision) return;
+        leaseRetryAt = Date.now() + leaseRetryDelay;
+        leaseRetryDelay = Math.min(leaseRetryDelay * 2, 30000);
+      });
     });
   }
 
   function scheduleUndoRefresh() {
-    if (document.hidden) return;
-    if (undoRefreshTimer !== null) {
-      clearTimeout(undoRefreshTimer);
-      undoRefreshTimer = null;
-    }
+    undoDirty = true;
+    // The first event sets the deadline. Further events cannot postpone it.
+    if (document.hidden || inflight.undo || undoRefreshTimer !== null) return;
     undoRefreshTimer = setTimeout(function () {
       undoRefreshTimer = null;
       refreshUndo();
@@ -1277,6 +1277,13 @@ td.right { text-align:right; }
 
   function refreshUndo(force) {
     if (!force && document.hidden) return Promise.resolve();
+    if (inflight.undo) {
+      undoDirty = true;
+      return inflight.undo;
+    }
+    clearTimeout(undoRefreshTimer);
+    undoRefreshTimer = null;
+    undoDirty = false;
     return runGuarded('undo', function () {
       return fetchJson(API + '/undo?limit=8').then(function (data) {
         var container = el('undo-list');
@@ -1310,6 +1317,8 @@ td.right { text-align:right; }
           container.appendChild(row);
         });
       }).catch(function () {});
+    }).finally(function () {
+      if (undoDirty) scheduleUndoRefresh();
     });
   }
 
