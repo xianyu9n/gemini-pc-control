@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
-import stat as stat_mod
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -15,11 +14,9 @@ from ..security.sandbox import Sandbox, is_critical_write_target, is_within
 from ..security.undo import (
     DEFAULT_MAX_ENTRIES,
     DEFAULT_MAX_TOTAL_BYTES,
-    StatSignature,
     UndoEntry,
     UndoStore,
-    _is_mtime_safe,
-    _stat_signature,
+    matches_file_image,
 )
 
 # Serialize bridge mutations (not guest execution); late worker writes must not
@@ -34,30 +31,6 @@ class _Change:
     after_hash: str
     undo: UndoEntry
     new_dirs: list[Path]
-
-
-def _same_image(
-    target: Path,
-    expected: str | None,
-    *,
-    expected_stat: StatSignature | None = None,
-) -> bool:
-    if expected is None:
-        return not os.path.lexists(target)
-    try:
-        st = target.lstat()
-    except OSError:
-        return False
-    if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
-        return False
-    if (
-        expected_stat is not None
-        and _stat_signature(st) == expected_stat
-        and _is_mtime_safe(st.st_mtime_ns)
-    ):
-        return True
-    with target.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest() == expected
 
 
 class WriteJournal:
@@ -78,15 +51,9 @@ class WriteJournal:
             raise PermissionError("workspace scope changed")
         return checked
 
-    def _validate(
-        self,
-        target: Path,
-        expected: str | None,
-        *,
-        expected_stat: StatSignature | None = None,
-    ) -> None:
+    def _validate(self, target: Path, expected: str | None, *, size: int | None = None) -> None:
         checked = self._validate_path(target)
-        if not _same_image(checked, expected, expected_stat=expected_stat):
+        if not matches_file_image(checked, expected, size=size):
             raise RuntimeError("concurrent edit; refusing to overwrite")
 
     def write(
@@ -129,7 +96,7 @@ class WriteJournal:
                 target,
                 payload,
                 newline=newline,
-                before_replace=lambda: self._validate(target, expected, expected_stat=entry.preimage_stat),
+                before_replace=lambda: self._validate(target, expected, size=size),
             )
             self._changes.append(_Change(target, before, after_hash, entry, parents))
         self._latest[target] = after_hash

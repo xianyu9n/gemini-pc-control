@@ -40,33 +40,22 @@ def _stat_signature(st: os.stat_result) -> StatSignature:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _mtime_granularity_ns(mtime_ns: int) -> int:
-    """Conservative filesystem timestamp granularity in nanoseconds."""
-    if mtime_ns % 1_000_000_000 == 0:
-        return 2_000_000_000
-    if mtime_ns % 1_000_000 == 0:
-        return 20_000_000
-    return 20_000_000 if os.name == "nt" else 5_000_000
+def matches_file_image(target: Path, expected: str | None, *, size: int | None = None) -> bool:
+    """Compare content immediately before replacement, even for old, restored mtimes."""
+    if expected is None:
+        return not os.path.lexists(target)
+    try:
+        st = target.lstat()
+        if not stat_mod.S_ISREG(st.st_mode) or (size is not None and st.st_size != size):
+            return False
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        return digest == expected and _stat_signature(target.lstat()) == _stat_signature(st)
+    except OSError:
+        return False
 
 
-def _is_mtime_safe(mtime_ns: int, now_ns: int | None = None) -> bool:
-    """True only when mtime_ns is strictly older than the FS timestamp granularity window."""
-    current = time.time_ns() if now_ns is None else now_ns
-    return (current - mtime_ns) >= _mtime_granularity_ns(mtime_ns)
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        while True:
-            chunk = handle.read(65536)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _copy_and_sha256(src: Path | str, dst: Path | str) -> tuple[str, int, os.stat_result]:
+def _copy_and_sha256(src: Path | str, dst: Path | str) -> tuple[str, int]:
     """Stream-copy src to dst while computing SHA-256 in a single pass, preserving metadata."""
     digest = hashlib.sha256()
     total = 0
@@ -78,9 +67,8 @@ def _copy_and_sha256(src: Path | str, dst: Path | str) -> tuple[str, int, os.sta
             writer.write(chunk)
             digest.update(chunk)
             total += len(chunk)
-        src_stat = os.fstat(reader.fileno())
     shutil.copystat(src, dst)
-    return digest.hexdigest(), total, src_stat
+    return digest.hexdigest(), total
 
 
 @dataclass
@@ -97,26 +85,11 @@ class UndoEntry:
     sha256_after: str | None = None
     staged: bool = False
     retry_after: str | None = None
-    preimage_stat: StatSignature | None = None
 
     def matches_preimage(self, target: Path) -> bool:
-        if not self.existed:
-            return not os.path.lexists(target)
-        try:
-            st = os.lstat(target)
-        except OSError:
+        if self.existed and self.sha256_before is None:
             return False
-        if not stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISLNK(st.st_mode):
-            return False
-        if st.st_size != self.size_bytes:
-            return False
-        if (
-            self.preimage_stat is not None
-            and _stat_signature(st) == self.preimage_stat
-            and _is_mtime_safe(st.st_mtime_ns)
-        ):
-            return True
-        return _file_sha256(target) == self.sha256_before
+        return matches_file_image(target, self.sha256_before, size=self.size_bytes)
 
     def public_view(self) -> dict[str, Any]:
         return {
@@ -166,7 +139,6 @@ class UndoStore:
         backup_path: str | None = None
         size_bytes = 0
         sha_before: str | None = None
-        preimage_sig: StatSignature | None = None
 
         if existed:
             try:
@@ -195,14 +167,11 @@ class UndoStore:
                         if preimage_sha256 is not None
                         else hashlib.sha256(preimage_bytes).hexdigest()
                     )
-                    preimage_sig = _stat_signature(st)
                 else:
-                    sha_before, size_bytes, copied_stat = _copy_and_sha256(target, dest)
+                    sha_before, size_bytes = _copy_and_sha256(target, dest)
                     if size_bytes > self._max_file_bytes:
                         self._unlink_backup(str(dest))
                         return None
-                    if is_reg and _stat_signature(st) == _stat_signature(copied_stat):
-                        preimage_sig = _stat_signature(copied_stat)
                 backup_path = str(dest)
             except OSError as exc:
                 self._unlink_backup(str(dest))
@@ -219,7 +188,6 @@ class UndoStore:
             sha256_before=sha_before,
             created_at=now,
             staged=True,
-            preimage_stat=preimage_sig,
         )
         if not staged:
             self.publish([entry])
@@ -323,7 +291,7 @@ class UndoStore:
         def verify_target() -> None:
             if entry.sha256_after is not None and (
                 target != Path(entry.path) or sandbox.check_write(entry.path) != target
-                or not target.is_file() or target.is_symlink() or _file_sha256(target) != entry.sha256_after
+                or not matches_file_image(target, entry.sha256_after)
             ):
                 raise ValueError("文件在写入后发生变化，拒绝覆盖: " + entry_id)
 
@@ -334,7 +302,7 @@ class UndoStore:
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.parent / (".undo-restore-" + secrets.token_hex(6) + ".tmp")
             try:
-                copied_sha, _, _ = _copy_and_sha256(entry.backup_path, tmp)
+                copied_sha, _ = _copy_and_sha256(entry.backup_path, tmp)
                 if entry.sha256_before is not None and copied_sha != entry.sha256_before:
                     raise ValueError("备份校验失败: " + entry_id)
                 verify_target()

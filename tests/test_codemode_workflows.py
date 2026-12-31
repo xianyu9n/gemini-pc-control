@@ -653,7 +653,19 @@ async def test_write_text_skips_unified_diff_on_real_write_and_keeps_dry_run_dif
 async def test_same_size_same_tick_concurrent_edit_is_rejected(
     mcp: McpEnv, monkeypatch, mode: str,
 ) -> None:
+    await _check_restored_mtime(mcp, monkeypatch, mode, 0)
+
+
+@pytest.mark.parametrize("mode", ["atomic", "edit_file", "edit_without_backup"])
+async def test_same_size_concurrent_edit_with_old_mtime(mcp: McpEnv, monkeypatch, mode: str) -> None:
+    if mode == "edit_without_backup":
+        monkeypatch.setattr(mcp.deps.undo, "snapshot_before_write", lambda *a, **kw: None)
+    await _check_restored_mtime(mcp, monkeypatch, mode, 60_000_000_000)
+
+
+async def _check_restored_mtime(mcp: McpEnv, monkeypatch, mode: str, age_ns: int) -> None:
     import os
+    import time
 
     from src.codemode import transaction
     from src.mcp_server import tools_fs
@@ -667,13 +679,15 @@ async def test_same_size_same_tick_concurrent_edit_is_rejected(
             st = os.lstat(target)
             target.write_text("INITIAL", encoding="utf-8")
             os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
-            before_replace()
+            with monkeypatch.context() as clock:
+                clock.setattr(time, "time_ns", lambda: st.st_mtime_ns + age_ns)
+                before_replace()
         original(path, content, newline=newline, before_replace=recheck)
 
     module = transaction if mode == "atomic" else tools_fs
     monkeypatch.setattr(module, "_atomic_write_text", overwrite_same_size_same_mtime)
 
-    if mode == "edit_file":
+    if mode in {"edit_file", "edit_without_backup"}:
         from mcp.server.mcpserver.exceptions import ToolError
 
         with pytest.raises(ToolError, match="发生变化"):
@@ -684,6 +698,8 @@ async def test_same_size_same_tick_concurrent_edit_is_rejected(
             await bridge.dispatch("ws.write_text", {"path": target.name, "content": "updated"})
         bridge.journal.finish(rollback=True)
     assert target.read_text(encoding="utf-8") == "INITIAL"
+    assert not mcp.deps.undo.list_entries()
+    assert not list(target.parent.glob(".write-*.tmp"))
 
 
 class _FakePipeWriter:
