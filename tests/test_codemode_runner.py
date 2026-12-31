@@ -649,8 +649,12 @@ def test_guest_bootstrap_skips_unused_stdlib_imports_for_trivial_script() -> Non
         "method": "run",
         "params": {"script": "ws.emit('ok', 1)", "imported_modules": []},
     }) + "\n"
+    flags = [resolve_base_python_executable(), "-I", "-B", "-X", "utf8", "-X", "importtime"]
+    baseline = subprocess.run(
+        [*flags, "-c", "pass"], capture_output=True, text=True, timeout=15, check=True,
+    )
     proc = subprocess.run(
-        [resolve_base_python_executable(), "-I", "-B", "-X", "utf8", "-X", "importtime", str(BOOTSTRAP_PATH)],
+        [*flags, str(BOOTSTRAP_PATH)],
         input=req,
         capture_output=True,
         text=True,
@@ -661,12 +665,21 @@ def test_guest_bootstrap_skips_unused_stdlib_imports_for_trivial_script() -> Non
     assert resp["result"]["ok"] is True
     assert resp["result"]["emitted"] == {"ok": 1}
 
-    imported: set[str] = set()
-    for line in proc.stderr.splitlines():
-        if line.startswith("import time:"):
-            parts = line.split("|")
-            if len(parts) == 3:
-                imported.add(parts[2].strip())
+    def import_trace(stderr: str) -> set[str]:
+        names = {
+            parts[2].strip()
+            for line in stderr.splitlines()
+            if line.startswith("import time:") and len(parts := line.split("|")) == 3
+        }
+        assert "encodings" in names, "missing interpreter import trace"
+        return names
+
+    # Isolated mode can still run system site initialization. Measure only
+    # imports added by the guest, with exactly the same interpreter flags.
+    startup = import_trace(baseline.stderr)
+    guest = import_trace(proc.stderr)
+    assert "json" in guest
+    imported = guest - startup
 
     skipped_modules = {
         "ast",
