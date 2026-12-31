@@ -470,7 +470,7 @@ class WorkspaceBridge:
                 raise RuntimeError("concurrent edit; refusing to overwrite")
             _atomic_write_text(
                 target, payload, newline=newline,
-                before_replace=lambda: _validate_staged_write(self.deps, target, entry),
+                before_replace=lambda: _validate_staged_write(self.deps, target, entry, before_sha=before_sha),
             )
         return entry.id if entry is not None else None
 

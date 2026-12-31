@@ -30,7 +30,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent, ToolAnnotations
 
 from ..security.sandbox import is_critical_write_target, is_reparse_or_symlink, is_within
-from ..security.undo import UndoEntry
+from ..security.undo import UndoEntry, matches_file_image
 from .common import ToolDeps, compact_json_text
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
@@ -98,10 +98,17 @@ def _read_bytes_with_stat(target: Path) -> tuple[bytes, os.stat_result | None]:
     return raw, None
 
 
-def _validate_staged_write(deps: ToolDeps, target: Path, entry: UndoEntry | None) -> None:
+def _validate_staged_write(
+    deps: ToolDeps, target: Path, entry: UndoEntry | None, *, before_sha: str | None = None,
+) -> None:
     if deps.sandbox.check_write(str(target)) != target:
         raise ToolError("写入路径发生变化，已拒绝覆盖: " + str(target))
-    if entry is not None and not entry.matches_preimage(target):
+    # Backup storage may be unavailable. An edit still has its original digest.
+    if entry is not None:
+        unchanged = entry.matches_preimage(target)
+    else:
+        unchanged = before_sha is None or matches_file_image(target, before_sha)
+    if not unchanged:
         raise ToolError("文件在读取后发生变化，已拒绝覆盖: " + str(target))
 
 
@@ -442,7 +449,7 @@ def edit_file(deps: ToolDeps, path: str, old_text: str, new_text: str) -> dict[s
                 raise ToolError("文件在读取后发生变化，已拒绝覆盖: " + str(target))
             _atomic_write_text(
                 target, payload, newline=newline,
-                before_replace=lambda: _validate_staged_write(deps, target, undo_entry),
+                before_replace=lambda: _validate_staged_write(deps, target, undo_entry, before_sha=before_sha),
             )
     except OSError as exc:
         raise ToolError("写入失败: " + str(exc)) from exc
