@@ -383,18 +383,31 @@ def _payload_needs_offload(payload: Any, depth: int = 0) -> bool:
     return _walk(payload, depth)
 
 
-def _estimate_str_bounded(text: str) -> tuple[int, int, float]:
+def _estimate_str_bounded(text: str, *, json_escapes: bool = False) -> tuple[int, int, float]:
+    """Measure both edges exactly and sample the interior with a fixed character budget."""
     n = len(text)
-    if n == 0:
-        return 0, 0, 0.0
-    if n <= _BOUNDED_SAMPLE_CHARS:
-        weighted, _ = _weighted_text_tokens(text)
-        return _utf8_byte_len(text), n, weighted
-    sample = text[:_BOUNDED_SAMPLE_CHARS]
-    scale = n / _BOUNDED_SAMPLE_CHARS
-    est_bytes = int(round(len(sample.encode("utf-8")) * scale))
-    sample_w, _ = _weighted_text_tokens(sample)
-    return est_bytes, n, sample_w * scale
+    width = _BOUNDED_SAMPLE_CHARS
+    if n <= 3 * width:
+        weight, escapes = _weighted_text_tokens(text, include_json_escapes=json_escapes)
+        return _utf8_byte_len(text) + escapes, n + escapes, weight
+
+    # Give headers and trailers their true weight, even if the body uses a
+    # different encoding mix. Take one centered window per interior stratum.
+    edges = text[:width] + text[-width:]
+    middle = n - 2 * width
+    strata = 8
+    span = width // strata
+    chunks = []
+    for i in range(strata):
+        start = width + (2 * i + 1) * middle // (2 * strata) - span // 2
+        chunks.append(text[start : start + span])
+    sample = "".join(chunks)
+    scale = middle / len(sample)
+    edge_weight, edge_esc = _weighted_text_tokens(edges, include_json_escapes=json_escapes)
+    sample_weight, sample_esc = _weighted_text_tokens(sample, include_json_escapes=json_escapes)
+    escapes = edge_esc + round(sample_esc * scale)
+    size = _utf8_byte_len(edges) + round(_utf8_byte_len(sample) * scale)
+    return size + escapes, n + escapes, edge_weight + sample_weight * scale
 
 
 def _estimate_payload_bounded(payload: Any) -> tuple[int, int, int]:
@@ -422,7 +435,7 @@ def _estimate_payload_bounded(payload: Any) -> tuple[int, int, int]:
         if isinstance(obj, bool):
             return (4, 4, 1.0) if obj else (5, 5, 1.25)
         if isinstance(obj, str):
-            b, c, w = _estimate_str_bounded(obj)
+            b, c, w = _estimate_str_bounded(obj, json_escapes=True)
             return b + 2, c + 2, w + 0.70
         if isinstance(obj, (int, float)):
             raw = str(obj)
@@ -449,7 +462,7 @@ def _estimate_payload_bounded(payload: Any) -> tuple[int, int, int]:
                         break
                     nodes += 1
                     inspected += 1
-                    kb, kc, kw = _estimate_str_bounded(k if isinstance(k, str) else str(k))
+                    kb, kc, kw = _estimate_str_bounded(k if isinstance(k, str) else str(k), json_escapes=True)
                     vb, vc, vw = _walk(v, cur_depth + 1)
                     sub_b += kb + 2 + vb
                     sub_c += kc + 2 + vc
@@ -509,23 +522,21 @@ def _estimate_payload_bounded(payload: Any) -> tuple[int, int, int]:
 
 def build_bounded_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
     """Compute bounded O(1) I/O size and token estimates without stalling the event loop."""
-    req_bytes, req_chars, est_req_tokens = _estimate_payload_bounded(arguments) if arguments else (0, 0, 0)
-    res_bytes, res_chars, est_res_tokens = _estimate_payload_bounded(response)
-    return {
-        "request_bytes": req_bytes,
-        "request_chars": req_chars,
-        "est_request_tokens": est_req_tokens,
-        "response_bytes": res_bytes,
-        "response_chars": res_chars,
-        "est_response_tokens": est_res_tokens,
-        "est_total_tokens": est_req_tokens + est_res_tokens,
-    }
+    metrics = _io_metrics(arguments, response, _estimate_payload_bounded)
+    metrics["io_estimated"] = True
+    return metrics
 
 
 def build_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
     """Compute non-sensitive I/O size and estimated token metrics for a single tool_call."""
-    req_bytes, req_chars, est_req_tokens = measure_payload(arguments) if arguments else (0, 0, 0)
-    res_bytes, res_chars, est_res_tokens = measure_payload(response)
+    return _io_metrics(arguments, response, measure_payload)
+
+
+def _io_metrics(
+    arguments: Mapping[str, Any] | None, response: Any, measure: Callable[[Any], tuple[int, int, int]],
+) -> dict[str, int]:
+    req_bytes, req_chars, est_req_tokens = measure(arguments) if arguments else (0, 0, 0)
+    res_bytes, res_chars, est_res_tokens = measure(response)
     return {
         "request_bytes": req_bytes,
         "request_chars": req_chars,
@@ -559,6 +570,9 @@ def _empty_bucket() -> dict[str, int]:
         "error_calls": 0,
         "request_bytes": 0,
         "response_bytes": 0,
+        "estimated_calls": 0,
+        "estimated_request_bytes": 0,
+        "estimated_response_bytes": 0,
         "est_request_tokens": 0,
         "est_response_tokens": 0,
         "est_total_tokens": 0,
@@ -587,8 +601,13 @@ def _accumulate_tool_entry(buckets: dict[str, dict[str, int]], entry: Mapping[st
         req_t = _nonneg_int(detail.get("est_request_tokens"))
         res_t = _nonneg_int(detail.get("est_response_tokens"))
         tot_t = _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t)
-        bucket["request_bytes"] += req_b
-        bucket["response_bytes"] += res_b
+        if detail.get("io_estimated"):
+            bucket["estimated_calls"] += 1
+            bucket["estimated_request_bytes"] += req_b
+            bucket["estimated_response_bytes"] += res_b
+        else:
+            bucket["request_bytes"] += req_b
+            bucket["response_bytes"] += res_b
         bucket["est_request_tokens"] += req_t
         bucket["est_response_tokens"] += res_t
         bucket["est_total_tokens"] += tot_t
@@ -613,14 +632,7 @@ def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, An
             {
                 "tool": tool,
                 "category": category,
-                "calls": calls,
-                "ok_calls": int(stats.get("ok_calls", 0)),
-                "error_calls": int(stats.get("error_calls", 0)),
-                "request_bytes": int(stats.get("request_bytes", 0)),
-                "response_bytes": int(stats.get("response_bytes", 0)),
-                "est_request_tokens": int(stats.get("est_request_tokens", 0)),
-                "est_response_tokens": int(stats.get("est_response_tokens", 0)),
-                "est_total_tokens": tot_tok,
+                **stats,
                 "avg_tokens_per_call": round(tot_tok / calls, 1) if calls else 0.0,
             }
         )
@@ -633,6 +645,9 @@ def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, An
             "calls": c,
             "request_bytes": g["request_bytes"],
             "response_bytes": g["response_bytes"],
+            "estimated_calls": g["estimated_calls"],
+            "estimated_request_bytes": g["estimated_request_bytes"],
+            "estimated_response_bytes": g["estimated_response_bytes"],
             "est_request_tokens": g["est_request_tokens"],
             "est_response_tokens": g["est_response_tokens"],
             "est_total_tokens": g["est_total_tokens"],
@@ -1111,6 +1126,7 @@ class AuditLog:
                     "category": "codemode" if tool in CODEMODE_TOOLS else "regular",
                     "ok": entry.get("ok"),
                     "duration_ms": entry.get("duration_ms"),
+                    **({"io_estimated": True} if detail.get("io_estimated") else {}),
                     "request_bytes": req_b,
                     "response_bytes": res_b,
                     "est_request_tokens": req_t,

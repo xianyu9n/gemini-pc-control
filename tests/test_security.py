@@ -3416,6 +3416,89 @@ def test_weighted_text_tokens_exact_parity_with_reference() -> None:
     assert math.isclose(weighted, 64800 * 0.72, rel_tol=1e-12)
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("a" * 256 + "中" * 20_000, 60_270),
+        ("\n" * 20_000, 40_014),
+        ("\"" * 20_000, 40_014),
+        ("\x01" * 20_000, 120_014),
+    ],
+    ids=["ascii-then-cjk", "newlines", "quotes", "controls"],
+)
+def test_cancel_estimates_account_for_mixed_text_and_json_escapes(content: str, expected: int) -> None:
+    from src.security.audit import build_bounded_io_metrics, build_io_metrics
+
+    args = {"content": content}
+    actual = build_io_metrics(args, "cancelled")
+    estimate = build_bounded_io_metrics(args, "cancelled")
+    assert actual["request_bytes"] == expected
+    assert estimate["request_bytes"] == expected
+    assert estimate["request_chars"] == actual["request_chars"]
+    assert estimate["est_request_tokens"] == actual["est_request_tokens"]
+    assert estimate["io_estimated"] is True and "io_estimated" not in actual
+    escaped = {'key"\n': ["\t" * 20_000]}
+    raw = "\n" * 20_000
+    nested = build_bounded_io_metrics(escaped, raw)
+    assert nested["request_bytes"] == build_io_metrics(escaped, raw)["request_bytes"]
+    assert nested["response_bytes"] == nested["response_chars"] == len(raw)
+
+
+def test_cancel_estimate_limits_inspected_characters_and_nodes() -> None:
+    from src.security.audit import build_bounded_io_metrics
+
+    class MeasuredString(str):
+        inspected = 0
+
+        def __getitem__(self, index):
+            piece = super().__getitem__(index)
+            type(self).inspected += len(piece)
+            return piece
+
+        def encode(self, *args, **kwargs):
+            raise AssertionError("full string encoded on cancellation")
+
+    value = MeasuredString("中" * 3_000_000)
+    result = build_bounded_io_metrics({"content": value}, "cancelled")
+    assert result["request_bytes"] == 9_000_014
+    assert 0 < MeasuredString.inspected <= 1024
+    MeasuredString.inspected = 0
+    result = build_bounded_io_metrics({"content": [value] * 10_000}, "cancelled")
+    assert result["request_bytes"] > 80_000_000_000
+    assert 0 < MeasuredString.inspected <= 32 * 1024
+
+
+def test_cancel_preview_does_not_walk_every_nested_argument(settings, store, tmp_path) -> None:
+    import time
+
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog
+    from src.security.gate import ToolGuard
+
+    class WideList(list):
+        inspected = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.inspected += 1
+                yield item
+
+    values = WideList(["item"] * 10_000)
+    audit = AuditLog(tmp_path / "cancel-preview.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+    try:
+        guard._audit_failure_sync(
+            "write_file", {"items": values, "token": "example-value"}, "cancelled", None, None, time.perf_counter(),
+        )
+        entry = audit.tail(1)[0]
+        assert entry["detail"]["io_estimated"] is True
+        assert values.inspected <= 32
+        assert "example-value" not in str(entry["arguments"])
+    finally:
+        audit.close()
+
+
 async def test_cancel_audit_uses_bounded_sync_fallback_for_oversized_arguments(
     settings: Settings,
     store: StateStore,
@@ -3474,6 +3557,13 @@ async def test_cancel_audit_uses_bounded_sync_fallback_for_oversized_arguments(
         assert entry_big["detail"]["request_bytes"] > 8_000_000
         assert entry_big["detail"]["request_chars"] > 3_000_000
         assert entry_big["detail"]["est_request_tokens"] > 0
+        assert entry_big["detail"]["io_estimated"] is True
+        stats = audit.token_stats()
+        assert stats["recent"][-1]["io_estimated"] is True
+        for scope in ("ring", "session"):
+            for row in (stats[scope]["totals"], stats[scope]["by_tool"][0], stats[scope]["comparison"]["regular"]):
+                assert row["estimated_calls"] == 1 and row["request_bytes"] == 0
+                assert row["estimated_request_bytes"] == entry_big["detail"]["request_bytes"]
 
         # 2. Small cancelled arguments still use exact synchronous build_io_metrics
         started_small = asyncio.Event()
@@ -3496,6 +3586,13 @@ async def test_cancel_audit_uses_bounded_sync_fallback_for_oversized_arguments(
         assert entry_small["ok"] is False
         assert entry_small["error"] == "cancelled"
         assert entry_small["detail"]["request_bytes"] > 0
+        assert not entry_small["detail"].get("io_estimated")
+        stats = audit.token_stats()
+        for scope in ("ring", "session"):
+            totals = stats[scope]["totals"]
+            assert totals["calls"] == 2 and totals["estimated_calls"] == 1
+            assert totals["request_bytes"] == entry_small["detail"]["request_bytes"]
+            assert totals["estimated_request_bytes"] == entry_big["detail"]["request_bytes"]
     finally:
         audit.close()
 

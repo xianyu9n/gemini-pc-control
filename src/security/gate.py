@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import time
+from itertools import islice
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, Mapping, Sequence
 
@@ -22,8 +23,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
-from .approval import ApprovalQueue, redact_arguments
+from .approval import MAX_PREVIEW_CHARS, ApprovalQueue, redact_arguments
 from .audit import (
+    _ASYNC_OFFLOAD_CONTAINER_THRESHOLD,
     AuditLog,
     _payload_needs_offload,
     async_build_io_metrics,
@@ -366,6 +368,13 @@ class ToolGuard:
     ) -> None:
         if (arguments and _payload_needs_offload(arguments)) or _payload_needs_offload(error):
             detail: dict[str, Any] = build_bounded_io_metrics(arguments, error)
+            # The display redactor normally descends into every container.
+            # Bound that work too, without changing the arguments used by policy.
+            arguments = {
+                name: value if isinstance(value, (str, int, float, bool, type(None))) else "[omitted]"
+                for name, value in islice(arguments.items(), _ASYNC_OFFLOAD_CONTAINER_THRESHOLD)
+                if isinstance(name, str) and len(name) <= MAX_PREVIEW_CHARS
+            }
         else:
             detail = build_io_metrics(arguments, error)
         self._record_failure(
