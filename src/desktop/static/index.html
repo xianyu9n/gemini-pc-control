@@ -349,9 +349,7 @@ td.right { text-align:right; }
   var POLL_SYSTEM_MS = 10000;
   var POLL_TASKS_ACTIVE_MS = 2500;
   var POLL_TASKS_IDLE_MS = 15000;
-  var POLL_LEASES_ACTIVE_MS = 2500;
   var POLL_TUNNEL_MS = 15000;
-  var POLL_UNDO_MS = 15000;
   var POLL_RELOAD_MS = 15000;
   var VISIBILITY_DEBOUNCE_MS = 150;
 
@@ -359,7 +357,6 @@ td.right { text-align:right; }
   var pollers = {};
   var visibilityTimer = null;
   var hasRunningTasks = false;
-  var hasActiveLeases = false;
 
   function runGuarded(key, taskFn) {
     if (inflight[key]) return inflight[key];
@@ -424,9 +421,7 @@ td.right { text-align:right; }
   function boot() {
     createPoller('system', refreshSystem, function () { return POLL_SYSTEM_MS; });
     createPoller('tasks', refreshTasks, function () { return hasRunningTasks ? POLL_TASKS_ACTIVE_MS : POLL_TASKS_IDLE_MS; });
-    createPoller('leases', refreshLeases, function () { return hasActiveLeases ? POLL_LEASES_ACTIVE_MS : 0; });
     createPoller('tunnel', refreshTunnel, function () { return POLL_TUNNEL_MS; });
-    createPoller('undo', refreshUndo, function () { return POLL_UNDO_MS; });
     createPoller('reload', refreshReload, function () { return reloadUnsupported ? 0 : POLL_RELOAD_MS; });
 
     refreshState();
@@ -435,8 +430,8 @@ td.right { text-align:right; }
     pollers.tasks.run(true);
     refreshAudit();
     refreshTokenStats(true);
-    pollers.leases.run(true);
-    pollers.undo.run(true);
+    refreshLeases(true);
+    refreshUndo(true);
     pollers.reload.run(true);
     bindControls();
     bindStream();
@@ -450,6 +445,11 @@ td.right { text-align:right; }
         clearTimeout(tokenStatsTimer);
         tokenStatsTimer = null;
       }
+      if (undoRefreshTimer !== null) {
+        clearTimeout(undoRefreshTimer);
+        undoRefreshTimer = null;
+      }
+      clearLeaseCountdown();
       clearAllPollers();
       if (document.hidden) return;
       visibilityTimer = setTimeout(function () {
@@ -457,8 +457,8 @@ td.right { text-align:right; }
         if (document.hidden) return;
         pollers.system.run(false);
         pollers.tasks.run(false);
-        pollers.leases.run(false);
-        pollers.undo.run(false);
+        refreshLeases();
+        refreshUndo();
         pollers.tunnel.schedule();
         if (!reloadUnsupported) pollers.reload.run(false);
         refreshTokenStats();
@@ -1161,51 +1161,124 @@ td.right { text-align:right; }
     return item;
   }
 
-  function refreshLeases() {
-    return runGuarded('leases', function () {
-      return fetchJson(API + '/leases').then(function (data) {
-        var container = el('lease-list');
-        container.textContent = '';
-        var leases = data.leases || [];
-        hasActiveLeases = leases.length > 0;
-        if (!leases.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无生效租约';
-          container.appendChild(empty);
-          return;
-        }
-        leases.forEach(function (lease) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
-          label.title = JSON.stringify(lease);
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.addEventListener('click', function () {
-            postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-              toast('已撤销租约');
-              refreshLeases();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
-        });
-      }).catch(function () {}).finally(function () {
-        if (pollers.leases) {
-          if (hasActiveLeases) pollers.leases.schedule();
-          else pollers.leases.clear();
-        }
+  var activeLeases = [];
+  var leasesSyncedAt = 0;
+  var leaseCountdownTimer = null;
+  var leaseExpiryReconciled = false;
+  var leaseLabels = [];
+  var undoRefreshTimer = null;
+
+  function clearLeaseCountdown() {
+    if (leaseCountdownTimer !== null) {
+      clearTimeout(leaseCountdownTimer);
+      leaseCountdownTimer = null;
+    }
+  }
+
+  function computeLeaseRemainingSec(lease, nowMs) {
+    var base = Number(lease && lease.remaining_sec || 0);
+    var elapsedSec = leasesSyncedAt > 0 ? Math.max(0, Math.floor((nowMs - leasesSyncedAt) / 1000)) : 0;
+    return Math.max(0, base - elapsedSec);
+  }
+
+  function scheduleLeaseCountdown() {
+    clearLeaseCountdown();
+    if (document.hidden || !activeLeases.length) return;
+    leaseCountdownTimer = setTimeout(tickLeaseCountdown, 1000);
+  }
+
+  function tickLeaseCountdown() {
+    leaseCountdownTimer = null;
+    if (document.hidden || !activeLeases.length) return;
+    var nowMs = Date.now();
+    var elapsedSec = leasesSyncedAt > 0 ? Math.max(0, Math.floor((nowMs - leasesSyncedAt) / 1000)) : 0;
+    var needsReconcile = false;
+    var anyPending = false;
+    leaseLabels.forEach(function (item) {
+      var base = Number(item.lease && item.lease.remaining_sec || 0);
+      var rem = Math.max(0, base - elapsedSec);
+      item.el.textContent = (item.lease.summary || item.lease.lease_id) + ' · 剩余 ' + rem + 's';
+      if (elapsedSec > base) needsReconcile = true;
+      else anyPending = true;
+    });
+    if (needsReconcile && !leaseExpiryReconciled) {
+      leaseExpiryReconciled = true;
+      refreshLeases();
+      return;
+    }
+    if (anyPending && !document.hidden) {
+      scheduleLeaseCountdown();
+    }
+  }
+
+  function renderLeases() {
+    var container = el('lease-list');
+    container.textContent = '';
+    leaseLabels = [];
+    if (!activeLeases.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无生效租约';
+      container.appendChild(empty);
+      return;
+    }
+    var nowMs = Date.now();
+    activeLeases.forEach(function (lease) {
+      var row = document.createElement('div');
+      row.className = 'ws-item';
+      var label = document.createElement('span');
+      var rem = computeLeaseRemainingSec(lease, nowMs);
+      label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + rem + 's';
+      label.title = JSON.stringify(lease);
+      leaseLabels.push({ el: label, lease: lease });
+      var btn = document.createElement('button');
+      btn.className = 'small ghost';
+      btn.textContent = '撤销';
+      btn.addEventListener('click', function () {
+        postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
+          toast('已撤销租约');
+          refreshLeases();
+        }).catch(function (err) { toast(err.message); });
       });
+      row.appendChild(label);
+      row.appendChild(btn);
+      container.appendChild(row);
     });
   }
 
-  function refreshUndo() {
+  function applyLeases(leases) {
+    activeLeases = Array.isArray(leases) ? leases.slice() : [];
+    leasesSyncedAt = Date.now();
+    leaseExpiryReconciled = false;
+    renderLeases();
+    scheduleLeaseCountdown();
+  }
+
+  function refreshLeases(force) {
+    if (!force && document.hidden) return Promise.resolve();
+    return runGuarded('leases', function () {
+      return fetchJson(API + '/leases').then(function (data) {
+        applyLeases(data.leases || []);
+      }).catch(function () {});
+    });
+  }
+
+  function scheduleUndoRefresh() {
+    if (document.hidden) return;
+    if (undoRefreshTimer !== null) {
+      clearTimeout(undoRefreshTimer);
+      undoRefreshTimer = null;
+    }
+    undoRefreshTimer = setTimeout(function () {
+      undoRefreshTimer = null;
+      refreshUndo();
+    }, 250);
+  }
+
+  function refreshUndo(force) {
+    if (!force && document.hidden) return Promise.resolve();
     return runGuarded('undo', function () {
-      return fetchJson(API + '/undo').then(function (data) {
+      return fetchJson(API + '/undo?limit=8').then(function (data) {
         var container = el('undo-list');
         container.textContent = '';
         var entries = (data.entries || []).slice(0, 8);
@@ -1251,6 +1324,8 @@ td.right { text-align:right; }
         return;
       }
       refreshState();
+      refreshLeases();
+      refreshUndo();
       if (!reloadUnsupported) refreshReload();
     });
     source.addEventListener('state', function (event) {
@@ -1264,12 +1339,19 @@ td.right { text-align:right; }
         container.insertBefore(auditItem(entry), container.firstChild);
         while (container.children.length > 60) container.removeChild(container.lastChild);
         if (entry && entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();
+        if (entry && (entry.event === 'tool_call' || entry.event === 'undo_restore') && !document.hidden) scheduleUndoRefresh();
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {
       try {
         var payload = JSON.parse(event.data);
-        if (payload && payload.type === 'lease_updated' && !document.hidden) refreshLeases();
+        if (payload && payload.type === 'lease_updated') {
+          if (Array.isArray(payload.leases)) {
+            applyLeases(payload.leases);
+          } else if (!document.hidden) {
+            refreshLeases();
+          }
+        }
       } catch (err) {}
     });
     source.onerror = function () { setClass('pill-app', 'pill warn'); text('pill-app', '事件流重连中…'); };
