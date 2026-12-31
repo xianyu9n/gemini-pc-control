@@ -66,6 +66,7 @@ async def _send_json(send: Any, status: int, payload: dict[str, Any]) -> None:
 
 _QUIET_ADMIN_POLL_PATHS: frozenset[str] = frozenset({
     "/api/audit",
+    "/api/dashboard",
     "/api/leases",
     "/api/ping",
     "/api/reload/status",
@@ -692,15 +693,12 @@ async def _api_ping(request: Request) -> JSONResponse:
     })
 
 
-async def _api_state(request: Request) -> JSONResponse:
-    app_state = request.app.state
-    settings: Settings = app_state.settings
-    store: StateStore = app_state.state_store
+def build_state_payload(settings: Settings, store: StateStore) -> dict[str, Any]:
     shells = {
         "git_bash": Path(r"C:\Program Files\Git\bin\bash.exe").exists(),
         "pwsh": True,
     }
-    return JSONResponse({
+    return {
         "state": store.snapshot(),
         "tunnel": store.tunnel_status,
         "tools": list(TOOL_NAMES),
@@ -713,7 +711,12 @@ async def _api_state(request: Request) -> JSONResponse:
             "mcp_url": settings.mcp_url,
             "tunnel_provider": settings.tunnel_provider,
         },
-    })
+    }
+
+
+async def _api_state(request: Request) -> JSONResponse:
+    app_state = request.app.state
+    return JSONResponse(build_state_payload(app_state.settings, app_state.state_store))
 
 
 def create_admin_app(

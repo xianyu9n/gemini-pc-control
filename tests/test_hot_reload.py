@@ -601,3 +601,126 @@ async def test_source_watcher_stop_cancels_inflight_snapshot_cleanly(tmp_path: P
         release.set()
 
 
+# ---------------------------------------------------------------------------
+# 6. Batched /api/dashboard supervisor enrichment, auth, and error passthrough
+# ---------------------------------------------------------------------------
+async def test_supervisor_dashboard_snapshot_enrichment_and_auth(settings: Settings, store: StateStore) -> None:
+    tunnel = TunnelController(_FakeTunnel(settings), store)
+    await tunnel.start()
+    bootstrap_store = AdminBootstrapStore()
+    bootstrap_code = bootstrap_store.issue()
+
+    supervisor = SupervisorRuntime(
+        settings,
+        store,
+        tunnel,
+        bootstrap_store=bootstrap_store,
+        startup_timeout=25.0,
+        drain_timeout=8.0,
+    )
+    await supervisor.start()
+
+    adm_client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{settings.admin_port}", timeout=20.0, trust_env=False)
+    try:
+        # Unauthenticated requests must be rejected by AdminHostGuard.
+        unauth = await adm_client.get("/api/dashboard?mode=boot")
+        assert unauth.status_code == 401
+
+        bad_token = await adm_client.get("/api/dashboard?mode=boot", headers={"X-Admin-Token": "wrong-token"})
+        assert bad_token.status_code == 401
+
+        # Authenticate via bootstrap cookie (no X-Admin-Token header) to verify cookie forwarding.
+        boot_exchange = await adm_client.get(f"/ui/bootstrap?code={bootstrap_code}", follow_redirects=False)
+        assert boot_exchange.status_code == 303
+        assert "admin_token" in adm_client.cookies
+
+        boot_resp = await adm_client.get("/api/dashboard?mode=boot")
+        assert boot_resp.status_code == 200
+        assert boot_resp.headers["cache-control"] == "no-store"
+        boot_data = boot_resp.json()
+        assert boot_data["mode"] == "boot"
+        assert boot_data["tunnel"]["provider"] == "fake"
+        assert boot_data["tunnel"]["status"] == "online"
+        assert boot_data["reload"]["mode"] == "supervisor"
+        assert boot_data["reload"]["generation"] == 1
+        assert boot_data["reload"]["worker"]["pid"] == supervisor.active_worker.pid  # type: ignore[union-attr]
+        assert boot_data["state"]["config"]["mcp_url"] == settings.mcp_url
+        assert isinstance(boot_data["tasks"]["tasks"], list)
+        assert isinstance(boot_data["leases"]["leases"], list)
+        assert isinstance(boot_data["undo"]["entries"], list)
+        assert isinstance(boot_data["audit"]["entries"], list)
+        assert "session" in boot_data["audit_stats"]
+
+        resume_resp = await adm_client.get("/api/dashboard?mode=resume")
+        assert resume_resp.status_code == 200
+        assert resume_resp.headers["cache-control"] == "no-store"
+        resume_data = resume_resp.json()
+        assert resume_data["mode"] == "resume"
+        assert "state" not in resume_data
+        assert "tunnel" not in resume_data
+        assert "audit" not in resume_data
+        assert resume_data["reload"]["mode"] == "supervisor"
+        assert resume_data["system"] is not None
+        assert resume_data["system_pending"] is False
+    finally:
+        await adm_client.aclose()
+        await tunnel.stop()
+        await supervisor.shutdown()
+
+
+async def test_supervisor_dashboard_returns_worker_non_200_verbatim(settings: Settings, store: StateStore) -> None:
+    tunnel = TunnelController(_FakeTunnel(settings), store)
+    supervisor = SupervisorRuntime(settings, store, tunnel)
+
+    class _FakeProxy:
+        def __init__(self) -> None:
+            self.seen_headers: list[tuple[bytes, bytes]] = []
+
+        async def fetch_buffered(
+            self,
+            method: str,
+            target_suffix: str,
+            headers: list[tuple[bytes, bytes]],
+            content: bytes | None = None,
+        ) -> tuple[httpx.Response, None]:
+            self.seen_headers = list(headers)
+            return (
+                httpx.Response(
+                    403,
+                    headers={"content-type": "application/json"},
+                    content=b'{"detail":"worker rejected"}',
+                ),
+                None,
+            )
+
+    proxy = _FakeProxy()
+    sent: list[dict[str, Any]] = []
+
+    async def _receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _send(msg: dict[str, Any]) -> None:
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/dashboard",
+        "query_string": b"mode=boot",
+        "headers": [(b"host", b"127.0.0.1:18766"), (b"cookie", b"admin_token=caller-cookie")],
+    }
+    await supervisor._handle_dashboard(proxy, scope, _receive, _send)  # type: ignore[arg-type]
+
+    # Must forward original caller headers verbatim without injecting supervisor credentials.
+    assert (b"cookie", b"admin_token=caller-cookie") in proxy.seen_headers
+    assert not any(k.lower() == b"x-admin-token" for k, _ in proxy.seen_headers)
+
+    start = sent[0]
+    body = sent[1]
+    assert start["status"] == 403
+    header_map = {k.lower(): v for k, v in start["headers"]}
+    assert header_map[b"cache-control"] == b"no-store"
+    assert body["body"] == b'{"detail":"worker rejected"}'
+
+
+

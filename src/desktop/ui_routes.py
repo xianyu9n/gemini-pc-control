@@ -18,9 +18,10 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from ..config import Settings, StateStore
+from ..main_server import build_state_payload
 from ..mcp_server.common import ToolDeps
 from ..mcp_server.server import MCPService
-from ..mcp_server.tools_system import get_system_status
+from ..mcp_server.tools_system import get_cached_system_status, get_system_status
 from ..tunnel.base import TunnelController
 
 logger = logging.getLogger("src.desktop.ui")
@@ -38,6 +39,19 @@ def _parse_bool_query(value: str | None, *, default: bool = True) -> bool:
         return False
     if normalized in {"1", "true", "yes", "on"}:
         return True
+    return default
+
+
+def _parse_include_system_query(value: str | None, *, default: str) -> str:
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized == "auto":
+        return "auto"
+    if normalized in {"0", "false", "no", "off"}:
+        return "0"
+    if normalized in {"1", "true", "yes", "on"}:
+        return "1"
     return default
 
 
@@ -60,6 +74,56 @@ def build_admin_routes(
     *,
     focus: Callable[[], bool] | None = None,
 ) -> list[Route]:
+    # -- batched dashboard snapshot ----------------------------------------
+    async def dashboard_snapshot(request: Request) -> JSONResponse:
+        mode_raw = (request.query_params.get("mode") or "boot").strip().lower()
+        mode = "resume" if mode_raw == "resume" else "boot"
+        default_include_system = "1" if mode == "resume" else "auto"
+        include_system = _parse_include_system_query(
+            request.query_params.get("include_system"),
+            default=default_include_system,
+        )
+        try:
+            audit_limit = int(request.query_params.get("audit_limit", "60"))
+        except ValueError:
+            audit_limit = 60
+        try:
+            recent = int(request.query_params.get("recent", "40"))
+        except ValueError:
+            recent = 40
+
+        undo_coro = asyncio.to_thread(deps.undo.list_entries, 30)
+        stats_coro = asyncio.to_thread(deps.audit.token_stats, recent_limit=recent)
+        system_payload: dict[str, Any] | None = None
+        system_pending = False
+        if include_system == "1":
+            undo_entries, audit_stats_payload, system_payload = await asyncio.gather(
+                undo_coro,
+                stats_coro,
+                asyncio.to_thread(get_system_status, deps, include_policy=False),
+            )
+        else:
+            undo_entries, audit_stats_payload = await asyncio.gather(undo_coro, stats_coro)
+            if include_system == "auto":
+                system_payload = get_cached_system_status(deps, include_policy=False)
+                system_pending = system_payload is None
+
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "tasks": {"tasks": deps.tasks.list(), "running": deps.tasks.running_count()},
+            "leases": {"leases": deps.approvals.list_leases()},
+            "undo": {"entries": undo_entries},
+            "audit_stats": audit_stats_payload,
+            "reload": None,
+            "system": system_payload,
+            "system_pending": system_pending,
+        }
+        if mode == "boot":
+            payload["state"] = build_state_payload(settings, store)
+            payload["tunnel"] = tunnel.snapshot()
+            payload["audit"] = {"entries": deps.audit.tail(audit_limit), "path": str(deps.audit.path)}
+        return _json(payload)
+
     # -- runtime state -----------------------------------------------------
     async def update_state(request: Request) -> JSONResponse:
         try:
@@ -240,6 +304,7 @@ def build_admin_routes(
         )
 
     return [
+        Route("/api/dashboard", dashboard_snapshot, methods=["GET"]),
         Route("/api/state", update_state, methods=["PATCH"], max_body_size=65536),
         Route("/api/emergency-stop", emergency_stop, methods=["POST"], max_body_size=8192),
         Route("/api/leases", list_leases, methods=["GET"]),

@@ -421,6 +421,63 @@ td.right { text-align:right; }
     setTimeout(scheduleClock, 1000);
   }
 
+  function applyDashboardSnapshot(data, mode) {
+    if (!data) return;
+    if (data.state) applyStatePayload(data.state);
+    if (data.tunnel) applyTunnel(data.tunnel);
+    if (data.reload) renderReload(data.reload);
+    else if (data.reload === null) applyReloadUnsupported(true);
+    if (data.system) renderSystem(data.system);
+    if (data.tasks) renderTasks(data.tasks);
+    if (data.audit) renderAudit(data.audit);
+    if (data.audit_stats) applyTokenStats(data.audit_stats);
+    if (data.leases) renderLeases(data.leases);
+    if (data.undo) renderUndo(data.undo);
+  }
+
+  function schedulePollersAfterSnapshot(data, mode) {
+    if (data && data.system_pending && !data.system) {
+      pollers.system.run(mode === 'boot');
+    } else {
+      pollers.system.schedule();
+    }
+    pollers.tasks.schedule();
+    if (hasActiveLeases) pollers.leases.schedule();
+    else pollers.leases.clear();
+    pollers.tunnel.schedule();
+    pollers.undo.schedule();
+    if (!reloadUnsupported) pollers.reload.schedule();
+  }
+
+  function fallbackResume() {
+    pollers.system.run(false);
+    pollers.tasks.run(false);
+    pollers.leases.run(false);
+    pollers.undo.run(false);
+    pollers.tunnel.schedule();
+    if (!reloadUnsupported) pollers.reload.run(false);
+    refreshTokenStats();
+  }
+
+  function refreshDashboard(mode, force) {
+    var targetMode = mode === 'resume' ? 'resume' : 'boot';
+    if (!force && document.hidden) return Promise.resolve();
+    return runGuarded('dashboard_' + targetMode, function () {
+      return fetchJson(API + '/dashboard?mode=' + targetMode).then(function (data) {
+        applyDashboardSnapshot(data, targetMode);
+        schedulePollersAfterSnapshot(data, targetMode);
+      }).catch(function () {
+        if (targetMode === 'boot') {
+          setClass('pill-app', 'pill bad');
+          text('pill-app', '服务未响应');
+          schedulePollersAfterSnapshot(null, targetMode);
+        } else {
+          fallbackResume();
+        }
+      });
+    });
+  }
+
   function boot() {
     createPoller('system', refreshSystem, function () { return POLL_SYSTEM_MS; });
     createPoller('tasks', refreshTasks, function () { return hasRunningTasks ? POLL_TASKS_ACTIVE_MS : POLL_TASKS_IDLE_MS; });
@@ -429,15 +486,7 @@ td.right { text-align:right; }
     createPoller('undo', refreshUndo, function () { return POLL_UNDO_MS; });
     createPoller('reload', refreshReload, function () { return reloadUnsupported ? 0 : POLL_RELOAD_MS; });
 
-    refreshState();
-    pollers.tunnel.run(true);
-    pollers.system.run(true);
-    pollers.tasks.run(true);
-    refreshAudit();
-    refreshTokenStats(true);
-    pollers.leases.run(true);
-    pollers.undo.run(true);
-    pollers.reload.run(true);
+    refreshDashboard('boot', true);
     bindControls();
     bindStream();
 
@@ -455,32 +504,29 @@ td.right { text-align:right; }
       visibilityTimer = setTimeout(function () {
         visibilityTimer = null;
         if (document.hidden) return;
-        pollers.system.run(false);
-        pollers.tasks.run(false);
-        pollers.leases.run(false);
-        pollers.undo.run(false);
-        pollers.tunnel.schedule();
-        if (!reloadUnsupported) pollers.reload.run(false);
-        refreshTokenStats();
+        refreshDashboard('resume', false);
       }, VISIBILITY_DEBOUNCE_MS);
     });
     text('footer-clock', new Date().toLocaleTimeString());
     setTimeout(scheduleClock, 1000);
   }
 
+  function applyStatePayload(data) {
+    if (!data) return;
+    state.config = data.config || {};
+    text('mcp-url', state.config.mcp_url || '-');
+    text('tunnel-provider', state.config.tunnel_provider || '-');
+    text('footer-version', (data.config && data.config.version) ? ('Gemini PC Control v' + data.config.version) : 'Gemini PC Control');
+    if (data.tool_labels) {
+      Object.assign(TOOL_LABELS, data.tool_labels);
+    }
+    applyState(data.state || {});
+    setClass('pill-app', 'pill ok');
+    text('pill-app', '运行中');
+  }
+
   function refreshState() {
-    fetchJson(API + '/state').then(function (data) {
-      state.config = data.config || {};
-      text('mcp-url', state.config.mcp_url || '-');
-      text('tunnel-provider', state.config.tunnel_provider || '-');
-      text('footer-version', (data.config && data.config.version) ? ('Gemini PC Control v' + data.config.version) : 'Gemini PC Control');
-      if (data.tool_labels) {
-        Object.assign(TOOL_LABELS, data.tool_labels);
-      }
-      applyState(data.state || {});
-      setClass('pill-app', 'pill ok');
-      text('pill-app', '运行中');
-    }).catch(function (err) {
+    fetchJson(API + '/state').then(applyStatePayload).catch(function () {
       setClass('pill-app', 'pill bad');
       text('pill-app', '服务未响应');
     });
@@ -743,21 +789,25 @@ td.right { text-align:right; }
     el('btn-reload-pull').disabled = disabled;
   }
 
+  function applyReloadUnsupported(markUnsupported) {
+    if (markUnsupported) {
+      reloadUnsupported = true;
+      if (pollers.reload) pollers.reload.stop();
+    }
+    supervisorMode = false;
+    text('reload-mode', '单进程模式');
+    text('reload-watch', '不可用');
+    text('reload-worker', '-');
+    text('reload-last', '-');
+    syncReloadButtons();
+    text('reload-hint', '当前为单进程模式（打包版或 --no-hot-reload），热更新代理未启用。');
+  }
+
   function refreshReload() {
     if (reloadUnsupported) return Promise.resolve();
     return runGuarded('reload', function () {
       return fetchJson(API + '/reload/status').then(renderReload).catch(function (err) {
-        if (err && err.status === 404) {
-          reloadUnsupported = true;
-          if (pollers.reload) pollers.reload.stop();
-        }
-        supervisorMode = false;
-        text('reload-mode', '单进程模式');
-        text('reload-watch', '不可用');
-        text('reload-worker', '-');
-        text('reload-last', '-');
-        syncReloadButtons();
-        text('reload-hint', '当前为单进程模式（打包版或 --no-hot-reload），热更新代理未启用。');
+        applyReloadUnsupported(Boolean(err && err.status === 404));
       });
     });
   }
@@ -898,67 +948,70 @@ td.right { text-align:right; }
   }
 
   // ---------- tasks ----------
+  function renderTasks(data) {
+    if (!data) return;
+    hasRunningTasks = Boolean(data && data.running > 0);
+    text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
+    var container = el('task-list');
+    container.textContent = '';
+    if (!data.tasks || !data.tasks.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无后台任务';
+      container.appendChild(empty);
+      return;
+    }
+    data.tasks.slice().reverse().forEach(function (task) {
+      var box = document.createElement('div');
+      box.className = 'task';
+      var line = document.createElement('div');
+      line.className = 'line';
+      var badge = document.createElement('span');
+      badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
+      badge.textContent = task.status;
+      var cmd = document.createElement('span');
+      cmd.className = 'cmd';
+      cmd.textContent = task.command;
+      cmd.title = task.command;
+      var meta = document.createElement('span');
+      meta.className = 'k';
+      meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
+      var view = document.createElement('button');
+      view.className = 'small ghost';
+      view.textContent = '日志';
+      var stop = document.createElement('button');
+      stop.className = 'small';
+      stop.textContent = '停止';
+      stop.disabled = task.status !== 'running';
+      stop.addEventListener('click', function () {
+        postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
+          toast('任务已停止');
+          refreshTasks();
+        }).catch(function (err) { toast(err.message); });
+      });
+      var tail = document.createElement('pre');
+      tail.style.display = 'none';
+      view.addEventListener('click', function () {
+        if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
+        fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
+          tail.textContent = detail.tail || '（暂无输出）';
+          tail.style.display = 'block';
+        }).catch(function (err) { toast(err.message); });
+      });
+      line.appendChild(badge);
+      line.appendChild(cmd);
+      line.appendChild(meta);
+      line.appendChild(view);
+      line.appendChild(stop);
+      box.appendChild(line);
+      box.appendChild(tail);
+      container.appendChild(box);
+    });
+  }
+
   function refreshTasks() {
     return runGuarded('tasks', function () {
-      return fetchJson(API + '/tasks').then(function (data) {
-        hasRunningTasks = Boolean(data && data.running > 0);
-        text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
-        var container = el('task-list');
-        container.textContent = '';
-        if (!data.tasks || !data.tasks.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无后台任务';
-          container.appendChild(empty);
-          return;
-        }
-        data.tasks.slice().reverse().forEach(function (task) {
-          var box = document.createElement('div');
-          box.className = 'task';
-          var line = document.createElement('div');
-          line.className = 'line';
-          var badge = document.createElement('span');
-          badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
-          badge.textContent = task.status;
-          var cmd = document.createElement('span');
-          cmd.className = 'cmd';
-          cmd.textContent = task.command;
-          cmd.title = task.command;
-          var meta = document.createElement('span');
-          meta.className = 'k';
-          meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
-          var view = document.createElement('button');
-          view.className = 'small ghost';
-          view.textContent = '日志';
-          var stop = document.createElement('button');
-          stop.className = 'small';
-          stop.textContent = '停止';
-          stop.disabled = task.status !== 'running';
-          stop.addEventListener('click', function () {
-            postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
-              toast('任务已停止');
-              refreshTasks();
-            }).catch(function (err) { toast(err.message); });
-          });
-          var tail = document.createElement('pre');
-          tail.style.display = 'none';
-          view.addEventListener('click', function () {
-            if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
-            fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
-              tail.textContent = detail.tail || '（暂无输出）';
-              tail.style.display = 'block';
-            }).catch(function (err) { toast(err.message); });
-          });
-          line.appendChild(badge);
-          line.appendChild(cmd);
-          line.appendChild(meta);
-          line.appendChild(view);
-          line.appendChild(stop);
-          box.appendChild(line);
-          box.appendChild(tail);
-          container.appendChild(box);
-        });
-      }).catch(function () {}).finally(function () {
+      return fetchJson(API + '/tasks').then(renderTasks).catch(function () {}).finally(function () {
         if (pollers.tasks) pollers.tasks.schedule();
       });
     });
@@ -999,13 +1052,16 @@ td.right { text-align:right; }
     }, 250);
   }
 
+  function applyTokenStats(data) {
+    if (!data) return;
+    tokenStatsData = data;
+    renderTokenStats();
+  }
+
   function refreshTokenStats(force) {
     if (!force && document.hidden) return Promise.resolve();
     return runGuarded('token_stats', function () {
-      return fetchJson(API + '/audit/stats?recent=40').then(function (data) {
-        tokenStatsData = data;
-        renderTokenStats();
-      }).catch(function () {});
+      return fetchJson(API + '/audit/stats?recent=40').then(applyTokenStats).catch(function () {});
     });
   }
 
@@ -1118,18 +1174,21 @@ td.right { text-align:right; }
   }
 
   // ---------- audit ----------
+  function renderAudit(data) {
+    if (!data) return;
+    var container = el('audit-list');
+    container.textContent = '';
+    (data.entries || []).slice().reverse().forEach(function (entry) { container.appendChild(auditItem(entry)); });
+    if (!container.children.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无记录';
+      container.appendChild(empty);
+    }
+  }
+
   function refreshAudit() {
-    fetchJson(API + '/audit?limit=60').then(function (data) {
-      var container = el('audit-list');
-      container.textContent = '';
-      (data.entries || []).slice().reverse().forEach(function (entry) { container.appendChild(auditItem(entry)); });
-      if (!container.children.length) {
-        var empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = '暂无记录';
-        container.appendChild(empty);
-      }
-    }).catch(function () {});
+    fetchJson(API + '/audit?limit=60').then(renderAudit).catch(function () {});
   }
 
   function auditItem(entry) {
@@ -1161,40 +1220,43 @@ td.right { text-align:right; }
     return item;
   }
 
+  function renderLeases(data) {
+    if (!data) return;
+    var container = el('lease-list');
+    container.textContent = '';
+    var leases = data.leases || [];
+    hasActiveLeases = leases.length > 0;
+    if (!leases.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无生效租约';
+      container.appendChild(empty);
+      return;
+    }
+    leases.forEach(function (lease) {
+      var row = document.createElement('div');
+      row.className = 'ws-item';
+      var label = document.createElement('span');
+      label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
+      label.title = JSON.stringify(lease);
+      var btn = document.createElement('button');
+      btn.className = 'small ghost';
+      btn.textContent = '撤销';
+      btn.addEventListener('click', function () {
+        postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
+          toast('已撤销租约');
+          refreshLeases();
+        }).catch(function (err) { toast(err.message); });
+      });
+      row.appendChild(label);
+      row.appendChild(btn);
+      container.appendChild(row);
+    });
+  }
+
   function refreshLeases() {
     return runGuarded('leases', function () {
-      return fetchJson(API + '/leases').then(function (data) {
-        var container = el('lease-list');
-        container.textContent = '';
-        var leases = data.leases || [];
-        hasActiveLeases = leases.length > 0;
-        if (!leases.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无生效租约';
-          container.appendChild(empty);
-          return;
-        }
-        leases.forEach(function (lease) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
-          label.title = JSON.stringify(lease);
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.addEventListener('click', function () {
-            postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-              toast('已撤销租约');
-              refreshLeases();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
-        });
-      }).catch(function () {}).finally(function () {
+      return fetchJson(API + '/leases').then(renderLeases).catch(function () {}).finally(function () {
         if (pollers.leases) {
           if (hasActiveLeases) pollers.leases.schedule();
           else pollers.leases.clear();
@@ -1203,40 +1265,43 @@ td.right { text-align:right; }
     });
   }
 
+  function renderUndo(data) {
+    if (!data) return;
+    var container = el('undo-list');
+    container.textContent = '';
+    var entries = (data.entries || []).slice(0, 8);
+    if (!entries.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '暂无快照记录';
+      container.appendChild(empty);
+      return;
+    }
+    entries.forEach(function (entry) {
+      var row = document.createElement('div');
+      row.className = 'ws-item';
+      var label = document.createElement('span');
+      label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
+      label.title = entry.path;
+      var btn = document.createElement('button');
+      btn.className = 'small ghost';
+      btn.textContent = '撤销';
+      btn.disabled = Boolean(entry.restored);
+      btn.addEventListener('click', function () {
+        postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
+          toast('已回滚文件修改');
+          refreshUndo();
+        }).catch(function (err) { toast(err.message); });
+      });
+      row.appendChild(label);
+      row.appendChild(btn);
+      container.appendChild(row);
+    });
+  }
+
   function refreshUndo() {
     return runGuarded('undo', function () {
-      return fetchJson(API + '/undo').then(function (data) {
-        var container = el('undo-list');
-        container.textContent = '';
-        var entries = (data.entries || []).slice(0, 8);
-        if (!entries.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无快照记录';
-          container.appendChild(empty);
-          return;
-        }
-        entries.forEach(function (entry) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
-          label.title = entry.path;
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.disabled = Boolean(entry.restored);
-          btn.addEventListener('click', function () {
-            postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
-              toast('已回滚文件修改');
-              refreshUndo();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
-        });
-      }).catch(function () {});
+      return fetchJson(API + '/undo').then(renderUndo).catch(function () {});
     });
   }
 

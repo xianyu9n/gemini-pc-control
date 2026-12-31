@@ -674,4 +674,81 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_dashboard_snapshot_single_process_boot_and_resume(desktop: DesktopEnv) -> None:
+    if desktop.deps.system_status_cache is not None:
+        desktop.deps.system_status_cache.clear(include_static=False)
+
+    # Cold cache boot: system is deferred via system_pending=True.
+    boot_cold = await desktop.admin.get("/api/dashboard?mode=boot&audit_limit=10&recent=15")
+    assert boot_cold.status_code == 200
+    assert boot_cold.headers["cache-control"] == "no-store"
+    cold = boot_cold.json()
+    assert cold["mode"] == "boot"
+    assert cold["reload"] is None
+    assert cold["system"] is None
+    assert cold["system_pending"] is True
+    assert cold["tunnel"] == desktop.tunnel.snapshot()
+    assert cold["state"]["config"]["mcp_url"] == desktop.settings.mcp_url
+    assert cold["state"]["tools"] == list(TOOL_NAMES)
+    assert isinstance(cold["tasks"]["tasks"], list)
+    assert isinstance(cold["leases"]["leases"], list)
+    assert isinstance(cold["undo"]["entries"], list)
+    assert isinstance(cold["audit"]["entries"], list)
+    assert "session" in cold["audit_stats"]
+
+    # Warm telemetry cache, then boot returns system inline with system_pending=False.
+    sys_resp = await desktop.admin.get("/api/system?include_policy=0")
+    assert sys_resp.status_code == 200
+    boot_warm = await desktop.admin.get("/api/dashboard?mode=boot")
+    assert boot_warm.status_code == 200
+    warm = boot_warm.json()
+    assert warm["system_pending"] is False
+    assert warm["system"] is not None
+    assert "policy" not in warm["system"]
+    assert warm["system"]["cpu"]["percent"] >= 0
+
+    # Explicit include_system=0 omits system without marking pending.
+    boot_nosys = await desktop.admin.get("/api/dashboard?mode=boot&include_system=0")
+    assert boot_nosys.status_code == 200
+    nosys = boot_nosys.json()
+    assert nosys["system"] is None
+    assert nosys["system_pending"] is False
+
+    # Explicit include_system=1 collects telemetry even on a cold cache.
+    if desktop.deps.system_status_cache is not None:
+        desktop.deps.system_status_cache.clear(include_static=False)
+    boot_forced = await desktop.admin.get("/api/dashboard?mode=boot&include_system=1")
+    assert boot_forced.status_code == 200
+    forced = boot_forced.json()
+    assert forced["system"] is not None
+    assert forced["system_pending"] is False
+
+    # Resume mode omits boot-only state/tunnel/audit and includes system.
+    resume_resp = await desktop.admin.get("/api/dashboard?mode=resume")
+    assert resume_resp.status_code == 200
+    assert resume_resp.headers["cache-control"] == "no-store"
+    resume = resume_resp.json()
+    assert resume["mode"] == "resume"
+    assert "state" not in resume
+    assert "tunnel" not in resume
+    assert "audit" not in resume
+    assert resume["reload"] is None
+    assert resume["system"] is not None
+    assert "policy" not in resume["system"]
+    assert resume["system_pending"] is False
+    assert isinstance(resume["tasks"]["tasks"], list)
+    assert isinstance(resume["leases"]["leases"], list)
+    assert isinstance(resume["undo"]["entries"], list)
+    assert "session" in resume["audit_stats"]
+
+
+async def test_panel_uses_batched_dashboard_snapshot(desktop: DesktopEnv) -> None:
+    html = (await desktop.admin.get("/ui")).text
+    assert "/dashboard?mode=" in html
+    assert "refreshDashboard('boot', true)" in html
+    assert "refreshDashboard('resume', false)" in html
+    assert "applyReloadUnsupported(true)" in html
+
+
+
 

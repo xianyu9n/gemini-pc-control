@@ -90,6 +90,13 @@ class SystemStatusCache:
                 self._static_host = loader()
             return self._static_host
 
+    def get_cached(self) -> dict[str, Any] | None:
+        with self._lock:
+            now = self._clock()
+            if self._snapshot is not None and now < self._expires_at:
+                return _copy_telemetry(self._snapshot)
+            return None
+
     def get_or_collect(self, collector: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         while True:
             flight: _Flight | None = None
@@ -244,6 +251,16 @@ def _collect_telemetry(cache: SystemStatusCache) -> dict[str, Any]:
         "top_processes": top_processes,
         "process_count": process_count,
     }
+
+
+def get_cached_system_status(deps: ToolDeps, include_policy: bool = True) -> dict[str, Any] | None:
+    cache = _get_system_status_cache(deps)
+    payload = cache.get_cached()
+    if payload is None:
+        return None
+    if include_policy:
+        payload["policy"] = deps.guard.policy_summary()
+    return payload
 
 
 def get_system_status(deps: ToolDeps, include_policy: bool = True) -> dict[str, Any]:
