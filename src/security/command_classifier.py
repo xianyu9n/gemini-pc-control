@@ -377,20 +377,137 @@ def _is_git_readonly(args: list[str]) -> bool:
     return args in (["--version"], ["-v"], ["version"])
 
 
+_PIP_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+_PIP_LIST_BOOL_FLAGS = frozenset({
+    "--local",
+    "-l",
+    "--user",
+    "--not-required",
+    "--editable",
+    "-e",
+    "--exclude-editable",
+    "--include-editable",
+})
+_PIP_LIST_FORMATS = frozenset({"columns", "freeze", "json"})
+_PIP_FREEZE_BOOL_FLAGS = frozenset({
+    "--local",
+    "-l",
+    "--user",
+    "--all",
+    "--exclude-editable",
+})
+_PIP_SHOW_BOOL_FLAGS = frozenset({"-f", "--files"})
+
+_NODE_PKG_NAME_RE = re.compile(r"^(?:@[A-Za-z0-9][A-Za-z0-9._-]*/)?[A-Za-z0-9][A-Za-z0-9._-]*$")
+_NODE_PKG_LIST_BOOL_FLAGS = frozenset({
+    "--json",
+    "--long",
+    "-l",
+    "--all",
+    "-a",
+    "--prod",
+    "--dev",
+    "--parseable",
+    "-p",
+})
+_NON_NEG_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def _is_pip_readonly(args: list[str]) -> bool:
+    if args in (["--version"], ["-V"]):
+        return True
+    if not args:
+        return False
+    sub = args[0].lower()
+    rest = args[1:]
+    if sub == "list":
+        idx = 0
+        n = len(rest)
+        while idx < n:
+            tok = rest[idx]
+            if tok in _PIP_LIST_BOOL_FLAGS:
+                idx += 1
+                continue
+            if tok == "--format":
+                if idx + 1 >= n:
+                    return False
+                val = _strip_wrapping_quotes(rest[idx + 1])
+                if val not in _PIP_LIST_FORMATS:
+                    return False
+                idx += 2
+                continue
+            if tok.startswith("--format="):
+                val = _strip_wrapping_quotes(tok.split("=", 1)[1])
+                if val not in _PIP_LIST_FORMATS:
+                    return False
+                idx += 1
+                continue
+            return False
+        return True
+    if sub == "freeze":
+        return all(tok in _PIP_FREEZE_BOOL_FLAGS for tok in rest)
+    if sub == "show":
+        has_pkg = False
+        for tok in rest:
+            if tok in _PIP_SHOW_BOOL_FLAGS:
+                continue
+            cleaned = _strip_wrapping_quotes(tok)
+            if cleaned.startswith("-") or ".." in cleaned or not _PIP_PKG_NAME_RE.fullmatch(cleaned):
+                return False
+            has_pkg = True
+        return has_pkg
+    return False
+
+
+def _is_node_pkg_readonly(args: list[str]) -> bool:
+    if args in (["-v"], ["--version"]):
+        return True
+    if not args:
+        return False
+    if args[0].lower() not in {"list", "ls"}:
+        return False
+    rest = args[1:]
+    idx = 0
+    n = len(rest)
+    while idx < n:
+        tok = rest[idx]
+        if tok in _NODE_PKG_LIST_BOOL_FLAGS:
+            idx += 1
+            continue
+        if tok == "--depth":
+            if idx + 1 >= n:
+                return False
+            val = _strip_wrapping_quotes(rest[idx + 1])
+            if not _NON_NEG_INT_RE.fullmatch(val):
+                return False
+            idx += 2
+            continue
+        if tok.startswith("--depth="):
+            val = _strip_wrapping_quotes(tok.split("=", 1)[1])
+            if not _NON_NEG_INT_RE.fullmatch(val):
+                return False
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        cleaned = _strip_wrapping_quotes(tok)
+        if cleaned.startswith("-") or ".." in cleaned or not _NODE_PKG_NAME_RE.fullmatch(cleaned):
+            return False
+        idx += 1
+    return True
+
+
 def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
     if cmd in {"python", "python3", "py"}:
         return args in (["--version"], ["-V"])
     if cmd == "node":
         return args in (["-v"], ["--version"])
     if cmd in {"npm", "pnpm", "yarn"}:
-        return args in (["-v"], ["--version"]) or (
-            bool(args) and args[0].lower() in {"list", "ls", "outdated"}
-            and not any(a.startswith("--prefix") for a in args[1:])
-        )
-    if cmd in {"pip", "pip3", "uv"}:
-        if args in (["--version"], ["-V"]):
-            return True
-        return bool(args) and args[0].lower() in {"list", "show", "freeze"}
+        return _is_node_pkg_readonly(args)
+    if cmd in {"pip", "pip3"}:
+        return _is_pip_readonly(args)
+    if cmd == "uv":
+        return args in (["--version"], ["-V"])
     if cmd == "pytest":
         # --collect-only executes module top-level code & conftest.py -> NOT read_only!
         return args in (["--version"], ["-V"])
