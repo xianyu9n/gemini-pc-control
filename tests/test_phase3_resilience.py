@@ -453,6 +453,59 @@ async def test_background_task_defers_console_decoding_until_detail(
     assert detail["tail"] == expected_tail
 
 
+@pytest.mark.parametrize("tail_lines", [200, 500])
+def test_task_detail_decodes_only_visible_ends_of_long_logs(monkeypatch, tail_lines: int) -> None:
+    from types import SimpleNamespace
+
+    from src.mcp_server import tasks
+
+    rec = tasks.TaskRecord("large", "emit", "python", None, SimpleNamespace(pid=1))
+    lines = []
+    for i in range(510):
+        line = f"{i:04d}" + "中文" * 4095
+        raw = line.encode("gbk")
+        assert len(raw) == tasks.MAX_LINE_BYTES
+        rec.append_line(raw, truncated=i % 5 == 0)
+        lines.append(line + ("…[行过长已截断]" if i % 5 == 0 else ""))
+    expected, truncated = tasks.truncate_text("\n".join(lines[-tail_lines:]), tasks.MAX_TAIL_CHARS)
+    real_decode = tasks.decode_console
+    decoded = []
+
+    def observe(data, **kwargs):
+        decoded.append(data[:4])
+        return real_decode(data, **kwargs)
+
+    monkeypatch.setattr(tasks, "decode_console", observe)
+    for _ in range(2):
+        decoded.clear()
+        detail = rec.detail(tail_lines)
+        assert detail["tail"] == expected and detail["tail_truncated"] is truncated is True
+        assert detail["dropped_lines"] == 10 and detail["output_lines"] == 500
+        assert len(decoded) <= 16  # eight visible 16 KiB lines at each end
+    rec.append_line("最新一行\r".encode())
+    latest = rec.detail(tail_lines)
+    assert latest["tail"].endswith("\n最新一行") and latest["dropped_lines"] == 11
+
+
+@pytest.mark.parametrize("limit", [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+def test_task_detail_matches_exact_join_at_truncation_boundaries(monkeypatch, limit: int) -> None:
+    from types import SimpleNamespace
+
+    from src.mcp_server import tasks
+
+    monkeypatch.setattr(tasks, "MAX_TAIL_CHARS", limit)
+    rec = tasks.TaskRecord("edges", "emit", "python", None, SimpleNamespace(pid=1))
+    lines = ["", "甲", "bb", "", "ab", "c", "", "尾", ""]
+    for i, line in enumerate(lines):
+        rec.append_line((line + "\r").encode("gbk" if i == 1 else "utf-8"))
+    expected = tasks.truncate_text("\n".join(lines), limit)
+    detail = rec.detail(500)
+    assert (detail["tail"], detail["tail_truncated"]) == expected
+    # These bytes are also valid UTF-8. Preserve the console's UTF-8-first rule.
+    rec.append_line("尾".encode("gbk"))
+    assert rec.detail(1)["tail"] == "β"
+
+
 async def test_background_task_deferred_decoding_encodings_crlf_truncation_and_trailing() -> None:
     from src.mcp_server import tasks as tasks_mod
 

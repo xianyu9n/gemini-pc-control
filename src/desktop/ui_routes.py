@@ -145,7 +145,7 @@ def build_admin_routes(
         except ValueError:
             tail_lines = 80
         try:
-            payload = deps.tasks.status(task_id, tail_lines)
+            payload = await asyncio.to_thread(deps.tasks.status, task_id, tail_lines)
         except Exception as exc:  # ToolError
             return _json({"detail": str(exc)}, 404)
         return _json(payload)

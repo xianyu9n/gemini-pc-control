@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+import threading
 import time
 import uuid
 from collections import deque
@@ -50,6 +51,31 @@ def _now_iso_from(epoch: float | None) -> str | None:
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="seconds")
 
 
+def _decode_line(entry: tuple[bytes, bool]) -> str:
+    raw, truncated = entry
+    text = decode_console(raw, truncated=truncated).rstrip("\r")
+    return text + "…[行过长已截断]" if truncated else text
+
+
+def _decode_tail(lines: list[tuple[bytes, bool]]) -> tuple[str, bool]:
+    # Once both visible halves are full, the joining newline guarantees
+    # truncation, and none of the remaining middle lines can affect the result.
+    head: list[str] = []
+    tail: list[str] = []
+    head_limit = MAX_TAIL_CHARS // 2
+    head_chars = tail_chars = -1  # no separator before the first line
+    while len(head) < len(lines) and head_chars < head_limit:
+        line = _decode_line(lines[len(head)])
+        head.append(line)
+        head_chars += 1 + len(line)
+    while len(head) + len(tail) < len(lines) and tail_chars < MAX_TAIL_CHARS - head_limit:
+        line = _decode_line(lines[-1 - len(tail)])
+        tail.append(line)
+        tail_chars += 1 + len(line)
+    head.extend(reversed(tail))
+    return truncate_text("\n".join(head), MAX_TAIL_CHARS)
+
+
 @dataclass
 class TaskRecord:
     id: str
@@ -65,6 +91,7 @@ class TaskRecord:
         default_factory=lambda: deque(maxlen=MAX_RING_LINES), repr=False
     )
     dropped_lines: int = 0
+    _output_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     reader_task: asyncio.Task | None = field(default=None, repr=False)
     waiter_task: asyncio.Task | None = field(default=None, repr=False)
     job: WindowsJobObject | None = field(default=None, repr=False)
@@ -78,9 +105,10 @@ class TaskRecord:
             job.close()
 
     def append_line(self, line: bytes, truncated: bool = False) -> None:
-        if len(self.lines) == MAX_RING_LINES:
-            self.dropped_lines += 1
-        self.lines.append((line, truncated))
+        with self._output_lock:
+            if len(self.lines) == MAX_RING_LINES:
+                self.dropped_lines += 1
+            self.lines.append((line, truncated))
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -99,18 +127,12 @@ class TaskRecord:
         }
 
     def detail(self, tail_lines: int = 80) -> dict[str, Any]:
-        payload = self.summary()
-        raw_tail = list(self.lines)[-max(1, tail_lines):]
-        decoded_lines: list[str] = []
-        for raw, is_truncated in raw_tail:
-            line_text = decode_console(raw, truncated=is_truncated).rstrip("\r")
-            if is_truncated:
-                line_text += "…[行过长已截断]"
-            decoded_lines.append(line_text)
-        tail = "\n".join(decoded_lines)
-        tail, truncated = truncate_text(tail, MAX_TAIL_CHARS)
-        payload["tail"] = tail
-        payload["tail_truncated"] = truncated
+        # Snapshot counters and immutable lines together. Decode outside the
+        # lock so a slow reader cannot block the subprocess output pump.
+        with self._output_lock:
+            payload = self.summary()
+            raw_tail = list(self.lines)[-max(1, tail_lines):]
+        payload["tail"], payload["tail_truncated"] = _decode_tail(raw_tail)
         return payload
 
 
