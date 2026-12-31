@@ -202,6 +202,18 @@ def _format_windowed_dry_run_diff(
     started = False
     matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     for group in matcher.get_grouped_opcodes(context):
+        # Unequal tails abutting a cut are ambiguous: a shifted line can be
+        # just outside the other window. Only show edits with known right context.
+        tag, _, i2, _, j2 = group[-1]
+        if tag != "equal" and (
+            (old_win_end < old_end and i2 == len(old_lines))
+            or (new_win_end < new_end and j2 == len(new_lines))
+        ):
+            group.pop()
+            if not group or all(op[0] == "equal" for op in group):
+                continue
+            _, i1, i2, j1, j2 = group[-1]
+            group[-1] = ("equal", i1, min(i2, i1 + context), j1, min(j2, j1 + context))
         if not started:
             out.append(f"--- {fromfile}\n")
             out.append(f"+++ {tofile}\n")

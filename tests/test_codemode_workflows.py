@@ -1241,6 +1241,45 @@ def test_span_windowed_diff_repetitive_20k_lines_compact_and_fast() -> None:
     assert rep120_ms < 5.0, f"120-line-cycle 20k diff took {rep120_ms:.3f} ms (expected < 5 ms)"
 
 
+@pytest.mark.parametrize("shift", [1, -1, 37, -37, 401, -401])
+def test_windowed_diff_never_reports_shifted_lines_as_changes(shift: int) -> None:
+    from src.codemode import bridge
+
+    lines = [f"line-{i:04d}\n" for i in range(1, 3001)]
+    old = "".join(lines)
+    extra = [f"insert-{i:04d}\n" for i in range(abs(shift))]
+    if shift > 0:
+        new = "".join(extra) + old + "last\n"
+        expected = ["+" + line for line in extra]
+    else:
+        new = "".join(lines[-shift:]) + "last\n"
+        expected = ["-" + line for line in lines[:-shift]]
+    diff = bridge._build_write_text_dry_run_diff(old, new, rel_path="shift.txt")
+    changes = [
+        line for line in diff.splitlines(keepends=True)
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    ]
+    assert "已截断" in diff
+    assert "-line-0400\n" not in diff if shift > 0 else "+line-0401\n" not in diff
+    if abs(shift) < bridge._TRUNCATED_DRY_RUN_WINDOW_LINES:
+        assert changes == expected
+    else:
+        # A window without a shared line cannot establish either edge of a hunk.
+        assert changes == [] and "@@" not in diff
+    assert len(diff) <= bridge.MAX_DRY_RUN_DIFF_CHARS + 256
+
+
+def test_windowed_diff_omits_only_uncertain_tail_of_same_hunk() -> None:
+    from src.codemode.bridge import _build_write_text_dry_run_diff
+
+    lines = [f"line-{n:04d}\n" for n in range(3000)]
+    new = ["first\n", *lines[:396], "near-edge\n", *lines[396:], "last\n"]
+    diff = _build_write_text_dry_run_diff("".join(lines), "".join(new), rel_path="preview")
+    assert "+first\n" in diff and "+near-edge\n" in diff and "已截断" in diff
+    assert "-line-" not in diff
+    assert "@@ -394,5 +395,6 @@" in diff
+
+
 async def test_write_text_dry_run_localized_40k_edit_exact_and_fast(mcp: McpEnv) -> None:
     import time
 
