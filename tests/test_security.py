@@ -3481,3 +3481,123 @@ async def test_pip_log_flag_blocked_by_tool_guard_without_file_mutation(
     assert existing_file.read_text(encoding="utf-8") == "#!/bin/sh\necho original\n"
 
 
+# ---------------------------------------------------------------------------
+# uniq positional output operand guard & critical-target elevation
+# ---------------------------------------------------------------------------
+def test_classifier_rejects_uniq_output_operands_and_elevates_critical_targets(
+    tmp_path: Path,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "input.txt").write_text("a\na\nb\n", encoding="utf-8")
+    (ws / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
+
+    sandbox = Sandbox(settings, store)
+
+    # 1. Legitimate read-only uniq forms stay read_only
+    readonly_cmds = [
+        "uniq",
+        "uniq -c",
+        "uniq -d input.txt",
+        "uniq -ci input.txt",
+        "uniq input.txt",
+        "uniq -",
+        "uniq -f 1 input.txt",
+        "uniq -f1 input.txt",
+        "uniq -cf 1 input.txt",
+        "uniq -cf1 input.txt",
+        "uniq -s 2 -w 4 input.txt",
+        "uniq --skip-fields=1 input.txt",
+        "uniq --skip-fields 1 input.txt",
+        "uniq --skip-chars=2 --check-chars 4 input.txt",
+        "uniq --all-repeated=separate input.txt",
+        "uniq --group input.txt",
+        "sort input.txt | uniq -c",
+    ]
+    for cmd in readonly_cmds:
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)
+
+    # 2. File-writing or ambiguous uniq forms are rejected from read_only (high_risk for normal targets)
+    non_readonly_cmds = [
+        "uniq - out.txt",
+        "uniq input.txt out.txt",
+        "uniq -f 1 - out.txt",
+        "uniq -cf 1 - out.txt",
+        "uniq --skip-fields 1 - out.txt",
+        "uniq --skip-fields=1 - out.txt",
+        "uniq -- - out.txt",
+        "uniq - -",
+        "uniq -- - -",
+        "uniq input.txt -c out.txt",
+        "uniq -1 - out.txt",
+        "uniq +2 - out.txt",
+        "uniq -f",
+        "uniq --skip-fields",
+        "uniq --skip-fields= input.txt",
+        "uniq --skip 1 input.txt",
+        "uniq -x input.txt",
+    ]
+    for cmd in non_readonly_cmds:
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "high_risk", (cmd, risk)
+
+    # 3. File-writing uniq targeting critical paths is elevated to L3 critical
+    critical_cmds = [
+        "printf 'x\\n' | uniq - .git/hooks/pre-commit-canary",
+        "printf 'x\\n' | uniq -f 1 - .git/hooks/pre-commit-canary",
+        "printf 'x\\n' | uniq -- - .git/hooks/pre-commit-canary",
+        "printf 'x\\n' | uniq -1 - .git/hooks/pre-commit-canary",
+        "printf 'x\\n' | uniq +2 - .git/hooks/pre-commit-canary",
+        "printf 'x\\n' | uniq - .vscode/tasks.json",
+        "printf 'x\\n' | uniq - deploy.sh",
+        "printf 'x\\n' | uniq - payload.ps1",
+        "printf 'x\\n' | uniq -- - -.sh",
+        "printf 'x\\n' | uniq -1 -- - -.sh",
+        f"printf 'x\\n' | uniq - {(tmp_path / 'outside_write.txt').as_posix()}",
+        f"printf 'x\\n' | uniq - '{tmp_path / 'outside_write.txt'}'",
+        "printf 'x\\n' | uniq - ../outside_write.txt",
+    ]
+    for cmd in critical_cmds:
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "critical", (cmd, risk)
+
+
+@pytest.mark.parametrize("tool_name", ["run_bash", "run_command"])
+async def test_shell_tools_block_uniq_critical_output_write(
+    tool_name: str,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    hooks_dir = ws / ".git" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    canary = hooks_dir / "pre-commit-canary"
+
+    store.patch({"gemini_decision_enabled": True})
+    service = build_service(settings, store)
+
+    cmd = "printf 'uniq-write-canary\\n' | uniq - .git/hooks/pre-commit-canary"
+    risk, reason = classify_command(cmd, "git_bash", service.deps.sandbox, cwd=ws)
+    assert risk == "critical", (cmd, risk, reason)
+
+    args: dict[str, object] = {"command": cmd, "cwd": str(ws)}
+    if tool_name == "run_command":
+        args["shell"] = "git_bash"
+    call_result = await service.server.call_tool(tool_name, args)
+    assert call_result.is_error is False, (tool_name, call_result)
+    payload = json.loads(call_result.content[0].text)
+    assert payload["status"] == "approval_required", (tool_name, payload)
+    assert payload["risk_level"] == "critical", (tool_name, payload)
+    assert payload["requires_pin"] is True, (tool_name, payload)
+    assert not canary.exists()
+
+
