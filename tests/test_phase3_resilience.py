@@ -389,6 +389,198 @@ async def test_background_task_handles_over_64kb_single_line_and_concurrency_cap
         await mgr.stop_all()
 
 
+async def test_background_task_defers_console_decoding_until_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.mcp_server import tasks as tasks_mod
+
+    class _FakeStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int = 8192) -> bytes:
+            if not self._chunks:
+                return b""
+            return self._chunks.pop(0)
+
+    class _FakeProcess:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.pid = 4242
+            self.returncode = 0
+            self.stdout = _FakeStream(chunks)
+
+    decode_calls: list[tuple[bytes, bool]] = []
+    real_decode = tasks_mod.decode_console
+
+    def _spy_decode(data: bytes, *, truncated: bool = False) -> str:
+        decode_calls.append((data, truncated))
+        return real_decode(data, truncated=truncated)
+
+    monkeypatch.setattr(tasks_mod, "decode_console", _spy_decode)
+
+    total_lines = tasks_mod.MAX_RING_LINES + 200
+    payload = b"".join(
+        (f"第{i}行-utf8\n".encode("utf-8") if i % 2 == 0 else f"第{i}行-gbk\n".encode("gbk"))
+        for i in range(total_lines)
+    )
+    chunks = [payload[i : i + 4096] for i in range(0, len(payload), 4096)]
+
+    mgr = BackgroundTaskManager(max_concurrent=4, max_stored=8)
+    rec = tasks_mod.TaskRecord(
+        id="defer-test",
+        command="emit",
+        shell="python",
+        cwd=None,
+        process=_FakeProcess(chunks),  # type: ignore[arg-type]
+    )
+
+    await mgr._read_output(rec)
+
+    assert decode_calls == []
+    assert len(rec.lines) == tasks_mod.MAX_RING_LINES
+    assert rec.dropped_lines == 200
+    summary = rec.summary()
+    assert summary["output_lines"] == tasks_mod.MAX_RING_LINES
+    assert summary["dropped_lines"] == 200
+    assert decode_calls == []
+
+    detail = rec.detail(tail_lines=5)
+    assert len(decode_calls) == 5
+    expected_tail = "\n".join(
+        f"第{i}行-utf8" if i % 2 == 0 else f"第{i}行-gbk"
+        for i in range(total_lines - 5, total_lines)
+    )
+    assert detail["tail"] == expected_tail
+
+
+@pytest.mark.parametrize("tail_lines", [200, 500])
+def test_task_detail_decodes_only_visible_ends_of_long_logs(monkeypatch, tail_lines: int) -> None:
+    from types import SimpleNamespace
+
+    from src.mcp_server import tasks
+
+    rec = tasks.TaskRecord("large", "emit", "python", None, SimpleNamespace(pid=1))
+    lines = []
+    for i in range(510):
+        line = f"{i:04d}" + "中文" * 4095
+        raw = line.encode("gbk")
+        assert len(raw) == tasks.MAX_LINE_BYTES
+        rec.append_line(raw, truncated=i % 5 == 0)
+        lines.append(line + ("…[行过长已截断]" if i % 5 == 0 else ""))
+    expected, truncated = tasks.truncate_text("\n".join(lines[-tail_lines:]), tasks.MAX_TAIL_CHARS)
+    real_decode = tasks.decode_console
+    decoded = []
+
+    def observe(data, **kwargs):
+        decoded.append(data[:4])
+        return real_decode(data, **kwargs)
+
+    monkeypatch.setattr(tasks, "decode_console", observe)
+    for _ in range(2):
+        decoded.clear()
+        detail = rec.detail(tail_lines)
+        assert detail["tail"] == expected and detail["tail_truncated"] is truncated is True
+        assert detail["dropped_lines"] == 10 and detail["output_lines"] == 500
+        assert len(decoded) <= 16  # eight visible 16 KiB lines at each end
+    rec.append_line("最新一行\r".encode())
+    latest = rec.detail(tail_lines)
+    assert latest["tail"].endswith("\n最新一行") and latest["dropped_lines"] == 11
+
+
+@pytest.mark.parametrize("limit", [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+def test_task_detail_matches_exact_join_at_truncation_boundaries(monkeypatch, limit: int) -> None:
+    from types import SimpleNamespace
+
+    from src.mcp_server import tasks
+
+    monkeypatch.setattr(tasks, "MAX_TAIL_CHARS", limit)
+    rec = tasks.TaskRecord("edges", "emit", "python", None, SimpleNamespace(pid=1))
+    lines = ["", "甲", "bb", "", "ab", "c", "", "尾", ""]
+    for i, line in enumerate(lines):
+        rec.append_line((line + "\r").encode("gbk" if i == 1 else "utf-8"))
+    expected = tasks.truncate_text("\n".join(lines), limit)
+    detail = rec.detail(500)
+    assert (detail["tail"], detail["tail_truncated"]) == expected
+    # These bytes are also valid UTF-8. Preserve the console's UTF-8-first rule.
+    rec.append_line("尾".encode("gbk"))
+    assert rec.detail(1)["tail"] == "β"
+
+
+async def test_background_task_deferred_decoding_encodings_crlf_truncation_and_trailing() -> None:
+    from src.mcp_server import tasks as tasks_mod
+
+    class _FakeStream:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _n: int = 8192) -> bytes:
+            if not self._chunks:
+                return b""
+            return self._chunks.pop(0)
+
+    class _FakeProcess:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self.pid = 4243
+            self.returncode = 0
+            self.stdout = _FakeStream(chunks)
+
+    max_bytes = tasks_mod.MAX_LINE_BYTES
+    # 3-byte UTF-8 char '中' split at MAX_LINE_BYTES boundary (1 byte before limit, 2 bytes after)
+    split_utf8_line = b"a" * (max_bytes - 1) + "中".encode("utf-8") + b"extra\r\n"
+    # '\r' right at the end of the kept slice before truncation
+    crlf_truncated_line = b"b" * (max_bytes - 1) + b"\rEXTRA\n"
+    # Single-chunk over-limit line
+    single_chunk_over_limit = b"c" * (max_bytes + 50) + b"\n"
+
+    chunks = [
+        "你好UTF8\n".encode("utf-8") + "中文GBK\n".encode("gbk") + b"crlf-value\r\n",
+        b"multi-chunk-",
+        b"joined\r\n",
+        split_utf8_line[:8192],
+        split_utf8_line[8192:],
+        crlf_truncated_line[:8192],
+        crlf_truncated_line[8192:],
+        single_chunk_over_limit,
+        "尾部无换行".encode("gbk"),
+    ]
+
+    mgr = BackgroundTaskManager(max_concurrent=4, max_stored=8)
+    rec = tasks_mod.TaskRecord(
+        id="edge-cases",
+        command="edge",
+        shell="python",
+        cwd=None,
+        process=_FakeProcess(chunks),  # type: ignore[arg-type]
+    )
+    await mgr._read_output(rec)
+
+    detail = rec.detail(tail_lines=20)
+    lines = detail["tail"].split("\n")
+    assert lines == [
+        "你好UTF8",
+        "中文GBK",
+        "crlf-value",
+        "multi-chunk-joined",
+        "a" * (max_bytes - 1) + "…[行过长已截断]",
+        "b" * (max_bytes - 1) + "…[行过长已截断]",
+        "c" * max_bytes + "…[行过长已截断]",
+        "尾部无换行",
+    ]
+
+    # Trailing bytes exceeding MAX_LINE_BYTES without a final newline
+    over_trailing = b"z" * (max_bytes + 20)
+    rec_trailing = tasks_mod.TaskRecord(
+        id="trailing-trunc",
+        command="edge2",
+        shell="python",
+        cwd=None,
+        process=_FakeProcess([over_trailing[:8192], over_trailing[8192:]]),  # type: ignore[arg-type]
+    )
+    await mgr._read_output(rec_trailing)
+    trailing_detail = rec_trailing.detail(tail_lines=5)
+    assert trailing_detail["tail"] == "z" * max_bytes + "…[行过长已截断]"
+
+
 async def test_background_task_stop_all_runs_concurrently_and_isolates_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

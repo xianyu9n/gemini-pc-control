@@ -228,7 +228,7 @@ async def _processes(ws: Path, deps: ToolDeps, cfg: Workload) -> dict[str, Any]:
         results["reader_cpu_ms"] = (time.process_time() - cpu_start) * 1000
         results["lines_s"] = (cfg.output_lines + 1) / (time.perf_counter() - start)
         results["ring_lines"] = len(task.lines)
-        results["ring_payload_bytes"] = sum(len(s.encode()) for s in task.lines)
+        results["ring_payload_bytes"] = sum(len(raw) for raw, _ in task.lines)
         expected = max(0, cfg.output_lines + 1 - MAX_RING_LINES)
         results["drop_count_error"] = abs(expected - task.dropped_lines)
         # A bounded child, not just the manager's direct process. Require actual

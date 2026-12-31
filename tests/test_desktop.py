@@ -210,6 +210,39 @@ async def test_audit_api_exposes_action_summary(desktop: DesktopEnv) -> None:
 # ---------------------------------------------------------------------------
 # Tasks / system / audit / clients
 # ---------------------------------------------------------------------------
+async def test_desktop_task_detail_decodes_off_loop(desktop: DesktopEnv, monkeypatch) -> None:
+    import threading
+    from types import SimpleNamespace
+
+    from src.mcp_server import tasks
+
+    rec = tasks.TaskRecord("worker", "emit", "python", None, SimpleNamespace(pid=1), status="exited")
+    rec.append_line("后台输出".encode("gbk"))
+    monkeypatch.setitem(desktop.deps.tasks._tasks, rec.id, rec)
+    loop_thread = threading.get_ident()
+    loop = asyncio.get_running_loop()
+    appended = threading.Event()
+    observed = []
+    real_decode = tasks.decode_console
+
+    def append_during_decode():
+        rec.append_line(b"new")
+        appended.set()
+
+    def observe(raw, **kwargs):
+        observed.append(threading.get_ident())
+        loop.call_soon_threadsafe(append_during_decode)
+        assert appended.wait(5), "output pump blocked by decoder"
+        return real_decode(raw, **kwargs)
+
+    monkeypatch.setattr(tasks, "decode_console", observe)
+    response = await desktop.admin.get("/api/tasks/worker?tail_lines=500")
+    assert response.status_code == 200
+    assert response.json()["tail"] == "后台输出"
+    assert response.json()["output_lines"] == 1 and rec.summary()["output_lines"] == 2
+    assert len(observed) == 1 and observed[0] != loop_thread
+
+
 async def test_tasks_api(desktop: DesktopEnv) -> None:
     started = await start_background_task(desktop.deps, "sleep 30")
     task_id = started["task_id"]
