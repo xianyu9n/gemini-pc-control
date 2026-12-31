@@ -235,6 +235,37 @@ class AsyncReverseProxy:
             disconnect.cancel()
             await asyncio.gather(disconnect, return_exceptions=True)
 
+    async def fetch_buffered(
+        self,
+        method: str,
+        target_suffix: str,
+        headers: Sequence[tuple[bytes, bytes]],
+        content: bytes | None = None,
+    ) -> tuple[httpx.Response | None, tuple[int, dict[str, Any]] | None]:
+        """Forward a single request to the active worker without substituting auth."""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            port = self._get_port()
+            if port is None:
+                return None, (503, {"detail": "worker unavailable"})
+            url = f"http://{self._upstream_host}:{port}{target_suffix}"
+            req = self._client.build_request(method, url, headers=headers, content=content)
+            try:
+                resp = await self._client.send(req, follow_redirects=False, auth=None)
+                return resp, None
+            except (httpx.TransportError, OSError) as exc:
+                last_exc = exc
+                if attempt == 0 and (
+                    self._get_port() != port
+                    or (
+                        method.upper() in ("GET", "HEAD", "OPTIONS")
+                        and isinstance(exc, (httpx.ReadError, httpx.RemoteProtocolError))
+                    )
+                ):
+                    continue
+                return None, (502, {"detail": "upstream worker connection failed", "error": str(exc)})
+        return None, (502, {"detail": "upstream worker unavailable", "error": str(last_exc)})
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
             while True:
@@ -692,6 +723,9 @@ class SupervisorRuntime:
                 )
                 await response(scope, receive, send)
                 return
+            if path == "/api/dashboard" and method == "GET":
+                await supervisor._handle_dashboard(proxy, scope, receive, send)
+                return
             if path == "/api/events" and method == "GET":
                 await proxy.follow_admin_events(lambda: supervisor.active_worker, scope, receive, send)
                 return
@@ -747,6 +781,67 @@ class SupervisorRuntime:
             await proxy(scope, receive, send)
 
         return _router
+
+    async def _handle_dashboard(
+        self,
+        proxy: AsyncReverseProxy,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        raw_path = scope.get("raw_path")
+        path = (
+            raw_path.decode("latin-1")
+            if isinstance(raw_path, (bytes, bytearray))
+            else (scope.get("path") or "/api/dashboard")
+        )
+        query_bytes = scope.get("query_string") or b""
+        query = query_bytes.decode("latin-1") if isinstance(query_bytes, (bytes, bytearray)) else str(query_bytes)
+        target_suffix = f"{path}?{query}" if query else path
+        headers = _filter_request_headers(scope.get("headers") or [])
+        await _read_request_body(receive)
+
+        upstream_resp, error = await proxy.fetch_buffered("GET", target_suffix, headers)
+        if error is not None or upstream_resp is None:
+            status, err_payload = error or (502, {"detail": "upstream worker unavailable"})
+            await _send_json(send, status, err_payload)
+            return
+
+        async def _send_verbatim(resp: httpx.Response) -> None:
+            body = resp.content
+            resp_headers = [
+                (k, v)
+                for k, v in _filter_response_headers(resp.headers.raw)
+                if k.lower() not in {b"content-length", b"content-encoding"}
+            ]
+            if not any(k.lower() == b"cache-control" for k, _ in resp_headers):
+                resp_headers.append((b"cache-control", b"no-store"))
+            resp_headers.append((b"content-length", str(len(body)).encode()))
+            await send({
+                "type": "http.response.start",
+                "status": resp.status_code,
+                "headers": resp_headers,
+            })
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+
+        if upstream_resp.status_code != 200:
+            await _send_verbatim(upstream_resp)
+            return
+
+        try:
+            payload = upstream_resp.json()
+        except Exception:  # noqa: BLE001
+            await _send_verbatim(upstream_resp)
+            return
+
+        if not isinstance(payload, dict):
+            await _send_verbatim(upstream_resp)
+            return
+
+        if "tunnel" in payload:
+            payload["tunnel"] = self.tunnel.snapshot()
+        payload["reload"] = self.reload_status()
+        await _send_json(send, 200, payload)
 
     async def sync_tunnel_status(self, status: str) -> None:
         """Push parent tunnel status to the active Worker so /health and /api/state match."""
