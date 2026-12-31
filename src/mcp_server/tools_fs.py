@@ -13,6 +13,7 @@ Hardening & efficiency:
 from __future__ import annotations
 
 import asyncio
+import codecs
 import hashlib
 import os
 import re
@@ -471,8 +472,69 @@ class SafeRegexPattern(Protocol):
     def finditer(self, text: str) -> Any: ...
 
 
+class SafeBytesRegexPattern(Protocol):
+    def search(self, data: bytes) -> Any: ...
+
+
+_UTF8_DECODE = codecs.utf_8_decode
+
+
 def _has_bare_cr(text: str) -> bool:
     return "\r" in text and text.count("\r") != text.count("\r\n")
+
+
+def _has_bare_cr_bytes(raw: bytes) -> bool:
+    return b"\r" in raw and raw.count(b"\r") != raw.count(b"\r\n")
+
+
+def _is_valid_utf8(raw: bytes) -> bool:
+    if raw.isascii():
+        return True
+    n = len(raw)
+    if n <= _READ_CHUNK_BYTES:
+        try:
+            _UTF8_DECODE(raw, "strict", True)
+            return True
+        except UnicodeDecodeError:
+            return False
+    mv = memoryview(raw)
+    pos = 0
+    try:
+        while pos < n:
+            end = pos + _READ_CHUNK_BYTES
+            if end >= n:
+                _UTF8_DECODE(mv[pos:], "strict", True)
+                return True
+            _, consumed = _UTF8_DECODE(mv[pos:end], "strict", False)
+            if consumed == 0:
+                _UTF8_DECODE(mv[pos:], "strict", True)
+                return True
+            pos += consumed
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _is_valid_gbk(raw: bytes) -> bool:
+    decoder = codecs.getincrementaldecoder("gbk")("strict")
+    mv = memoryview(raw)
+    try:
+        for pos in range(0, len(mv), _READ_CHUNK_BYTES):
+            decoder.decode(mv[pos : pos + _READ_CHUNK_BYTES], False)
+        decoder.decode(b"", True)
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _decode_search_bytes(raw: bytes) -> str | None:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("gbk")
+        except UnicodeDecodeError:
+            return None
 
 
 def _normalize_re2_pattern(pattern: str) -> str:
@@ -517,20 +579,48 @@ def _format_re2_error(exc: Exception) -> str:
     return f"正则表达式无效: {detail}"
 
 
-def compile_safe_regex(pattern: str, *, multiline: bool = False) -> SafeRegexPattern:
-    """Compile an untrusted regex with Google RE2's linear-time finite automaton."""
-    if len(pattern) > MAX_SEARCH_QUERY_CHARS:
-        raise ValueError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
+def _make_re2_options(*, case_sensitive: bool = True) -> re2.Options:
     opts = re2.Options()
     opts.log_errors = False
     opts.never_capture = True
     opts.max_mem = _RE2_MAX_MEM_BYTES
+    opts.case_sensitive = case_sensitive
+    return opts
+
+
+def compile_safe_regex(pattern: str, *, multiline: bool = False) -> SafeRegexPattern:
+    """Compile an untrusted regex with Google RE2's linear-time finite automaton."""
+    if len(pattern) > MAX_SEARCH_QUERY_CHARS:
+        raise ValueError(f"query 长度超过上限 ({MAX_SEARCH_QUERY_CHARS} 字符)")
+    opts = _make_re2_options()
     normalized = _normalize_re2_pattern(pattern)
     effective = f"(?m:{normalized})" if multiline else normalized
     try:
         compiled: SafeRegexPattern = re2.compile(effective, options=opts)
     except re2.error as exc:
         raise ValueError(_format_re2_error(exc)) from exc
+    return compiled
+
+
+def _compile_bytes_regex_prefilter(pattern: str) -> SafeBytesRegexPattern:
+    normalized = _normalize_re2_pattern(pattern)
+    effective = f"(?m:{normalized})".encode("utf-8")
+    try:
+        compiled: SafeBytesRegexPattern = re2.compile(effective, options=_make_re2_options())
+    except re2.error as exc:
+        raise ValueError(_format_re2_error(exc)) from exc
+    return compiled
+
+
+def _compile_bytes_literal_prefilter(needle_lower: str) -> SafeBytesRegexPattern | None:
+    escaped = re2.escape(needle_lower.encode("utf-8"))
+    try:
+        compiled: SafeBytesRegexPattern = re2.compile(
+            escaped,
+            options=_make_re2_options(case_sensitive=False),
+        )
+    except re2.error:
+        return None
     return compiled
 
 
@@ -552,19 +642,25 @@ def search_files(
     needle_lower = ""
     line_pattern: SafeRegexPattern | None = None
     prefilter_pattern: SafeRegexPattern | None = None
+    bytes_prefilter: SafeBytesRegexPattern | None = None
     has_dollar_anchor = False
+    has_line_break_query = False
+    has_u0130_sensitive_query = False
     if is_regex:
         try:
             line_pattern = compile_safe_regex(query)
             if not _REGEX_PREFILTER_BYPASS_RE.search(query):
                 prefilter_pattern = compile_safe_regex(query, multiline=True)
+                bytes_prefilter = _compile_bytes_regex_prefilter(query)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         has_dollar_anchor = "$" in query
     else:
         needle_lower = query.lower()
-
-    has_line_break_query = not is_regex and ("\n" in needle_lower or "\r" in needle_lower)
+        has_line_break_query = "\n" in needle_lower or "\r" in needle_lower
+        if not has_line_break_query:
+            bytes_prefilter = _compile_bytes_literal_prefilter(needle_lower)
+            has_u0130_sensitive_query = "i" in needle_lower or "\u0307" in needle_lower
 
     matches: list[dict[str, Any]] = []
     scanned = 0
@@ -628,25 +724,49 @@ def search_files(
                     else:
                         raw = head
                     del head
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    try:
-                        text = raw.decode("gbk")
-                    except UnicodeDecodeError:
-                        continue
-                finally:
+                if not raw:
                     del raw
-                scanned += 1
-                if not text:
+                    scanned += 1
                     continue
+
+                if has_line_break_query:
+                    decodable = _is_valid_utf8(raw) or _is_valid_gbk(raw)
+                    del raw
+                    if decodable:
+                        scanned += 1
+                    continue
+
+                text: str | None = None
+                if bytes_prefilter is not None:
+                    bypass_bytes_prefilter = (
+                        (has_u0130_sensitive_query and b"\xc4" in raw and b"\xc4\xb0" in raw)
+                        if line_pattern is None
+                        else ((has_dollar_anchor and b"\r" in raw) or _has_bare_cr_bytes(raw))
+                    )
+                    if not bypass_bytes_prefilter and bytes_prefilter.search(raw) is None:
+                        if _is_valid_utf8(raw):
+                            del raw
+                            scanned += 1
+                            continue
+                        try:
+                            text = raw.decode("gbk")
+                        except UnicodeDecodeError:
+                            del raw
+                            continue
+                        del raw
+
+                if text is None:
+                    text = _decode_search_bytes(raw)
+                    del raw
+                    if text is None:
+                        continue
+
+                scanned += 1
 
                 relative: str | None = None
                 use_fallback = False
 
                 if line_pattern is None:
-                    if has_line_break_query:
-                        continue
                     lower_text = text.lower()
                     pos = lower_text.find(needle_lower)
                     if pos == -1:

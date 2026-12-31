@@ -1663,4 +1663,121 @@ async def test_search_files_single_pass_parity_with_splitlines(mcp: McpEnv) -> N
             assert got["scanned_files"] == len(files)
 
 
+async def test_search_files_bytes_prefilter_parity_utf8_gbk_u0130_and_invalid_binary(mcp: McpEnv) -> None:
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "bytes_prefilter_parity"
+    root.mkdir(parents=True, exist_ok=True)
+
+    # >64 KiB mixed UTF-8 file with a 3-byte UTF-8 char straddling the 65536-byte chunk boundary.
+    utf8_chunk_boundary = (b"a" * (tools_fs._READ_CHUNK_BYTES - 1)) + "中".encode("utf-8") + "\n普通文本行\n".encode("utf-8")
+    (root / "01_utf8_miss.txt").write_bytes(utf8_chunk_boundary)
+    (root / "02_utf8_hit.txt").write_text("Alpha Line\nMixed 中文Target 行\n", encoding="utf-8")
+    (root / "03_gbk.txt").write_bytes("标题: 你好世界\nASCII_GBK_TOKEN line\n中文关键词 匹配\n".encode("gbk"))
+    (root / "04_u0130.txt").write_bytes("prefix \u0130stanbul\nother line\n".encode("utf-8"))
+    # Invalid in both UTF-8 and GBK, with no NUL bytes, even containing an ASCII query token.
+    (root / "05_invalid_binary_no_nul.bin").write_bytes(b"\xff\xfe\xfd\x80\x81ASCII_GBK_TOKEN\xff\xfe")
+
+    # 1. Non-matching mixed UTF-8 literal and regex queries count all 4 valid text files and skip invalid binary.
+    miss_lit = tools_fs.search_files(mcp.deps, "definitely_missing_token", str(root), is_regex=False)
+    assert miss_lit["count"] == 0
+    assert miss_lit["scanned_files"] == 4
+
+    miss_re = tools_fs.search_files(mcp.deps, r"definitely_missing_\d+", str(root), is_regex=True)
+    assert miss_re["count"] == 0
+    assert miss_re["scanned_files"] == 4
+
+    # 2. Mixed UTF-8 literal hit (case-insensitive across ASCII + CJK).
+    utf8_hit = tools_fs.search_files(mcp.deps, "中文target", str(root), is_regex=False)
+    assert utf8_hit["scanned_files"] == 4
+    assert [(m["relative"], m["line"]) for m in utf8_hit["matches"]] == [("02_utf8_hit.txt", 2)]
+
+    # 3. GBK file with ASCII query (must match GBK file and exclude invalid binary containing same ASCII bytes).
+    gbk_ascii = tools_fs.search_files(mcp.deps, "ascii_gbk_token", str(root), is_regex=False)
+    assert gbk_ascii["scanned_files"] == 4
+    assert [(m["relative"], m["line"]) for m in gbk_ascii["matches"]] == [("03_gbk.txt", 2)]
+
+    # 4. GBK file with Chinese literal and regex queries (UTF-8 bytes prefilter misses, falls back to GBK decode).
+    gbk_zh_lit = tools_fs.search_files(mcp.deps, "中文关键词", str(root), is_regex=False)
+    assert gbk_zh_lit["scanned_files"] == 4
+    assert [(m["relative"], m["line"]) for m in gbk_zh_lit["matches"]] == [("03_gbk.txt", 3)]
+
+    gbk_zh_re = tools_fs.search_files(mcp.deps, r"中文关键.", str(root), is_regex=True)
+    assert gbk_zh_re["scanned_files"] == 4
+    assert [(m["relative"], m["line"]) for m in gbk_zh_re["matches"]] == [("03_gbk.txt", 3)]
+
+    # 5. U+0130 case-folding queries must bypass UTF-8 bytes prefilter and match via Python str.lower().
+    for q in ("i\u0307stanbul", "\u0307", "i\u0307"):
+        res_u0130 = tools_fs.search_files(mcp.deps, q, str(root), is_regex=False)
+        assert res_u0130["scanned_files"] == 4
+        assert [(m["relative"], m["line"]) for m in res_u0130["matches"]] == [("04_u0130.txt", 1)]
+
+    # 6. Newline literal queries preserve scanned_files (UTF-8 + GBK counted, invalid binary excluded).
+    for nl_query in ("alpha\nbeta", "alpha\rbeta"):
+        nl_res = tools_fs.search_files(mcp.deps, nl_query, str(root), is_regex=False)
+        assert nl_res["count"] == 0
+        assert nl_res["scanned_files"] == 4
+
+
+async def test_search_files_bytes_prefilter_skips_decode_and_lower_on_non_matching_files(
+    mcp: McpEnv, monkeypatch
+) -> None:
+    from src.mcp_server import tools_fs
+
+    root = mcp.workspace / "bytes_prefilter_fastpath"
+    root.mkdir(parents=True, exist_ok=True)
+
+    (root / "01_ascii_miss.txt").write_text("pure ascii content without match\n" * 100, encoding="utf-8")
+    (root / "02_utf8_large_miss.txt").write_text("混合 UTF-8 文本 αβγ\n" * 4000, encoding="utf-8")
+    (root / "03_utf8_hit.txt").write_text("普通行\nONLY_HERE_TARGET_TOKEN 中文\n", encoding="utf-8")
+
+    decode_calls = 0
+    lower_calls = 0
+    real_decode = tools_fs._decode_search_bytes
+
+    class TrackedStr(str):
+        def lower(self) -> str:
+            nonlocal lower_calls
+            lower_calls += 1
+            return super().lower()
+
+    def spy_decode(raw: bytes) -> str | None:
+        nonlocal decode_calls
+        decode_calls += 1
+        decoded = real_decode(raw)
+        return TrackedStr(decoded) if decoded is not None else None
+
+    monkeypatch.setattr(tools_fs, "_decode_search_bytes", spy_decode)
+
+    # Non-matching literal query skips full decode and text.lower() on all files.
+    res_lit_miss = tools_fs.search_files(mcp.deps, "NO_SUCH_LITERAL_TOKEN", str(root), is_regex=False)
+    assert res_lit_miss["count"] == 0
+    assert res_lit_miss["scanned_files"] == 3
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Non-matching regex query skips full decode on all files.
+    res_re_miss = tools_fs.search_files(mcp.deps, r"NO_SUCH_REGEX_\d+", str(root), is_regex=True)
+    assert res_re_miss["count"] == 0
+    assert res_re_miss["scanned_files"] == 3
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Newline literal query skips full decode and text.lower() while counting all valid text files.
+    res_nl = tools_fs.search_files(mcp.deps, "line_a\nline_b", str(root), is_regex=False)
+    assert res_nl["count"] == 0
+    assert res_nl["scanned_files"] == 3
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Matching literal query decodes and lowercases only the single matching file.
+    res_hit = tools_fs.search_files(mcp.deps, "only_here_target_token", str(root), is_regex=False)
+    assert res_hit["count"] == 1
+    assert res_hit["scanned_files"] == 3
+    assert [(m["relative"], m["line"]) for m in res_hit["matches"]] == [("03_utf8_hit.txt", 2)]
+    assert decode_calls == 1
+    assert lower_calls == 1
+
+
+
 
