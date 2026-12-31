@@ -23,7 +23,13 @@ from mcp.server.mcpserver.exceptions import ToolError
 from ..config import Settings, StateStore
 from .action_summarizer import ActionSummary, _sanitize_snippet, summarize_action
 from .approval import ApprovalQueue, redact_arguments
-from .audit import AuditLog, async_build_io_metrics, build_io_metrics
+from .audit import (
+    AuditLog,
+    _payload_needs_offload,
+    async_build_io_metrics,
+    build_bounded_io_metrics,
+    build_io_metrics,
+)
 from .decision import Reviewer, ReviewRequest, local_mock, review
 from .sandbox import SecurityError
 
@@ -358,7 +364,10 @@ class ToolGuard:
         summary: ActionSummary | None = None,
         workspaces: Sequence[str] = (),
     ) -> None:
-        detail: dict[str, Any] = build_io_metrics(arguments, error)
+        if (arguments and _payload_needs_offload(arguments)) or _payload_needs_offload(error):
+            detail: dict[str, Any] = build_bounded_io_metrics(arguments, error)
+        else:
+            detail = build_io_metrics(arguments, error)
         self._record_failure(
             tool, arguments, error, client_id, subject, started, approval, detail,
             summary=summary, workspaces=workspaces,
