@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlparse
 
 from .command_classifier import _strip_exe
-from .redaction import redact_inline
+from .redaction import HIDDEN, redact_inline
+from .shell_tokens import ParsedCommand, parse_command
 
 MAX_SUMMARY_SNIPPET = 120
 
@@ -25,6 +25,10 @@ _CD_CMDS = frozenset({"cd", "set-location", "sl", "chdir", "pushd"})
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
 
 _URL_RE = re.compile(r"https?://[^\s'\"`]+", re.IGNORECASE)
+_SECRET_NEXT_TOKEN_RE = re.compile(
+    r"^(?:bearer|authorization:?|(?:--?[\w.-]{0,64})?[\w.-]*(?:token|password|passwd|secret|api[_-]?key|pin|credential|cookie)[:=]?)$",
+    re.IGNORECASE,
+)
 
 _GIT_SUBCOMMAND_LABELS: dict[str, str] = {
     "commit": "提交变更",
@@ -139,56 +143,59 @@ def _display_path(raw_path: Any, workspaces: Sequence[str] = ()) -> str:
     return resolved.as_posix()
 
 
-def _split_compound_commands(command: str, *, is_pwsh: bool = False) -> list[str]:
-    """Split a shell command by unquoted &&, ||, ;, and newlines."""
-    segments: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-        elif ch == "\\" and not is_pwsh and not in_single and i + 1 < n:
-            buf.append(ch)
-            buf.append(command[i + 1])
-            i += 2
+_REF_SELECTOR = re.compile(r"\{(-?[0-9]+|u|upstream|push)\}")
+
+
+def _command_index(tokens: list[str]) -> int:
+    """Skip environment assignments and simple invocation wrappers."""
+    for index, token in enumerate(tokens):
+        if token not in {"&", ".", "call", "env", "nohup", "sudo"} and not _ENV_ASSIGN_RE.match(token):
+            return index
+    return len(tokens)
+
+
+def _summary_steps(ctx: ParsedCommand) -> Iterator[tuple[str, list[str]]]:
+    """Join literal Git selectors for display only. Keep policy segments and their caches intact."""
+    posix = not ctx.is_pwsh
+    if "@{" not in ctx.text or ctx.unbalanced:
+        for index, segment in enumerate(ctx.segments):
+            yield segment, ctx.tokenize_segment_at(index, posix=posix).tokens
+        return
+
+    # The shared lexer preserves each segment's source text (without separators).
+    # Use the intervening characters to distinguish HEAD@{1} from a real group.
+    index = cursor = 0
+    while index < len(ctx.segments):
+        segment = ctx.segments[index]
+        start = ctx.text.index(segment, cursor)
+        cursor = start + len(segment)
+        tokens = ctx.tokenize_segment_at(index, posix=posix).tokens.copy()
+        index += 1
+        command = _command_index(tokens)
+        if command >= len(tokens) or _strip_exe(tokens[command]) != "git":
+            yield segment, tokens
             continue
-        elif not in_single and not in_double:
-            if ch in (";", "\n", "\r"):
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
-            elif ch in ("&", "|") and i + 1 < n and command[i + 1] == ch:
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
-                i += 2
-                continue
-            else:
-                buf.append(ch)
-        else:
-            buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
-    return segments
-
-
-def _tokenize(segment: str, *, is_pwsh: bool = False) -> list[str]:
-    try:
-        return shlex.split(segment, posix=(not is_pwsh))
-    except ValueError:
-        return segment.split()
+        while tokens[-1].endswith("@") and index < len(ctx.segments):
+            selector = _REF_SELECTOR.match(ctx.text, cursor)
+            if not selector or selector[1] != ctx.segments[index]:
+                break
+            tokens[-1] += selector[0]
+            index += 1
+            cursor = selector.end()
+            if index == len(ctx.segments):
+                break
+            following = ctx.segments[index]
+            next_start = ctx.text.index(following, cursor)
+            if ctx.text[cursor:next_start].strip():
+                break  # a real command separator
+            tail = ctx.tokenize_segment_at(index, posix=posix).tokens
+            if next_start == cursor and tail:
+                tokens[-1] += tail[0]
+                tail = tail[1:]
+            tokens.extend(tail)
+            cursor = next_start + len(following)
+            index += 1
+        yield ctx.text[start:cursor], tokens
 
 
 def _summarize_git(args: list[str]) -> ActionSummary:
@@ -228,46 +235,58 @@ def _format_pkg_list(args: list[str]) -> str:
     return shown
 
 
-def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str] | None:
-    # Redact before tokenization drops quotes or extracts individual arguments.
-    segment = redact_inline(segment)
-    tokens = _tokenize(segment, is_pwsh=is_pwsh)
-    if not tokens:
-        return None
-    # Strip leading env assignments (FOO=bar) and simple wrappers (&, ., env, nohup)
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if tok in {"&", ".", "call", "env", "nohup", "sudo"} or _ENV_ASSIGN_RE.match(tok):
-            idx += 1
+def _redact_tokens(tokens: Sequence[str]) -> list[str]:
+    """Redact credential values inside an already-tokenized sequence without retokenizing."""
+    out: list[str] = []
+    mask_next = False
+    for tok in tokens:
+        if mask_next:
+            low = tok.lower()
+            if low in {"basic", "bearer"}:
+                out.append(tok)
+                continue
+            out.append(HIDDEN)
+            mask_next = False
             continue
-        break
-    if idx >= len(tokens):
-        return None
+        cleaned = redact_inline(tok)
+        out.append(cleaned)
+        stripped = tok.strip("{}\"'")
+        if cleaned == tok and _SECRET_NEXT_TOKEN_RE.fullmatch(stripped):
+            mask_next = True
+    return out
 
-    cmd = _strip_exe(tokens[idx])
-    args = tokens[idx + 1 :]
+
+def _summarize_segment(segment: str, tokens: list[str]) -> tuple[str, str] | None:
+    redacted_segment = redact_inline(segment)
+    safe_tokens = tokens if redacted_segment == segment else _redact_tokens(tokens)
+    if not safe_tokens:
+        return None
+    idx = _command_index(safe_tokens)
+    if idx >= len(safe_tokens):
+        return None
+    cmd = _strip_exe(safe_tokens[idx])
+    args = safe_tokens[idx + 1 :]
     if cmd in _CD_CMDS:
         return None
 
-    snippet = _sanitize_snippet(segment, max_len=80)
+    snippet = _sanitize_snippet(redacted_segment, max_len=80)
 
     if cmd == "git":
         res = _summarize_git(args)
-        return res.category, res.summary
+        return res.category, redact_inline(res.summary)
 
     if cmd in {"pip", "pip3"} and args and args[0].lower() in {"install", "uninstall"}:
         verb = "安装" if args[0].lower() == "install" else "卸载"
         pkgs = _format_pkg_list(args[1:])
         detail = f" {pkgs}" if pkgs else ""
-        return "安装依赖", f"[安装依赖] pip {verb}{detail}"
+        return "安装依赖", redact_inline(f"[安装依赖] pip {verb}{detail}")
 
     if cmd == "uv" and args:
         sub = args[0].lower()
         if sub in {"add", "remove", "sync", "pip"}:
             pkgs = _format_pkg_list(args[1:])
             detail = f" {pkgs}" if pkgs else ""
-            return "安装依赖", f"[安装依赖] uv {sub}{detail}"
+            return "安装依赖", redact_inline(f"[安装依赖] uv {sub}{detail}")
         if sub == "run":
             return "运行脚本/测试", f"[运行脚本/测试] uv run {_sanitize_snippet(' '.join(args[1:]), max_len=60)}"
 
@@ -276,13 +295,13 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
         if sub in {"install", "i", "add", "remove", "uninstall", "rm", "update", "up"}:
             pkgs = _format_pkg_list(args[1:])
             detail = f" {pkgs}" if pkgs else ""
-            return "安装依赖", f"[安装依赖] {cmd} {sub}{detail}"
+            return "安装依赖", redact_inline(f"[安装依赖] {cmd} {sub}{detail}")
         if sub in {"run", "test", "build", "dev", "start", "lint"}:
             return "运行脚本/测试", f"[运行脚本/测试] {cmd} {_sanitize_snippet(' '.join(args), max_len=60)}"
 
     if cmd in {"conda", "mamba"} and args and args[0].lower() in {"install", "create", "remove", "update"}:
         pkgs = _format_pkg_list(args[1:])
-        return "安装依赖", f"[安装依赖] {cmd} {args[0].lower()}" + (f" {pkgs}" if pkgs else "")
+        return "安装依赖", redact_inline(f"[安装依赖] {cmd} {args[0].lower()}" + (f" {pkgs}" if pkgs else ""))
 
     if cmd in _PKG_SYS_CMDS:
         return "安装依赖", f"[安装依赖] 系统包管理 ({snippet})"
@@ -296,15 +315,15 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
         if "-m" in args:
             m_idx = args.index("-m")
             mod = args[m_idx + 1] if m_idx + 1 < len(args) else ""
-            return "运行脚本/测试", f"[运行脚本/测试] 运行 Python 模块 {mod or snippet}"
+            return "运行脚本/测试", redact_inline(f"[运行脚本/测试] 运行 Python 模块 {mod or snippet}")
         script = next((a for a in args if not a.startswith("-")), "")
-        return "运行脚本/测试", f"[运行脚本/测试] 运行 Python 脚本 {script or snippet}"
+        return "运行脚本/测试", redact_inline(f"[运行脚本/测试] 运行 Python 脚本 {script or snippet}")
 
     if cmd == "node":
         if any(a in {"-e", "--eval", "-p", "--print"} for a in args):
             return "运行脚本/测试", f"[运行脚本/测试] 执行内联 Node 代码 ({snippet})"
         script = next((a for a in args if not a.startswith("-")), "")
-        return "运行脚本/测试", f"[运行脚本/测试] 运行 Node 脚本 {script or snippet}"
+        return "运行脚本/测试", redact_inline(f"[运行脚本/测试] 运行 Node 脚本 {script or snippet}")
 
     if cmd in _BUILD_CMDS:
         return "运行脚本/测试", f"[运行脚本/测试] 执行构建/测试 ({snippet})"
@@ -315,7 +334,7 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
         targets = [a for a in args if not a.startswith("-")]
         target_text = ", ".join(targets[:3]) + (f" 等 {len(targets)} 项" if len(targets) > 3 else "")
         qualifier = "递归/强制删除" if recursive else "删除"
-        return "文件删除/移动", f"[文件删除/移动] {qualifier} {target_text or snippet}"
+        return "文件删除/移动", redact_inline(f"[文件删除/移动] {qualifier} {target_text or snippet}")
 
     if cmd in _MOVE_CMDS:
         return "文件删除/移动", f"[文件删除/移动] 移动/重命名 ({snippet})"
@@ -324,10 +343,10 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
         return "文件删除/移动", f"[文件删除/移动] 复制或创建目录 ({snippet})"
 
     if cmd in _NETWORK_CMDS:
-        url_match = _URL_RE.search(segment)
+        url_match = _URL_RE.search(redacted_segment)
         host = _display_host(url_match.group(0)) if url_match else ""
         if host:
-            return "网络请求", f"[网络请求] 访问 {host} ({cmd})"
+            return "网络请求", redact_inline(f"[网络请求] 访问 {host} ({cmd})")
         return "网络请求", f"[网络请求] 执行 {cmd} ({snippet})"
 
     if cmd in _KILL_CMDS:
@@ -342,16 +361,25 @@ def _summarize_segment(segment: str, *, is_pwsh: bool = False) -> tuple[str, str
     return "Shell 命令", f"[Shell 命令] 执行 {snippet}"
 
 
-def _summarize_shell(tool: str, arguments: Mapping[str, Any]) -> ActionSummary:
+def _summarize_shell(
+    tool: str,
+    arguments: Mapping[str, Any],
+    *,
+    parsed: ParsedCommand | None = None,
+) -> ActionSummary:
     command = str(arguments.get("command") or "").strip()
     if not command:
         cat = "后台任务" if tool == "start_background_task" else "Shell 命令"
         return ActionSummary(cat, f"[{cat}] 空命令")
     is_pwsh = tool == "run_powershell" or str(arguments.get("shell") or "").lower() == "pwsh"
-    segments = _split_compound_commands(command, is_pwsh=is_pwsh)
+    if parsed is not None and parsed.text == command:
+        ctx = parsed
+    else:
+        ctx = parse_command(command, is_pwsh=is_pwsh)
+
     classified: list[tuple[str, str]] = []
-    for seg in segments:
-        item = _summarize_segment(seg, is_pwsh=is_pwsh)
+    for segment, tokens in _summary_steps(ctx):
+        item = _summarize_segment(segment, tokens)
         if item is not None:
             classified.append(item)
 
@@ -374,7 +402,7 @@ def _summarize_shell(tool: str, arguments: Mapping[str, Any]) -> ActionSummary:
         best_summary = f"{best_summary}（复合命令，共 {len(classified)} 步）"
     if tool == "start_background_task":
         best_summary = best_summary.replace(f"[{best_cat}] ", f"[{best_cat}] 后台启动：", 1)
-    return ActionSummary(best_cat, best_summary)
+    return ActionSummary(best_cat, redact_inline(best_summary))
 
 
 def summarize_action(
@@ -382,10 +410,11 @@ def summarize_action(
     arguments: Mapping[str, Any],
     *,
     workspaces: Sequence[str] = (),
+    parsed: ParsedCommand | None = None,
 ) -> ActionSummary:
     """Produce a concise ``(category, summary)`` pair for any MCP tool call."""
     if tool in _SHELL_TOOLS:
-        return _summarize_shell(tool, arguments)
+        return _summarize_shell(tool, arguments, parsed=parsed)
 
     if tool == "write_file":
         raw_path = arguments.get("path")

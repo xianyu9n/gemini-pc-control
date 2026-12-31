@@ -7,6 +7,7 @@ get_task_status, stop_background_task.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ from mcp.types import TextContent, ToolAnnotations
 
 from ..security.command_classifier import classify_command
 from ..security.command_guard import check_command
+from ..security.shell_tokens import ParsedCommand, parse_command
 from .common import (
     TIMEOUT_DEFAULT,
     ToolDeps,
@@ -56,15 +58,26 @@ def shell_argv(deps: ToolDeps, shell: str, command: str, extra: list[str] | None
     raise ToolError("未知 shell: " + shell)
 
 
+@dataclass(frozen=True)
+class _ValidatedShellCommand:
+    """Internal token proving ToolGuard already ran check_command for (command, shell)."""
+
+    command: str
+    shell: str
+
+
 async def run_shell(
     deps: ToolDeps,
     shell: str | None,
     command: str,
     cwd: str | None = None,
     timeout_sec: int = TIMEOUT_DEFAULT,
+    *,
+    _validated: _ValidatedShellCommand | None = None,
 ) -> dict[str, Any]:
     resolved = normalize_shell(deps, shell)
-    check_command(command, shell=resolved)
+    if _validated is None or _validated.command != command or _validated.shell != resolved:
+        check_command(command, shell=resolved)
     timeout = clamp_timeout(timeout_sec)
     working_dir = resolve_cwd(deps, cwd)
     argv = shell_argv(deps, resolved, command)
@@ -87,9 +100,12 @@ async def start_background_task(
     command: str,
     shell: str | None = None,
     cwd: str | None = None,
+    *,
+    _validated: _ValidatedShellCommand | None = None,
 ) -> dict[str, Any]:
     resolved = normalize_shell(deps, shell)
-    check_command(command, shell=resolved)
+    if _validated is None or _validated.command != command or _validated.shell != resolved:
+        check_command(command, shell=resolved)
     working_dir = resolve_cwd(deps, cwd)
     argv = shell_argv(deps, resolved, command)
     record = await deps.tasks.start(
@@ -130,11 +146,24 @@ async def stop_task(deps: ToolDeps, task_id: str) -> dict[str, Any]:
 # MCP registration
 # ---------------------------------------------------------------------------
 def register(server: MCPServer, deps: ToolDeps) -> None:
-    def _shell_risk(command: str, shell_name: str | None, cwd: str | None = None, *, allow_readonly: bool = True):
+    def _resolve_shell_name(shell_name: str | None) -> str:
         resolved_shell = (shell_name or deps.state.get("default_shell") or "git_bash").strip().lower()
-        resolved_shell = SHELL_ALIASES.get(resolved_shell, resolved_shell)
+        return SHELL_ALIASES.get(resolved_shell, resolved_shell)
+
+    def _shell_risk(
+        command: str,
+        shell_name: str | None,
+        cwd: str | None = None,
+        *,
+        allow_readonly: bool = True,
+        parsed: ParsedCommand | None = None,
+        validated_out: list[_ValidatedShellCommand | None] | None = None,
+    ):
+        resolved_shell = _resolve_shell_name(shell_name)
         working_dir = resolve_cwd(deps, cwd)
-        risk, reason = classify_command(command, resolved_shell, deps.sandbox, cwd=working_dir)
+        risk, reason = classify_command(command, resolved_shell, deps.sandbox, cwd=working_dir, parsed=parsed)
+        if validated_out is not None:
+            validated_out[0] = _ValidatedShellCommand(command=command, shell=resolved_shell)
         if not allow_readonly and risk == "read_only":
             return "high_risk", "后台任务需要确认"
         return risk, reason
@@ -151,10 +180,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
     async def run_bash(command: str, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """用 Git Bash（写死 C:\\Program Files\\Git\\bin\\bash.exe）执行 POSIX 命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
+        parsed = parse_command(command, is_pwsh=False)
+        validated_ref: list[_ValidatedShellCommand | None] = [None]
         return compact_json_text(await deps.guard.run(
             "run_bash", arguments, "high_risk",
-            lambda: run_shell(deps, "git_bash", command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, "git_bash", cwd),
+            lambda: run_shell(deps, "git_bash", command, cwd, timeout_sec, _validated=validated_ref[0]),
+            dynamic_risk_fn=lambda: _shell_risk(command, "git_bash", cwd, parsed=parsed, validated_out=validated_ref),
+            parsed_command=parsed,
         ))
 
     @server.tool(
@@ -169,10 +201,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
     async def run_powershell(command: str, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """用 PowerShell 7（pwsh -NoProfile -NonInteractive）执行命令。"""
         arguments = {"command": command, "cwd": cwd, "timeout_sec": timeout_sec}
+        parsed = parse_command(command, is_pwsh=True)
+        validated_ref: list[_ValidatedShellCommand | None] = [None]
         return compact_json_text(await deps.guard.run(
             "run_powershell", arguments, "high_risk",
-            lambda: run_shell(deps, "pwsh", command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, "pwsh", cwd),
+            lambda: run_shell(deps, "pwsh", command, cwd, timeout_sec, _validated=validated_ref[0]),
+            dynamic_risk_fn=lambda: _shell_risk(command, "pwsh", cwd, parsed=parsed, validated_out=validated_ref),
+            parsed_command=parsed,
         ))
 
     @server.tool(
@@ -187,10 +222,13 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
     async def run_command(command: str, shell: str | None = None, cwd: str | None = None, timeout_sec: int = 60) -> TextContent:
         """通用命令入口：遵循面板 enabled_shells，未指定 shell 时用 default_shell。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd, "timeout_sec": timeout_sec}
+        parsed = parse_command(command, is_pwsh=(_resolve_shell_name(shell) == "pwsh"))
+        validated_ref: list[_ValidatedShellCommand | None] = [None]
         return compact_json_text(await deps.guard.run(
             "run_command", arguments, "high_risk",
-            lambda: run_shell(deps, shell, command, cwd, timeout_sec),
-            dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd),
+            lambda: run_shell(deps, shell, command, cwd, timeout_sec, _validated=validated_ref[0]),
+            dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd, parsed=parsed, validated_out=validated_ref),
+            parsed_command=parsed,
         ))
 
     @server.tool(
@@ -206,10 +244,15 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
     async def tool_start_background_task(command: str, shell: str | None = None, cwd: str | None = None) -> TextContent:
         """异步拉起耗时命令，立即返回 task_id；输出保留最近 500 行。"""
         arguments = {"command": command, "shell": shell, "cwd": cwd}
+        parsed = parse_command(command, is_pwsh=(_resolve_shell_name(shell) == "pwsh"))
+        validated_ref: list[_ValidatedShellCommand | None] = [None]
         return compact_json_text(await deps.guard.run(
             "start_background_task", arguments, "high_risk",
-            lambda: start_background_task(deps, command, shell, cwd),
-            dynamic_risk_fn=lambda: _shell_risk(command, shell, cwd, allow_readonly=False),
+            lambda: start_background_task(deps, command, shell, cwd, _validated=validated_ref[0]),
+            dynamic_risk_fn=lambda: _shell_risk(
+                command, shell, cwd, allow_readonly=False, parsed=parsed, validated_out=validated_ref
+            ),
+            parsed_command=parsed,
         ))
 
     @server.tool(
