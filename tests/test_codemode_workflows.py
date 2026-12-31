@@ -1241,4 +1241,164 @@ def test_span_windowed_diff_repetitive_20k_lines_compact_and_fast() -> None:
     assert rep120_ms < 5.0, f"120-line-cycle 20k diff took {rep120_ms:.3f} ms (expected < 5 ms)"
 
 
+async def test_write_text_dry_run_localized_40k_edit_exact_and_fast(mcp: McpEnv) -> None:
+    import time
+
+    lines = [f"line_{i:05d} = value_{i:05d}\n" for i in range(40_000)]
+    target = mcp.workspace / "localized_40k.txt"
+    target.write_text("".join(lines), encoding="utf-8")
+
+    modified = list(lines)
+    modified[20_000] = "line_20000 = CHANGED\n"
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+
+    t0 = time.perf_counter()
+    res = await bridge.dispatch("ws.write_text", {"path": target.name, "content": "".join(modified), "dry_run": True})
+    elapsed = time.perf_counter() - t0
+
+    assert res["dry_run"] is True
+    assert res["created"] is False
+    assert elapsed < 1.0, f"localized 40k dry-run diff took {elapsed:.3f}s"
+    assert res["diff"].startswith(f"--- a/{target.name}\n+++ b/{target.name}\n@@ -19998,7 +19998,7 @@\n")
+    assert "-line_20000 = value_20000\n+line_20000 = CHANGED\n" in res["diff"]
+    assert "已截断" not in res["diff"]
+
+
+async def test_write_text_dry_run_scattered_40k_edits_bounded_and_fast(mcp: McpEnv) -> None:
+    import time
+
+    from src.codemode import bridge as bridge_mod
+
+    lines = [f"line_{i:05d} = value_{i:05d}\n" for i in range(40_000)]
+    target = mcp.workspace / "scattered_40k.txt"
+    target.write_text("".join(lines), encoding="utf-8")
+
+    modified = "".join(f"line_{i:05d} = EDIT_{i:05d}\n" if i % 20 == 0 else ln for i, ln in enumerate(lines))
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+
+    t0 = time.perf_counter()
+    res = await bridge.dispatch("ws.write_text", {"path": target.name, "content": modified, "dry_run": True})
+    elapsed = time.perf_counter() - t0
+
+    assert res["dry_run"] is True
+    assert elapsed < 1.0, f"scattered 40k dry-run diff took {elapsed:.3f}s"
+    assert res["diff"].startswith(f"--- a/{target.name}\n+++ b/{target.name}\n")
+    assert "-line_00000 = value_00000\n+line_00000 = EDIT_00000\n" in res["diff"]
+    assert "已截断" in res["diff"]
+    assert "39981 -> 39981 行" in res["diff"]
+    assert len(res["diff"]) <= bridge_mod.MAX_DRY_RUN_DIFF_CHARS + 256
+
+
+async def test_write_text_dry_run_new_48k_file_capped(mcp: McpEnv) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    content = "".join(f"new_line_{i:05d} = payload_{i:05d}\n" for i in range(48_000))
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+
+    res = await bridge.dispatch("ws.write_text", {"path": "new_48k.txt", "content": content, "dry_run": True})
+
+    assert res["dry_run"] is True
+    assert res["created"] is True
+    assert res["diff"].startswith("--- a/new_48k.txt\n+++ b/new_48k.txt\n@@ -0,0 +1,48000 @@\n+new_line_00000")
+    assert res["diff"].endswith(bridge_mod._DRY_RUN_DIFF_TRUNCATED_SUFFIX)
+    assert len(res["diff"]) <= bridge_mod.MAX_DRY_RUN_DIFF_CHARS + len(bridge_mod._DRY_RUN_DIFF_TRUNCATED_SUFFIX)
+
+
+async def test_write_text_dry_run_identical_rewrite_skips_diff(mcp: McpEnv, monkeypatch) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    text = "".join(f"row_{i:05d}\n" for i in range(40_000))
+    target = mcp.workspace / "identical_40k.txt"
+    target.write_bytes(text.replace("\n", "\r\n").encode("utf-8"))
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("difflib.unified_diff should not be called for identical rewrites")
+
+    monkeypatch.setattr(bridge_mod.difflib, "unified_diff", fail_if_called)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+    res_lf = await bridge.dispatch("ws.write_text", {"path": target.name, "content": text, "dry_run": True})
+    res_crlf = await bridge.dispatch(
+        "ws.write_text",
+        {"path": target.name, "content": text.replace("\n", "\r\n"), "dry_run": True},
+    )
+    assert res_lf["diff"] == ""
+    assert res_crlf["diff"] == ""
+
+
+async def test_write_text_dry_run_edge_cases(mcp: McpEnv) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+
+    # 1. Empty-to-empty rewrite
+    empty_file = mcp.workspace / "empty.txt"
+    empty_file.write_text("", encoding="utf-8")
+    empty_res = await bridge.dispatch("ws.write_text", {"path": empty_file.name, "content": "", "dry_run": True})
+    assert empty_res["diff"] == ""
+
+    # 2. Large file without trailing newline (edit last line without trailing newline)
+    no_nl_lines = [f"item_{i:05d} = ok\n" for i in range(5_000)]
+    no_nl_lines.append("tail_line = before")
+    no_nl_file = mcp.workspace / "no_trailing_nl.txt"
+    no_nl_file.write_text("".join(no_nl_lines), encoding="utf-8")
+
+    edited_no_nl = list(no_nl_lines)
+    edited_no_nl[-1] = "tail_line = after"
+    res_no_nl = await bridge.dispatch(
+        "ws.write_text",
+        {"path": no_nl_file.name, "content": "".join(edited_no_nl), "dry_run": True},
+    )
+    assert "@@ -4998,4 +4998,4 @@\n" in res_no_nl["diff"]
+    assert "-tail_line = before+tail_line = after" in res_no_nl["diff"]
+
+    # 3. Binary preimage containing NUL bytes treated as empty text
+    bin_file = mcp.workspace / "binary.dat"
+    bin_file.write_bytes(b"\x00\x01\x02binary-preimage")
+    large_text = "".join(f"text_line_{i:05d} = payload\n" for i in range(15_000))
+    bin_res = await bridge.dispatch("ws.write_text", {"path": bin_file.name, "content": large_text, "dry_run": True})
+    assert bin_res["created"] is False
+    assert bin_res["diff"].startswith("--- a/binary.dat\n+++ b/binary.dat\n@@ -0,0 +1,15000 @@\n+text_line_00000")
+    assert len(bin_res["diff"]) <= bridge_mod.MAX_DRY_RUN_DIFF_CHARS + len(bridge_mod._DRY_RUN_DIFF_TRUNCATED_SUFFIX)
+
+
+async def test_write_text_dry_run_does_not_hold_write_lock(mcp: McpEnv, monkeypatch) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.transaction import WRITE_LOCK
+
+    target = mcp.workspace / "lock_check.txt"
+    target.write_text("alpha\nbeta\n", encoding="utf-8")
+
+    lock_was_free: list[bool] = []
+    real_builder = bridge_mod._build_write_text_dry_run_diff
+
+    def spy_builder(old_text: str, new_text: str, *, rel_path: str) -> str:
+        acquired = WRITE_LOCK.acquire(blocking=False)
+        if acquired:
+            WRITE_LOCK.release()
+        lock_was_free.append(acquired)
+        return real_builder(old_text, new_text, rel_path=rel_path)
+
+    monkeypatch.setattr(bridge_mod, "_build_write_text_dry_run_diff", spy_builder)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    res = await bridge.dispatch(
+        "ws.write_text",
+        {"path": target.name, "content": "alpha\ngamma\n", "dry_run": True},
+    )
+    assert res["dry_run"] is True
+    assert lock_was_free == [True]
+
+    # Aborted atomic transaction must still reject dry-run writes.
+    bridge.aborted = True
+    with pytest.raises(PermissionError, match="transaction already aborted or closed"):
+        await bridge.dispatch(
+            "ws.write_text",
+            {"path": target.name, "content": "alpha\ndelta\n", "dry_run": True},
+        )
+    if bridge.journal is not None:
+        bridge.journal.finish(rollback=True)
+
+
+
 
