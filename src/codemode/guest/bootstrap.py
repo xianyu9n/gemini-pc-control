@@ -11,46 +11,28 @@ This module MUST stay stdlib-only because `-I` excludes the host repository from
 
 from __future__ import annotations
 
-import ast
 import builtins
-import collections
-import datetime
-import difflib
 import encodings.utf_8  # noqa: F401
-import fnmatch
-import functools
-import importlib.util
 import io
-import itertools
 import json
-import math
-import pathlib
-import re
-import statistics
 import sys
-import traceback
 import types
-from typing import Any, Callable
 
-# Pre-load lazy datetime helper before arming the audit hook.
-_STRPTIME_MODULE: types.ModuleType | None = None
-try:
-    import _strptime as _strptime_mod
-
-    _STRPTIME_MODULE = _strptime_mod
-    del _strptime_mod
-except ImportError:  # pragma: no cover
-    pass
+MYPY = False
+if MYPY:
+    from typing import Any, Callable
 
 
 def _load_workspace_sdk_class() -> type[Any]:
     """Load sibling ``ws_sdk.py`` before arming the runtime audit hook."""
-    sdk_path = pathlib.Path(__file__).resolve().parent / "ws_sdk.py"
-    spec = importlib.util.spec_from_file_location("_codemode_ws_sdk", sdk_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load ws_sdk from {sdk_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sep_idx = max(__file__.rfind("/"), __file__.rfind("\\"))
+    sdk_path = f"{__file__[: sep_idx + 1]}ws_sdk.py" if sep_idx >= 0 else "ws_sdk.py"
+    with builtins.open(sdk_path, encoding="utf-8") as fh:
+        source = fh.read()
+    module = types.ModuleType("_codemode_ws_sdk")
+    module.__file__ = sdk_path
+    code = compile(source, sdk_path, "exec")
+    exec(code, module.__dict__, module.__dict__)  # noqa: S102
     sdk_cls: type[Any] = module.WorkspaceSDK
     return sdk_cls
 
@@ -61,24 +43,20 @@ _ALLOWED_PATHLIB_NAMES = frozenset({"PurePath", "PureWindowsPath"})
 _MAX_EMIT_BYTES = 16 * 1024
 _MAX_CAPTURED_CHARS = 2 * 1024 * 1024
 
-_SAFE_PATHLIB = types.ModuleType("pathlib")
-_SAFE_PATHLIB.PurePath = pathlib.PurePath  # type: ignore[attr-defined]
-_SAFE_PATHLIB.PureWindowsPath = pathlib.PureWindowsPath  # type: ignore[attr-defined]
-
-_PREIMPORTED_MODULES: dict[str, types.ModuleType] = {
-    "re": re,
-    "json": json,
-    "math": math,
-    "collections": collections,
-    "itertools": itertools,
-    "functools": functools,
-    "datetime": datetime,
-    "difflib": difflib,
-    "ast": ast,
-    "statistics": statistics,
-    "fnmatch": fnmatch,
-    "pathlib": _SAFE_PATHLIB,
-}
+_ALL_ALLOWED_MODULES = frozenset({
+    "re",
+    "json",
+    "math",
+    "collections",
+    "itertools",
+    "functools",
+    "datetime",
+    "difflib",
+    "ast",
+    "statistics",
+    "fnmatch",
+    "pathlib",
+})
 
 _FORBIDDEN_BUILTIN_NAMES = frozenset({
     "eval",
@@ -106,7 +84,7 @@ _ALLOWED_AUDIT_EVENTS = frozenset({
     "builtins.id",
 })
 
-_ALLOWED_AUDIT_IMPORTS = frozenset(_PREIMPORTED_MODULES) | frozenset({
+_ALLOWED_AUDIT_IMPORTS = _ALL_ALLOWED_MODULES | frozenset({
     "_strptime",
 })
 
@@ -122,6 +100,7 @@ _SENSITIVE_BOOTSTRAP_GLOBALS = frozenset({
     "io",
     "importlib",
     "_load_workspace_sdk_class",
+    "_preimport_requested_modules",
     "_require_low_integrity",
     "_build_safe_builtins",
     "_scrub_ctypes_modules",
@@ -154,37 +133,90 @@ class _BoundedStringIO(io.StringIO):
         return super().write(s)
 
 
-def _safe_import(
-    name: str,
-    globals_dict: dict[str, Any] | None = None,
-    locals_dict: dict[str, Any] | None = None,
-    fromlist: tuple[str, ...] = (),
-    level: int = 0,
-) -> types.ModuleType:
-    if level != 0:
-        raise PermissionError(f"Blocked relative import: {name}")
-    if name == "pathlib":
-        if not fromlist:
-            raise PermissionError("pathlib 仅允许导入 PurePath / PureWindowsPath")
-        for item in fromlist:
-            if item not in _ALLOWED_PATHLIB_NAMES:
-                raise PermissionError(f"pathlib 禁止导入: {item}")
-        return _SAFE_PATHLIB
-    if name == "_strptime" and _STRPTIME_MODULE is not None:
-        return _STRPTIME_MODULE
-    mod = _PREIMPORTED_MODULES.get(name)
-    if mod is None:
-        raise PermissionError(f"Blocked module import: {name}")
-    return mod
+def _preimport_requested_modules(
+    requested_modules: frozenset[str],
+) -> tuple[
+    dict[str, types.ModuleType],
+    types.ModuleType | None,
+    types.ModuleType | None,
+    frozenset[str],
+]:
+    """Pre-import only the requested allowlisted stdlib modules before arming the audit hook."""
+    preimported: dict[str, types.ModuleType] = {}
+    safe_pathlib: types.ModuleType | None = None
+    strptime_mod: types.ModuleType | None = None
+    allowed_audit_imports: set[str] = set()
+
+    for name in sorted(requested_modules):
+        if name not in _ALL_ALLOWED_MODULES:
+            continue
+        if name == "json":
+            preimported["json"] = json
+            allowed_audit_imports.add("json")
+        elif name == "pathlib":
+            raw_pathlib = builtins.__import__("pathlib")
+            safe_pathlib = types.ModuleType("pathlib")
+            safe_pathlib.PurePath = raw_pathlib.PurePath  # type: ignore[attr-defined]
+            safe_pathlib.PureWindowsPath = raw_pathlib.PureWindowsPath  # type: ignore[attr-defined]
+            preimported["pathlib"] = safe_pathlib
+            allowed_audit_imports.add("pathlib")
+        else:
+            preimported[name] = builtins.__import__(name)
+            allowed_audit_imports.add(name)
+            if name == "datetime":
+                try:
+                    strptime_mod = builtins.__import__("_strptime")
+                    allowed_audit_imports.add("_strptime")
+                except ImportError:  # pragma: no cover
+                    pass
+
+    return preimported, safe_pathlib, strptime_mod, frozenset(allowed_audit_imports)
 
 
-def _build_safe_builtins() -> dict[str, Any]:
+def _make_safe_import(
+    preimported: dict[str, types.ModuleType],
+    safe_pathlib: types.ModuleType | None,
+    strptime_mod: types.ModuleType | None,
+) -> Callable[..., types.ModuleType]:
+    def _safe_import(
+        name: str,
+        globals_dict: dict[str, Any] | None = None,
+        locals_dict: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> types.ModuleType:
+        if level != 0:
+            raise PermissionError(f"Blocked relative import: {name}")
+        if name == "pathlib":
+            if safe_pathlib is None:
+                raise PermissionError("Blocked module import: pathlib")
+            if not fromlist:
+                raise PermissionError("pathlib 仅允许导入 PurePath / PureWindowsPath")
+            for item in fromlist:
+                if item not in _ALLOWED_PATHLIB_NAMES:
+                    raise PermissionError(f"pathlib 禁止导入: {item}")
+            return safe_pathlib
+        if name == "_strptime" and strptime_mod is not None:
+            return strptime_mod
+        mod = preimported.get(name)
+        if mod is None:
+            raise PermissionError(f"Blocked module import: {name}")
+        return mod
+
+    return _safe_import
+
+
+def _build_safe_builtins(
+    preimported: dict[str, types.ModuleType],
+    safe_pathlib: types.ModuleType | None,
+    strptime_mod: types.ModuleType | None,
+) -> dict[str, Any]:
     safe: dict[str, Any] = {}
     for attr in dir(builtins):
         if attr in _FORBIDDEN_BUILTIN_NAMES:
             continue
         safe[attr] = getattr(builtins, attr)
-    safe["__import__"] = _safe_import
+    safe["__import__"] = _make_safe_import(preimported, safe_pathlib, strptime_mod)
     return safe
 
 
@@ -210,9 +242,11 @@ def make_audit_hook(
     allowed_code: types.CodeType,
     *,
     allow_traceback_inspection: Callable[[], bool] | None = None,
+    allowed_imports: frozenset[str] | None = None,
 ) -> Any:
     """Create a fail-closed runtime audit hook permitting only the single compiled script."""
     exec_consumed = False
+    permitted_imports = _ALLOWED_AUDIT_IMPORTS if allowed_imports is None else allowed_imports
 
     def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         nonlocal exec_consumed
@@ -222,7 +256,7 @@ def make_audit_hook(
                 return
             raise PermissionError("Blocked by codemode audit hook: exec")
         if event == "import":
-            if args and str(args[0]) in _ALLOWED_AUDIT_IMPORTS:
+            if args and str(args[0]) in permitted_imports:
                 return
             mod_name = str(args[0]) if args else "<unknown>"
             raise PermissionError(f"Blocked by codemode audit hook: import {mod_name}")
@@ -295,6 +329,16 @@ def _classify_exception(exc: BaseException) -> tuple[str, str]:
     return "runtime_error", f"{type(exc).__name__}: {exc}"
 
 
+def _format_exception_only(exc: BaseException) -> str:
+    exc_type = type(exc).__name__
+    if isinstance(exc, SyntaxError):
+        msg = exc.msg or ""
+        loc = f" (<codemode>, line {exc.lineno})" if exc.lineno is not None else ""
+        return f"{exc_type}: {msg}{loc}" if msg else f"{exc_type}{loc}"
+    msg = str(exc)
+    return f"{exc_type}: {msg}" if msg else exc_type
+
+
 def _format_user_traceback(exc: BaseException, script: str) -> tuple[int | None, str | None, str]:
     """Extract sanitized ``<codemode>``-only frames with source lines (never host paths)."""
     script_lines = script.splitlines()
@@ -309,27 +353,30 @@ def _format_user_traceback(exc: BaseException, script: str) -> tuple[int | None,
         lineno = exc.lineno
         code_line = _source_line(lineno)
         header = f"Line {lineno}: {code_line}\n" if (lineno and code_line) else ""
-        tail = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+        tail = _format_exception_only(exc)
         return lineno, code_line, (header + tail).strip()
 
-    frames = [
-        frame
-        for frame in traceback.extract_tb(exc.__traceback__)
-        if frame.filename == "<codemode>"
-    ]
+    frames: list[tuple[int | None, str]] = []
+    tb = exc.__traceback__
+    while tb is not None:
+        code = tb.tb_frame.f_code
+        if code.co_filename == "<codemode>":
+            frames.append((tb.tb_lineno, code.co_name))
+        tb = tb.tb_next
+
     formatted: list[str] = []
     last_lineno: int | None = None
     last_code_line: str | None = None
-    for frame in frames[-10:]:
-        last_lineno = frame.lineno
-        src = _source_line(frame.lineno)
+    for lineno, name in frames[-10:]:
+        last_lineno = lineno
+        src = _source_line(lineno)
         last_code_line = src
-        loc = f"Line {frame.lineno} in {frame.name}" if frame.lineno else f"in {frame.name}"
+        loc = f"Line {lineno} in {name}" if lineno else f"in {name}"
         if src:
             formatted.append(f"  {loc}: {src}")
         else:
             formatted.append(f"  {loc}")
-    exc_only = "".join(traceback.format_exception_only(type(exc), exc)).strip()
+    exc_only = _format_exception_only(exc)
     if formatted:
         tb_text = "Traceback (<codemode>):\n" + "\n".join(formatted) + "\n" + exc_only
     else:
@@ -443,6 +490,19 @@ def main() -> int:
         })
         return 1
 
+    raw_imported_modules = params.get("imported_modules") if isinstance(params, dict) else None
+    if raw_imported_modules is None:
+        requested_modules = _ALL_ALLOWED_MODULES
+    elif isinstance(raw_imported_modules, list) and all(isinstance(m, str) for m in raw_imported_modules):
+        requested_modules = frozenset(m for m in raw_imported_modules if m in _ALL_ALLOWED_MODULES)
+    else:
+        rpc.send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32602, "message": "Invalid parameter 'imported_modules'"},
+        })
+        return 1
+
     captured_stdout = _BoundedStringIO()
     captured_stderr = _BoundedStringIO()
     emitted: dict[str, Any] = {}
@@ -487,10 +547,12 @@ def main() -> int:
     sys.stdout = captured_stdout
     sys.stderr = captured_stderr
 
+    preimported, safe_pathlib, strptime_mod, allowed_audit_imports = _preimport_requested_modules(requested_modules)
+
     ws_sdk = _WORKSPACE_SDK_CLS(rpc.call, _emit)
     user_globals: dict[str, Any] = {
         "__name__": "__main__",
-        "__builtins__": _build_safe_builtins(),
+        "__builtins__": _build_safe_builtins(preimported, safe_pathlib, strptime_mod),
         "emit": _emit,
         "host_rpc": rpc.call,
         "ws": ws_sdk,
@@ -501,7 +563,13 @@ def main() -> int:
 
     # Arm the irremovable runtime audit hook and scrub sensitive bootstrap globals right before exec().
     allow_tb = False
-    sys.addaudithook(make_audit_hook(compiled, allow_traceback_inspection=lambda: allow_tb))
+    sys.addaudithook(
+        make_audit_hook(
+            compiled,
+            allow_traceback_inspection=lambda: allow_tb,
+            allowed_imports=allowed_audit_imports,
+        )
+    )
     _scrub_bootstrap_globals(globals())
 
     error_payload: dict[str, Any] | None = None
