@@ -3325,3 +3325,200 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     assert not out_write_bundled.exists()
     assert not in_write_abbrev.exists()
 
+
+# ---------------------------------------------------------------------------
+# Shared ParsedCommand single-pass regression tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("tool_name", "shell_arg", "command", "expected_calls"),
+    [
+        ("run_bash", None, "echo alpha\necho beta\necho gamma", 3),
+        ("run_bash", None, 'echo "C:\\\\repo\\\\a.py"\necho plain\necho "C:\\\\repo\\\\b.py"', 5),
+        ("run_powershell", None, 'Write-Output "one"\nWrite-Output "two"\nWrite-Output "three"', 3),
+        ("run_command", "git_bash", "echo one && echo two", 2),
+        ("run_command", "pwsh", "Write-Output one; Write-Output two", 2),
+        ("start_background_task", "git_bash", "echo bg1\necho bg2", 2),
+    ],
+)
+async def test_shell_pipeline_parses_each_segment_once_through_tool_guard(
+    tool_name: str,
+    shell_arg: str | None,
+    command: str,
+    expected_calls: int,
+    settings: Settings,
+    store: StateStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shlex
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import src.mcp_server.tools_shell as tools_shell_mod
+    from src.mcp_server.server import build_service
+    from src.security import command_classifier, command_guard, shell_tokens
+
+    service = build_service(settings, store)
+    monkeypatch.setattr(tools_shell_mod, "bash_executable", lambda: "/bin/bash")
+    monkeypatch.setattr(tools_shell_mod, "pwsh_executable", lambda: "/usr/bin/pwsh")
+    monkeypatch.setattr(
+        tools_shell_mod,
+        "run_process",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                exit_code=0, stdout="ok", stderr="", duration_ms=0.1, truncated=False, timed_out=False
+            )
+        ),
+    )
+    fake_task = SimpleNamespace(
+        id="task_1",
+        status="running",
+        process=SimpleNamespace(pid=12345),
+        summary=lambda: {"started_at": "2026-01-01T00:00:00Z"},
+    )
+    monkeypatch.setattr(service.deps.tasks, "start", AsyncMock(return_value=fake_task))
+
+    orig_shlex_split = shlex.split
+    orig_tokenize = shell_tokens.tokenize_segment
+    orig_check_command = command_guard.check_command
+    counts = {"shlex": 0, "tokenize": 0, "check_command": 0}
+
+    def counted_shlex(*args, **kwargs):
+        counts["shlex"] += 1
+        return orig_shlex_split(*args, **kwargs)
+
+    def counted_tokenize(*args, **kwargs):
+        counts["tokenize"] += 1
+        return orig_tokenize(*args, **kwargs)
+
+    def counted_check_command(*args, **kwargs):
+        counts["check_command"] += 1
+        return orig_check_command(*args, **kwargs)
+
+    monkeypatch.setattr(shlex, "split", counted_shlex)
+    monkeypatch.setattr(shell_tokens, "tokenize_segment", counted_tokenize)
+    monkeypatch.setattr(command_guard, "tokenize_segment", counted_tokenize)
+    monkeypatch.setattr(command_classifier, "tokenize_segment", counted_tokenize)
+    monkeypatch.setattr(command_classifier, "check_command", counted_check_command)
+    monkeypatch.setattr(tools_shell_mod, "check_command", counted_check_command)
+
+    args: dict[str, object] = {"command": command}
+    if shell_arg is not None:
+        args["shell"] = shell_arg
+    result = await service.server.call_tool(tool_name, args)
+    assert result.is_error is False, result
+    assert counts["tokenize"] == expected_calls, counts
+    assert counts["shlex"] == expected_calls, counts
+    assert counts["check_command"] == 1, counts
+
+
+async def test_decision_review_assert_current_reuses_parsed_command_without_reparsing(
+    settings: Settings,
+    store: StateStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shlex
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import src.mcp_server.tools_shell as tools_shell_mod
+    from src.mcp_server.server import build_service
+    from src.security import command_classifier, command_guard, shell_tokens
+    from src.security.gate import ToolGuard
+
+    store.set(gemini_decision_enabled=True)
+    service = build_service(settings, store)
+    reviewer = AsyncMock(return_value={"decision": "allow", "confidence": 0.95, "reason": "policy_unchanged"})
+    service.deps.guard = ToolGuard(
+        service.deps.settings,
+        service.deps.state,
+        audit=service.deps.audit,
+        approvals=service.deps.approvals,
+        reviewer=reviewer,
+    )
+    monkeypatch.setattr(tools_shell_mod, "bash_executable", lambda: "/bin/bash")
+    monkeypatch.setattr(
+        tools_shell_mod,
+        "run_process",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                exit_code=0, stdout="ok", stderr="", duration_ms=0.1, truncated=False, timed_out=False
+            )
+        ),
+    )
+
+    orig_shlex_split = shlex.split
+    orig_tokenize = shell_tokens.tokenize_segment
+    counts = {"shlex": 0, "tokenize": 0}
+
+    def counted_shlex(*args, **kwargs):
+        counts["shlex"] += 1
+        return orig_shlex_split(*args, **kwargs)
+
+    def counted_tokenize(*args, **kwargs):
+        counts["tokenize"] += 1
+        return orig_tokenize(*args, **kwargs)
+
+    monkeypatch.setattr(shlex, "split", counted_shlex)
+    monkeypatch.setattr(shell_tokens, "tokenize_segment", counted_tokenize)
+    monkeypatch.setattr(command_guard, "tokenize_segment", counted_tokenize)
+    monkeypatch.setattr(command_classifier, "tokenize_segment", counted_tokenize)
+
+    command = "pytest tests/a.py\npytest tests/b.py\npytest tests/c.py"
+    result = await service.server.call_tool("run_bash", {"command": command})
+    assert result.is_error is False, result
+    reviewer.assert_awaited_once()
+    assert counts["tokenize"] == 3, counts
+    assert counts["shlex"] == 3, counts
+
+
+async def test_direct_run_shell_and_start_background_task_still_block_destructive_commands(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.common import ToolDeps
+    from src.mcp_server.tools_shell import run_shell, start_background_task
+
+    deps = ToolDeps.build(settings, store)
+    with pytest.raises(SecurityError):
+        await run_shell(deps, "git_bash", "rm -rf /")
+    with pytest.raises(SecurityError):
+        await start_background_task(deps, "rm -rf /", shell="git_bash")
+
+
+def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_reparsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shlex
+
+    from src.security.shell_tokens import parse_command
+
+    secret = "synthetic-secret-token-xyz"
+    commands = [
+        f'pip install --api-key "{secret} with spaces" httpx',
+        f"curl -H 'Authorization: Bearer {secret}' https://api.example.com/v1",
+        f'rm --token "{secret} with spaces" dist',
+        f"git push https://user:{secret}@files.example.invalid/repo.git",
+    ]
+    orig_shlex = shlex.split
+    for cmd in commands:
+        parsed = parse_command(cmd, is_pwsh=False)
+        # Prime the token cache once
+        for idx in range(len(parsed.segments)):
+            parsed.tokenize_segment_at(idx, posix=True)
+
+        extra_calls = 0
+
+        def fail_if_called(*args, **kwargs):
+            nonlocal extra_calls
+            extra_calls += 1
+            return orig_shlex(*args, **kwargs)
+
+        monkeypatch.setattr(shlex, "split", fail_if_called)
+        summary = summarize_action("run_bash", {"command": cmd}, parsed=parsed)
+        monkeypatch.setattr(shlex, "split", orig_shlex)
+
+        assert secret not in summary.summary, (cmd, summary)
+        assert "with spaces" not in summary.summary, (cmd, summary)
+        assert extra_calls == 0, (cmd, extra_calls)
+
+

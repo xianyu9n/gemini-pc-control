@@ -23,7 +23,15 @@ from urllib.parse import urlsplit
 
 from .command_guard import check_command
 from .sandbox import Sandbox, SecurityError, translate_msys_path
-from .shell_tokens import strip_exe_name, tokenize_segment, unwrap_command_tokens
+from .shell_tokens import (
+    ParsedCommand,
+    UnwrapResult,
+    parse_command,
+    split_command_segments,
+    strip_exe_name,
+    tokenize_segment,
+    unwrap_command_tokens,
+)
 
 CommandRisk = Literal["read_only", "high_risk", "critical"]
 
@@ -530,120 +538,10 @@ def _split_critical_segments(command: str, *, is_pwsh: bool) -> list[str] | None
     """Split a command into segments for critical checks while respecting quotes and here-strings.
 
     Returns ``None`` on unbalanced quotes or unclosed here-strings so callers can
-    fail closed to the raw regex splitter.
+    fail closed.
     """
-    segments: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    here_quote: str | None = None
-    i = 0
-    n = len(command)
-
-    while i < n:
-        ch = command[i]
-        if here_quote is not None:
-            # PowerShell here-string ends with quote + @ at the start of a line.
-            if ch in ("\r", "\n"):
-                buf.append(ch)
-                i += 1
-                while i < n and command[i] in ("\r", "\n"):
-                    buf.append(command[i])
-                    i += 1
-                if i + 1 < n and command[i] == here_quote and command[i + 1] == "@":
-                    buf.append(here_quote)
-                    buf.append("@")
-                    i += 2
-                    here_quote = None
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-
-        if not in_single and not in_double:
-            # Detect PowerShell here-string start: @' or @" followed by newline
-            if is_pwsh and ch == "@" and i + 2 < n and command[i + 1] in ("'", '"'):
-                j = i + 2
-                while j < n and command[j] in (" ", "\t"):
-                    j += 1
-                if j < n and command[j] in ("\r", "\n"):
-                    here_quote = command[i + 1]
-                    buf.append(command[i : j + 1])
-                    i = j + 1
-                    continue
-            if ch == "'":
-                in_single = True
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == '"':
-                in_double = True
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == "\\" and not is_pwsh and i + 1 < n:
-                buf.append(ch)
-                buf.append(command[i + 1])
-                i += 2
-                continue
-            if ch == "&":
-                prev_ch = command[i - 1] if i > 0 else ""
-                next_ch = command[i + 1] if i + 1 < n else ""
-                if prev_ch in (">", "<") or (not is_pwsh and next_ch == ">"):
-                    buf.append(ch)
-                    i += 1
-                    continue
-            if ch == "|" and not is_pwsh and i > 0 and command[i - 1] == ">":
-                buf.append(ch)
-                i += 1
-                continue
-            if ch == "{" and i + 1 < n and command[i + 1] == "}":
-                buf.append("{}")
-                i += 2
-                continue
-            if ch in (";", "&", "|", "\r", "\n", "(", ")", "{", "}"):
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
-                i += 1
-                continue
-            buf.append(ch)
-            i += 1
-            continue
-
-        if in_single:
-            if is_pwsh and ch == "'" and i + 1 < n and command[i + 1] == "'":
-                buf.append("''")
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            buf.append(ch)
-            i += 1
-            continue
-
-        # in_double
-        if not is_pwsh and ch == "\\" and i + 1 < n:
-            buf.append(ch)
-            buf.append(command[i + 1])
-            i += 2
-            continue
-        if is_pwsh and ch == '"' and i + 1 < n and command[i + 1] == '"':
-            buf.append('""')
-            i += 2
-            continue
-        if ch == '"':
-            in_double = False
-        buf.append(ch)
-        i += 1
-
-    if in_single or in_double or here_quote is not None:
-        return None
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
-    return segments
+    split_res = split_command_segments(command, is_pwsh=is_pwsh)
+    return split_res[0] if split_res is not None else None
 
 
 def _is_loopback_http_url(raw: str) -> bool:
@@ -1246,6 +1144,7 @@ def _is_critical_segment(
     cwd: Path | None = None,
     _depth: int = 0,
     raw_tokens: Sequence[str] | None = None,
+    unwrapped: UnwrapResult | None = None,
 ) -> str | None:
     if not tokens:
         return None
@@ -1263,7 +1162,8 @@ def _is_critical_segment(
             raw_tokens=raw_tokens[2:] if raw_tokens is not None else None,
         )
 
-    unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh, raw_tokens=raw_tokens)
+    if unwrapped is None:
+        unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh, raw_tokens=raw_tokens)
     if unwrapped.ambiguous:
         return f"命令包装器参数无法安全解析 ({unwrapped.reason})，需要 PIN 确认"
     for wrapper in unwrapped.saw_wrappers:
@@ -1465,23 +1365,49 @@ def classify_command(
     sandbox: Sandbox,
     *,
     cwd: Path | None = None,
+    parsed: ParsedCommand | None = None,
 ) -> tuple[CommandRisk, str]:
     """Return (risk, reason) for a shell command after check_command()."""
-    check_command(command, shell=shell)
-    text = command.strip()
+    text = (command or "").strip()
+    if not text:
+        raise SecurityError("命令不能为空")
     is_pwsh = shell == "pwsh"
+    if parsed is not None and parsed.text == text and parsed.is_pwsh == is_pwsh:
+        ctx = parsed
+    else:
+        ctx = parse_command(text, is_pwsh=is_pwsh)
+
+    check_command(text, shell=shell, parsed=ctx)
 
     # 1. Strict read-only check
     if not _has_unsafe_syntax(text, shell):
         segments = _split_pipeline_segments(text, is_pwsh=is_pwsh)
         if segments:
+            reuse_parsed = (
+                not ctx.unbalanced
+                and len(segments) == len(ctx.segments)
+                and all(a == b for a, b in zip(segments, ctx.segments, strict=True))
+            )
             all_readonly = True
-            for seg in segments:
-                try:
-                    tokens = shlex.split(seg, posix=(not is_pwsh))
-                except ValueError:
-                    all_readonly = False
-                    break
+            for idx, seg in enumerate(segments):
+                if reuse_parsed and not is_pwsh:
+                    tok_res = ctx.tokenize_segment_at(idx, posix=True)
+                    if tok_res.malformed:
+                        all_readonly = False
+                        break
+                    tokens = tok_res.tokens
+                elif reuse_parsed and is_pwsh and '""' not in seg and "''" not in seg:
+                    tok_res = ctx.tokenize_segment_at(idx, posix=False)
+                    if tok_res.malformed:
+                        all_readonly = False
+                        break
+                    tokens = list(tok_res.raw_tokens)
+                else:
+                    try:
+                        tokens = shlex.split(seg, posix=(not is_pwsh))
+                    except ValueError:
+                        all_readonly = False
+                        break
                 if not _is_segment_readonly(tokens, shell, sandbox, cwd=cwd):
                     all_readonly = False
                     break
@@ -1489,18 +1415,19 @@ def classify_command(
                 return "read_only", "无副作用只读命令自动放行"
 
     # 2. Critical (PIN-protected) check across ALL unquoted separators (;, \n, \r, &, |, (), {})
-    marker_scan_text = _strip_single_quoted_literals(text, shell=shell)
-    lowered = (marker_scan_text if marker_scan_text is not None else text).lower()
-    if any(marker in lowered for marker in _CRITICAL_MARKERS):
-        return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
+    raw_lowered = text.lower()
+    if any(marker in raw_lowered for marker in _CRITICAL_MARKERS):
+        marker_scan_text = _strip_single_quoted_literals(text, shell=shell)
+        lowered = (marker_scan_text if marker_scan_text is not None else text).lower()
+        if any(marker in lowered for marker in _CRITICAL_MARKERS):
+            return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
 
-    crit_segments = _split_critical_segments(text, is_pwsh=is_pwsh)
-    if crit_segments is None:
+    if ctx.unbalanced:
         # Unbalanced quotes or unclosed here-string: fail closed to critical
         return "critical", "命令存在未闭合引号或转义，需要 PIN 确认"
 
-    for seg in crit_segments:
-        tok_res = tokenize_segment(seg, posix=(not is_pwsh))
+    for idx, seg in enumerate(ctx.segments):
+        tok_res = ctx.tokenize_segment_at(idx, posix=(not is_pwsh))
         if tok_res.malformed:
             return "critical", f"命令引号或转义格式异常 ({tok_res.reason})，需要 PIN 确认"
         reason = _is_critical_segment(
@@ -1509,11 +1436,12 @@ def classify_command(
             sandbox=sandbox,
             cwd=cwd,
             raw_tokens=tok_res.raw_tokens,
+            unwrapped=ctx.unwrap_segment_at(idx, posix=(not is_pwsh), is_pwsh=is_pwsh),
         )
         if reason is not None:
             return "critical", reason
         if not is_pwsh and "\\" in seg:
-            win_res = tokenize_segment(seg, posix=False)
+            win_res = ctx.tokenize_segment_at(idx, posix=False)
             if not win_res.malformed:
                 win_reason = _is_critical_segment(
                     win_res.tokens,
@@ -1521,6 +1449,7 @@ def classify_command(
                     sandbox=sandbox,
                     cwd=cwd,
                     raw_tokens=win_res.raw_tokens,
+                    unwrapped=ctx.unwrap_segment_at(idx, posix=False, is_pwsh=False),
                 )
                 if win_reason is not None:
                     return "critical", win_reason

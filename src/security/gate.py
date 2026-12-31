@@ -26,6 +26,7 @@ from .approval import ApprovalQueue, redact_arguments
 from .audit import AuditLog, async_build_io_metrics, build_io_metrics
 from .decision import Reviewer, ReviewRequest, local_mock, review
 from .sandbox import SecurityError
+from .shell_tokens import ParsedCommand
 
 logger = logging.getLogger("src.security.gate")
 
@@ -59,13 +60,14 @@ class ToolGuard:
         action: Callable[[], Awaitable[Any]],
         *,
         dynamic_risk_fn: DynamicRiskFn | None = None,
+        parsed_command: ParsedCommand | None = None,
     ) -> Any:
         started = time.perf_counter()
         arguments = dict(arguments)
         client_id, subject = _current_client()
         snapshot = self.state.snapshot()
         workspaces: Sequence[str] = snapshot.get("workspaces") or ()
-        summary = summarize_action(tool, arguments, workspaces=workspaces)
+        summary = summarize_action(tool, arguments, workspaces=workspaces, parsed=parsed_command)
 
         if snapshot["emergency_stop"]:
             await self._audit_failure(
