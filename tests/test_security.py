@@ -3681,3 +3681,274 @@ async def test_shell_tools_block_uniq_critical_output_write(
     assert not canary.exists()
 
 
+def test_payload_needs_offload_cumulative_budget_mcp_blocks_and_cycles() -> None:
+    from src.security.audit import _payload_needs_offload
+
+    class _TextBlock:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    # Small flat payloads stay on the synchronous fast path
+    assert _payload_needs_offload({"path": "/ws/a.txt", "offset": 0, "limit": 200}) is False
+    assert _payload_needs_offload(["a", "b", "c"]) is False
+    assert _payload_needs_offload([_TextBlock("ok"), _TextBlock("short")]) is False
+
+    # 2-level nested ASCII (32x32x512) and CJK (16x16x1000, 32x32x512) payloads must offload
+    nested_ascii_32x32 = {f"g{i}": {f"k{j}": "a" * 512 for j in range(32)} for i in range(32)}
+    nested_cjk_16x16 = {f"g{i}": {f"k{j}": "中" * 1000 for j in range(16)} for i in range(16)}
+    nested_cjk_32x32 = {f"g{i}": {f"k{j}": "中" * 512 for j in range(32)} for i in range(32)}
+    assert _payload_needs_offload(nested_ascii_32x32) is True
+    assert _payload_needs_offload(nested_cjk_16x16) is True
+    assert _payload_needs_offload(nested_cjk_32x32) is True
+
+    # Cumulative characters across child containers (each child < 16384 and total nodes < 32)
+    cumulative_chars_nested = {f"g{i}": {"body": "x" * 5000} for i in range(4)}
+    assert _payload_needs_offload(cumulative_chars_nested) is True
+
+    # Cumulative inspected nodes across child containers (> 32 nodes even with tiny strings)
+    cumulative_nodes_nested = {f"g{i}": {f"k{j}": "v" for j in range(10)} for i in range(4)}
+    assert _payload_needs_offload(cumulative_nodes_nested) is True
+
+    # MCP text block lists accumulate .text lengths into the shared budget
+    mcp_blocks_32x16k = [_TextBlock("中" * 16384) for _ in range(32)]
+    mcp_blocks_cumulative = [_TextBlock("中" * 5000) for _ in range(4)]
+    assert _payload_needs_offload(mcp_blocks_32x16k) is True
+    assert _payload_needs_offload(mcp_blocks_cumulative) is True
+
+    # Depth 2 with non-empty children offloads; depth 2 with empty children stays sync
+    assert _payload_needs_offload({"a": {"b": {"c": 1}}}) is True
+    assert _payload_needs_offload({"a": {"b": {}}}) is False
+    assert _payload_needs_offload([[[1]]]) is True
+    assert _payload_needs_offload([[[]]]) is False
+
+    # Cyclic containers never trigger RecursionError
+    cyclic_dict: dict[str, object] = {"name": "root"}
+    cyclic_dict["self"] = cyclic_dict
+    assert _payload_needs_offload(cyclic_dict) is False
+
+    cyclic_list: list[object] = ["item"]
+    cyclic_list.append(cyclic_list)
+    assert _payload_needs_offload(cyclic_list) is False
+
+
+def test_weighted_text_tokens_exact_parity_with_reference() -> None:
+    import math
+    import re
+
+    from src.security.audit import _weighted_text_tokens, estimate_tokens, measure_payload
+
+    ref_cjk_re = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
+    ref_punct_re = re.compile(r'[\{\}\[\]":,]')
+
+    def _ref_estimate(text: str) -> int:
+        if not text:
+            return 0
+        cjk = len(ref_cjk_re.findall(text))
+        punct = len(ref_punct_re.findall(text))
+        other = len(text) - cjk - punct
+        return max(1, int(math.ceil(cjk * 0.72 + punct * 0.35 + other * 0.25)))
+
+    def _ref_measure(payload: object) -> tuple[int, int, int]:
+        if isinstance(payload, str):
+            if not payload:
+                return 0, 0, 0
+            return len(payload.encode("utf-8")), len(payload), _ref_estimate(payload)
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+        return len(raw.encode("utf-8")), len(raw), _ref_estimate(raw)
+
+    pure_cjk_64800 = "审计日志性能测试数据" * 6480
+    ascii_long_clean = ('{"key":"value_12345","items":[1,2,3,4,5]}' * 30)  # > 256 chars, printable
+    ascii_long_ctrl = ('{"key":"val\x00\x01\x07\x0b\x0e\x1f\\"\n\r\t\b\f"}' * 20)
+    mixed_cjk_ctrl = ('{"标题":"中文\x00\x01\x1f\\"\n\t内容"}' * 20)
+    short_ctrl = 'a"b\\c\n\x01\x1f'
+
+    for s in (pure_cjk_64800, ascii_long_clean, ascii_long_ctrl, mixed_cjk_ctrl, short_ctrl):
+        assert estimate_tokens(s) == _ref_estimate(s)
+        assert measure_payload({"v": s}) == _ref_measure({"v": s})
+
+    weighted, extra = _weighted_text_tokens(pure_cjk_64800)
+    assert extra == 0
+    assert math.isclose(weighted, 64800 * 0.72, rel_tol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("a" * 256 + "中" * 20_000, 60_270),
+        ("\n" * 20_000, 40_014),
+        ("\"" * 20_000, 40_014),
+        ("\x01" * 20_000, 120_014),
+    ],
+    ids=["ascii-then-cjk", "newlines", "quotes", "controls"],
+)
+def test_cancel_estimates_account_for_mixed_text_and_json_escapes(content: str, expected: int) -> None:
+    from src.security.audit import build_bounded_io_metrics, build_io_metrics
+
+    args = {"content": content}
+    actual = build_io_metrics(args, "cancelled")
+    estimate = build_bounded_io_metrics(args, "cancelled")
+    assert actual["request_bytes"] == expected
+    assert estimate["request_bytes"] == expected
+    assert estimate["request_chars"] == actual["request_chars"]
+    assert estimate["est_request_tokens"] == actual["est_request_tokens"]
+    assert estimate["io_estimated"] is True and "io_estimated" not in actual
+    escaped = {'key"\n': ["\t" * 20_000]}
+    raw = "\n" * 20_000
+    nested = build_bounded_io_metrics(escaped, raw)
+    assert nested["request_bytes"] == build_io_metrics(escaped, raw)["request_bytes"]
+    assert nested["response_bytes"] == nested["response_chars"] == len(raw)
+
+
+def test_cancel_estimate_limits_inspected_characters_and_nodes() -> None:
+    from src.security.audit import build_bounded_io_metrics
+
+    class MeasuredString(str):
+        inspected = 0
+
+        def __getitem__(self, index):
+            piece = super().__getitem__(index)
+            type(self).inspected += len(piece)
+            return piece
+
+        def encode(self, *args, **kwargs):
+            raise AssertionError("full string encoded on cancellation")
+
+    value = MeasuredString("中" * 3_000_000)
+    result = build_bounded_io_metrics({"content": value}, "cancelled")
+    assert result["request_bytes"] == 9_000_014
+    assert 0 < MeasuredString.inspected <= 1024
+    MeasuredString.inspected = 0
+    result = build_bounded_io_metrics({"content": [value] * 10_000}, "cancelled")
+    assert result["request_bytes"] > 80_000_000_000
+    assert 0 < MeasuredString.inspected <= 32 * 1024
+
+
+def test_cancel_preview_does_not_walk_every_nested_argument(settings, store, tmp_path) -> None:
+    import time
+
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog
+    from src.security.gate import ToolGuard
+
+    class WideList(list):
+        inspected = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.inspected += 1
+                yield item
+
+    values = WideList(["item"] * 10_000)
+    audit = AuditLog(tmp_path / "cancel-preview.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+    try:
+        guard._audit_failure_sync(
+            "write_file", {"items": values, "token": "example-value"}, "cancelled", None, None, time.perf_counter(),
+        )
+        entry = audit.tail(1)[0]
+        assert entry["detail"]["io_estimated"] is True
+        assert values.inspected <= 32
+        assert "example-value" not in str(entry["arguments"])
+    finally:
+        audit.close()
+
+
+async def test_cancel_audit_uses_bounded_sync_fallback_for_oversized_arguments(
+    settings: Settings,
+    store: StateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import src.security.gate as gate_mod
+    from src.security.approval import ApprovalQueue
+    from src.security.audit import AuditLog
+    from src.security.gate import ToolGuard
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    audit = AuditLog(tmp_path / "audit_cancel_bounded.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals)
+
+    exact_calls: list[int] = []
+    bounded_calls: list[int] = []
+    orig_exact = gate_mod.build_io_metrics
+    orig_bounded = gate_mod.build_bounded_io_metrics
+
+    def _spy_exact(arguments: object, response: object) -> dict[str, int]:
+        exact_calls.append(1)
+        return orig_exact(arguments, response)  # type: ignore[arg-type]
+
+    def _spy_bounded(arguments: object, response: object) -> dict[str, int]:
+        bounded_calls.append(1)
+        return orig_bounded(arguments, response)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gate_mod, "build_io_metrics", _spy_exact)
+    monkeypatch.setattr(gate_mod, "build_bounded_io_metrics", _spy_bounded)
+
+    try:
+        # 1. Oversized (~9.2 MB UTF-8 CJK) cancelled arguments must use bounded O(1) fallback
+        started_big = asyncio.Event()
+
+        async def _slow_write() -> dict[str, object]:
+            started_big.set()
+            await asyncio.sleep(10)
+            return {"ok": True}
+
+        big_args = {"path": str(ws / "big.txt"), "content": "中" * 3_066_666}
+        big_task = asyncio.create_task(guard.run("write_file", big_args, "reversible_write", _slow_write))
+        await started_big.wait()
+        big_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await big_task
+
+        assert len(bounded_calls) == 1
+        assert len(exact_calls) == 0
+        entry_big = audit.tail(1)[-1]
+        assert entry_big["ok"] is False
+        assert entry_big["error"] == "cancelled"
+        assert entry_big["detail"]["request_bytes"] > 8_000_000
+        assert entry_big["detail"]["request_chars"] > 3_000_000
+        assert entry_big["detail"]["est_request_tokens"] > 0
+        assert entry_big["detail"]["io_estimated"] is True
+        stats = audit.token_stats()
+        assert stats["recent"][-1]["io_estimated"] is True
+        for scope in ("ring", "session"):
+            for row in (stats[scope]["totals"], stats[scope]["by_tool"][0], stats[scope]["comparison"]["regular"]):
+                assert row["estimated_calls"] == 1 and row["request_bytes"] == 0
+                assert row["estimated_request_bytes"] == entry_big["detail"]["request_bytes"]
+
+        # 2. Small cancelled arguments still use exact synchronous build_io_metrics
+        started_small = asyncio.Event()
+
+        async def _slow_read() -> dict[str, object]:
+            started_small.set()
+            await asyncio.sleep(10)
+            return {"ok": True}
+
+        small_args = {"path": str(ws / "small.txt")}
+        small_task = asyncio.create_task(guard.run("read_file", small_args, "read_only", _slow_read))
+        await started_small.wait()
+        small_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await small_task
+
+        assert len(exact_calls) == 1
+        assert len(bounded_calls) == 1
+        entry_small = audit.tail(1)[-1]
+        assert entry_small["ok"] is False
+        assert entry_small["error"] == "cancelled"
+        assert entry_small["detail"]["request_bytes"] > 0
+        assert not entry_small["detail"].get("io_estimated")
+        stats = audit.token_stats()
+        for scope in ("ring", "session"):
+            totals = stats[scope]["totals"]
+            assert totals["calls"] == 2 and totals["estimated_calls"] == 1
+            assert totals["request_bytes"] == entry_small["detail"]["request_bytes"]
+            assert totals["estimated_request_bytes"] == entry_big["detail"]["request_bytes"]
+    finally:
+        audit.close()
+
+

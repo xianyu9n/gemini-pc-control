@@ -1173,6 +1173,13 @@ td.right { text-align:right; }
     return (b / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
+  function formatIOBytes(row, field) {
+    var measured = field ? (row[field] || 0) : (row.request_bytes || 0) + (row.response_bytes || 0);
+    var estimated = field ? (row['estimated_' + field] || 0)
+      : (row.estimated_request_bytes || 0) + (row.estimated_response_bytes || 0);
+    return (estimated || row.io_estimated ? '约 ' : '') + formatBytes(measured + estimated);
+  }
+
   function setTokenScope(scope) {
     tokenStatsScope = scope === 'ring' ? 'ring' : 'session';
     el('btn-tok-session').className = tokenStatsScope === 'session' ? 'active' : '';
@@ -1222,15 +1229,13 @@ td.right { text-align:right; }
     var reqTok = totals.est_request_tokens || 0;
     var resTok = totals.est_response_tokens || 0;
     var totTok = totals.est_total_tokens || 0;
-    var reqB = totals.request_bytes || 0;
-    var resB = totals.response_bytes || 0;
 
     text('tok-total', '~' + formatInt(totTok));
     text('tok-split', '入参 ~' + formatInt(reqTok) + ' · 出参 ~' + formatInt(resTok));
     text('tok-calls', formatInt(totals.calls || 0));
     text('tok-ok-err', '成功 ' + formatInt(totals.ok_calls || 0) + ' · 失败 ' + formatInt(totals.error_calls || 0));
-    text('tok-bytes', formatBytes(reqB + resB));
-    text('tok-bytes-split', '入参 ' + formatBytes(reqB) + ' · 出参 ' + formatBytes(resB));
+    text('tok-bytes', formatIOBytes(totals));
+    text('tok-bytes-split', '入参 ' + formatIOBytes(totals, 'request_bytes') + ' · 出参 ' + formatIOBytes(totals, 'response_bytes'));
 
     var cmCalls = cm.calls || 0;
     var regCalls = reg.calls || 0;
@@ -1284,7 +1289,7 @@ td.right { text-align:right; }
             formatLocalTime(pt.ts) + ' · ' + pt.tool +
             '\n估算 Token: ~' + formatInt(pt.est_total_tokens || 0) +
             ' (入参 ~' + formatInt(pt.est_request_tokens || 0) + ' / 出参 ~' + formatInt(pt.est_response_tokens || 0) + ')' +
-            '\nI/O 体积: ' + formatBytes((pt.request_bytes || 0) + (pt.response_bytes || 0)) +
+            '\nI/O 体积: ' + formatIOBytes(pt) +
             (pt.duration_ms != null ? (' · ' + pt.duration_ms + 'ms') : '');
           setPropIfChanged(bar, 'title', barTitle);
         }
@@ -1311,7 +1316,7 @@ td.right { text-align:right; }
           '~' + formatInt(row.est_response_tokens),
           '~' + formatInt(row.est_total_tokens),
           '~' + row.avg_tokens_per_call,
-          formatBytes((row.request_bytes || 0) + (row.response_bytes || 0))
+          formatIOBytes(row)
         ];
         var tr = tokenToolRows[key];
         if (!tr) {

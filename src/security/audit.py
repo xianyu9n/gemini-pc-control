@@ -42,8 +42,12 @@ _WriteItem = bytes | _FlushRequest | object
 ESTIMATOR_VERSION = "cjk_json_heuristic_v1"
 CODEMODE_TOOLS = frozenset({"run_workspace_script", "run_readonly_workspace_script"})
 
-_CJK_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]")
-_CTRL_RE = re.compile(r"[\x00-\x07\x0b\x0e-\x1f]")
+_CJK_RUN_RE = re.compile(r"[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+")
+_CTRL_CHARS = "".join(chr(c) for c in range(32) if c not in (8, 9, 10, 12, 13))
+_PUNCT_TRANS = str.maketrans("", "", '{}[]":,')
+_ESC_TRANS = str.maketrans("", "", '"\\\n\r\t\b\f')
+_CTRL_TRANS = str.maketrans("", "", _CTRL_CHARS)
+_ASCII_TRANS_MIN_LEN = 256
 _TOKEN_SAMPLE_THRESHOLD = 65536
 _TOKEN_SAMPLE_STRATA = 32
 _TOKEN_SAMPLE_SLICE_LEN = 512
@@ -51,23 +55,37 @@ _UTF8_CHUNK_CHARS = 65536
 _MAX_MEASURE_DEPTH = 64
 _ASYNC_OFFLOAD_STR_THRESHOLD = 16384
 _ASYNC_OFFLOAD_CONTAINER_THRESHOLD = 32
+_BOUNDED_SAMPLE_CHARS = 256
 
 
-def _count_json_punct(text: str) -> int:
+def _count_cjk_chars(text: str) -> int:
+    return len(text) - len(_CJK_RUN_RE.sub("", text))
+
+
+def _count_json_punct(text: str, *, is_ascii: bool = False, quote_count: int | None = None) -> int:
+    if is_ascii and len(text) >= _ASCII_TRANS_MIN_LEN:
+        return len(text) - len(text.translate(_PUNCT_TRANS))
+    quotes = text.count('"') if quote_count is None else quote_count
     return (
         text.count("{")
         + text.count("}")
         + text.count("[")
         + text.count("]")
-        + text.count('"')
+        + quotes
         + text.count(":")
         + text.count(",")
     )
 
 
-def _count_json_escapes(text: str) -> int:
+def _count_json_escapes(text: str, *, is_ascii: bool = False, quote_count: int | None = None) -> int:
+    if is_ascii and len(text) >= _ASCII_TRANS_MIN_LEN:
+        extra = len(text) - len(text.translate(_ESC_TRANS))
+        if not text.isprintable():
+            extra += 5 * (len(text) - len(text.translate(_CTRL_TRANS)))
+        return extra
+    quotes = text.count('"') if quote_count is None else quote_count
     extra = (
-        text.count('"')
+        quotes
         + text.count("\\")
         + text.count("\n")
         + text.count("\r")
@@ -75,8 +93,8 @@ def _count_json_escapes(text: str) -> int:
         + text.count("\b")
         + text.count("\f")
     )
-    if _CTRL_RE.search(text):
-        extra += 5 * len(_CTRL_RE.findall(text))
+    if not text.isprintable():
+        extra += 5 * sum(text.count(ch) for ch in _CTRL_CHARS)
     return extra
 
 
@@ -99,9 +117,14 @@ def _weighted_text_tokens(text: str, *, include_json_escapes: bool = False) -> t
         return 0.0, 0
     is_ascii = text.isascii()
     if n <= _TOKEN_SAMPLE_THRESHOLD:
-        cjk_chars = 0 if is_ascii else len(_CJK_RE.findall(text))
-        punct_chars = _count_json_punct(text)
-        extra_esc = _count_json_escapes(text) if include_json_escapes else 0
+        cjk_chars = 0 if is_ascii else _count_cjk_chars(text)
+        if include_json_escapes:
+            quote_count = None if (is_ascii and n >= _ASCII_TRANS_MIN_LEN) else text.count('"')
+            punct_chars = _count_json_punct(text, is_ascii=is_ascii, quote_count=quote_count)
+            extra_esc = _count_json_escapes(text, is_ascii=is_ascii, quote_count=quote_count)
+        else:
+            punct_chars = _count_json_punct(text, is_ascii=is_ascii)
+            extra_esc = 0
         other_chars = n - cjk_chars - punct_chars + extra_esc
         return cjk_chars * 0.72 + punct_chars * 0.35 + other_chars * 0.25, extra_esc
 
@@ -116,11 +139,15 @@ def _weighted_text_tokens(text: str, *, include_json_escapes: bool = False) -> t
     for i in range(strata):
         start = i * step
         chunk = text[start : start + slice_len]
-        if not is_ascii and not chunk.isascii():
-            sample_cjk += len(_CJK_RE.findall(chunk))
-        sample_punct += _count_json_punct(chunk)
+        chunk_ascii = is_ascii or chunk.isascii()
+        if not chunk_ascii:
+            sample_cjk += _count_cjk_chars(chunk)
         if include_json_escapes:
-            sample_esc += _count_json_escapes(chunk)
+            quote_count = None if chunk_ascii else chunk.count('"')
+            sample_punct += _count_json_punct(chunk, is_ascii=chunk_ascii, quote_count=quote_count)
+            sample_esc += _count_json_escapes(chunk, is_ascii=chunk_ascii, quote_count=quote_count)
+        else:
+            sample_punct += _count_json_punct(chunk, is_ascii=chunk_ascii)
 
     scale = n / sampled_len
     sample_other = sampled_len - sample_cjk - sample_punct + sample_esc
@@ -275,53 +302,241 @@ def measure_payload(payload: Any) -> tuple[int, int, int]:
 
 
 def _payload_needs_offload(payload: Any, depth: int = 0) -> bool:
-    """Fast O(1) shallow heuristic to decide if measuring payload should offload to a worker thread."""
-    if payload is None or isinstance(payload, (bool, int, float)):
+    """Fast O(1) budgeted heuristic to decide if measuring payload should offload to a worker thread."""
+    if payload is None or isinstance(payload, (bool, int, float, bytes, bytearray)):
         return False
     if isinstance(payload, str):
         return len(payload) > _ASYNC_OFFLOAD_STR_THRESHOLD
+    if not isinstance(payload, (Mapping, list, tuple)):
+        raw_text = getattr(payload, "text", None)
+        return isinstance(raw_text, str) and len(raw_text) > _ASYNC_OFFLOAD_STR_THRESHOLD
+
+    chars = 0
+    nodes = 0
+    visited: set[int] = set()
+
+    def _walk(obj: Any, cur_depth: int) -> bool:
+        nonlocal chars, nodes
+        if obj is None or isinstance(obj, (bool, int, float, bytes, bytearray)):
+            return False
+        if isinstance(obj, str):
+            chars += len(obj)
+            return chars > _ASYNC_OFFLOAD_STR_THRESHOLD
+        if isinstance(obj, Mapping):
+            n_items = len(obj)
+            if n_items > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                return True
+            if cur_depth >= 2:
+                return n_items > 0
+            obj_id = id(obj)
+            if obj_id in visited:
+                return False
+            visited.add(obj_id)
+            try:
+                for k, v in obj.items():
+                    nodes += 1
+                    if nodes > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                        return True
+                    if isinstance(k, str):
+                        chars += len(k)
+                        if chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                            return True
+                    if isinstance(v, str):
+                        chars += len(v)
+                        if chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                            return True
+                    elif _walk(v, cur_depth + 1):
+                        return True
+                return False
+            finally:
+                visited.discard(obj_id)
+        if isinstance(obj, (list, tuple)):
+            n_items = len(obj)
+            if n_items > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                return True
+            if cur_depth >= 2:
+                return n_items > 0
+            obj_id = id(obj)
+            if obj_id in visited:
+                return False
+            visited.add(obj_id)
+            try:
+                for item in obj:
+                    nodes += 1
+                    if nodes > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                        return True
+                    if isinstance(item, str):
+                        chars += len(item)
+                        if chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
+                            return True
+                    elif _walk(item, cur_depth + 1):
+                        return True
+                return False
+            finally:
+                visited.discard(obj_id)
+        raw_text = getattr(obj, "text", None)
+        if isinstance(raw_text, str):
+            chars += len(raw_text)
+            return chars > _ASYNC_OFFLOAD_STR_THRESHOLD
+        return False
+
+    return _walk(payload, depth)
+
+
+def _estimate_str_bounded(text: str, *, json_escapes: bool = False) -> tuple[int, int, float]:
+    """Measure both edges exactly and sample the interior with a fixed character budget."""
+    n = len(text)
+    width = _BOUNDED_SAMPLE_CHARS
+    if n <= 3 * width:
+        weight, escapes = _weighted_text_tokens(text, include_json_escapes=json_escapes)
+        return _utf8_byte_len(text) + escapes, n + escapes, weight
+
+    # Give headers and trailers their true weight, even if the body uses a
+    # different encoding mix. Take one centered window per interior stratum.
+    edges = text[:width] + text[-width:]
+    middle = n - 2 * width
+    strata = 8
+    span = width // strata
+    chunks = []
+    for i in range(strata):
+        start = width + (2 * i + 1) * middle // (2 * strata) - span // 2
+        chunks.append(text[start : start + span])
+    sample = "".join(chunks)
+    scale = middle / len(sample)
+    edge_weight, edge_esc = _weighted_text_tokens(edges, include_json_escapes=json_escapes)
+    sample_weight, sample_esc = _weighted_text_tokens(sample, include_json_escapes=json_escapes)
+    escapes = edge_esc + round(sample_esc * scale)
+    size = _utf8_byte_len(edges) + round(_utf8_byte_len(sample) * scale)
+    return size + escapes, n + escapes, edge_weight + sample_weight * scale
+
+
+def _estimate_payload_bounded(payload: Any) -> tuple[int, int, int]:
+    """O(1) bounded synchronous size/token estimate for oversized cancellation payloads."""
+    if payload is None:
+        return 0, 0, 0
+    if isinstance(payload, str):
+        b, c, w = _estimate_str_bounded(payload)
+        return b, c, max(1, int(math.ceil(w))) if c else 0
     if isinstance(payload, (bytes, bytearray)):
-        return False
-    raw_text = getattr(payload, "text", None)
-    if isinstance(raw_text, str) and not isinstance(payload, Mapping):
-        return len(raw_text) > _ASYNC_OFFLOAD_STR_THRESHOLD
-    if isinstance(payload, Mapping):
-        if len(payload) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
-            return True
-        if depth >= 2:
-            return len(payload) > 0
-        shallow_chars = 0
-        for k, v in payload.items():
-            if isinstance(k, str):
-                shallow_chars += len(k)
-            if isinstance(v, str):
-                shallow_chars += len(v)
-                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
-                    return True
-            elif _payload_needs_offload(v, depth + 1):
-                return True
-        return False
-    if isinstance(payload, (list, tuple)):
-        if len(payload) > _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
-            return True
-        if depth >= 2:
-            return len(payload) > 0
-        shallow_chars = 0
-        for item in payload:
-            if isinstance(item, str):
-                shallow_chars += len(item)
-                if shallow_chars > _ASYNC_OFFLOAD_STR_THRESHOLD:
-                    return True
-            elif _payload_needs_offload(item, depth + 1):
-                return True
-        return False
-    return False
+        size = len(payload)
+        return size, 0, max(1, math.ceil(size / 4)) if size else 0
+    raw_data = getattr(payload, "data", None)
+    if isinstance(raw_data, (bytes, bytearray)) and not isinstance(payload, Mapping):
+        size = len(raw_data)
+        return size, 0, max(1, math.ceil(size / 4)) if size else 0
+
+    nodes = 0
+    visited: set[int] = set()
+
+    def _walk(obj: Any, cur_depth: int) -> tuple[int, int, float]:
+        nonlocal nodes
+        if obj is None:
+            return 4, 4, 1.0
+        if isinstance(obj, bool):
+            return (4, 4, 1.0) if obj else (5, 5, 1.25)
+        if isinstance(obj, str):
+            b, c, w = _estimate_str_bounded(obj, json_escapes=True)
+            return b + 2, c + 2, w + 0.70
+        if isinstance(obj, (int, float)):
+            raw = str(obj)
+            n = len(raw)
+            return n, n, n * 0.25
+        if isinstance(obj, (bytes, bytearray)):
+            size = len(obj)
+            return size, 0, size / 4.0
+        if isinstance(obj, Mapping):
+            n_items = len(obj)
+            if n_items == 0:
+                return 2, 2, 0.70
+            obj_id = id(obj)
+            if obj_id in visited or cur_depth >= 2 or nodes >= _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                est = max(5, n_items * 8)
+                return est, est, est * 0.25
+            visited.add(obj_id)
+            try:
+                sub_b = sub_c = 0
+                sub_w = 0.0
+                inspected = 0
+                for k, v in obj.items():
+                    if nodes >= _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                        break
+                    nodes += 1
+                    inspected += 1
+                    kb, kc, kw = _estimate_str_bounded(k if isinstance(k, str) else str(k), json_escapes=True)
+                    vb, vc, vw = _walk(v, cur_depth + 1)
+                    sub_b += kb + 2 + vb
+                    sub_c += kc + 2 + vc
+                    sub_w += kw + 0.70 + vw
+                scale = (n_items / inspected) if inspected else 1.0
+                delims = 2 * n_items + 1
+                return (
+                    delims + int(round(sub_b * scale)),
+                    delims + int(round(sub_c * scale)),
+                    delims * 0.35 + sub_w * scale,
+                )
+            finally:
+                visited.discard(obj_id)
+        if isinstance(obj, (list, tuple)):
+            n_items = len(obj)
+            if n_items == 0:
+                return 2, 2, 0.70
+            obj_id = id(obj)
+            if obj_id in visited or cur_depth >= 2 or nodes >= _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                est = max(5, n_items * 4)
+                return est, est, est * 0.25
+            visited.add(obj_id)
+            try:
+                sub_b = sub_c = 0
+                sub_w = 0.0
+                inspected = 0
+                for item in obj:
+                    if nodes >= _ASYNC_OFFLOAD_CONTAINER_THRESHOLD:
+                        break
+                    nodes += 1
+                    inspected += 1
+                    ib, ic, iw = _walk(item, cur_depth + 1)
+                    sub_b += ib
+                    sub_c += ic
+                    sub_w += iw
+                scale = (n_items / inspected) if inspected else 1.0
+                delims = n_items + 1
+                return (
+                    delims + int(round(sub_b * scale)),
+                    delims + int(round(sub_c * scale)),
+                    delims * 0.35 + sub_w * scale,
+                )
+            finally:
+                visited.discard(obj_id)
+        raw_text = getattr(obj, "text", None)
+        if isinstance(raw_text, str):
+            return _estimate_str_bounded(raw_text)
+        raw_bin = getattr(obj, "data", None)
+        if isinstance(raw_bin, (bytes, bytearray)):
+            size = len(raw_bin)
+            return size, 0, size / 4.0
+        return 8, 8, 2.0
+
+    total_b, total_c, total_w = _walk(payload, 0)
+    return total_b, total_c, max(1, int(math.ceil(total_w))) if (total_b or total_c) else 0
+
+
+def build_bounded_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
+    """Compute bounded O(1) I/O size and token estimates without stalling the event loop."""
+    metrics = _io_metrics(arguments, response, _estimate_payload_bounded)
+    metrics["io_estimated"] = True
+    return metrics
 
 
 def build_io_metrics(arguments: Mapping[str, Any] | None, response: Any) -> dict[str, int]:
     """Compute non-sensitive I/O size and estimated token metrics for a single tool_call."""
-    req_bytes, req_chars, est_req_tokens = measure_payload(arguments) if arguments else (0, 0, 0)
-    res_bytes, res_chars, est_res_tokens = measure_payload(response)
+    return _io_metrics(arguments, response, measure_payload)
+
+
+def _io_metrics(
+    arguments: Mapping[str, Any] | None, response: Any, measure: Callable[[Any], tuple[int, int, int]],
+) -> dict[str, int]:
+    req_bytes, req_chars, est_req_tokens = measure(arguments) if arguments else (0, 0, 0)
+    res_bytes, res_chars, est_res_tokens = measure(response)
     return {
         "request_bytes": req_bytes,
         "request_chars": req_chars,
@@ -355,6 +570,9 @@ def _empty_bucket() -> dict[str, int]:
         "error_calls": 0,
         "request_bytes": 0,
         "response_bytes": 0,
+        "estimated_calls": 0,
+        "estimated_request_bytes": 0,
+        "estimated_response_bytes": 0,
         "est_request_tokens": 0,
         "est_response_tokens": 0,
         "est_total_tokens": 0,
@@ -383,8 +601,13 @@ def _accumulate_tool_entry(buckets: dict[str, dict[str, int]], entry: Mapping[st
         req_t = _nonneg_int(detail.get("est_request_tokens"))
         res_t = _nonneg_int(detail.get("est_response_tokens"))
         tot_t = _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t)
-        bucket["request_bytes"] += req_b
-        bucket["response_bytes"] += res_b
+        if detail.get("io_estimated"):
+            bucket["estimated_calls"] += 1
+            bucket["estimated_request_bytes"] += req_b
+            bucket["estimated_response_bytes"] += res_b
+        else:
+            bucket["request_bytes"] += req_b
+            bucket["response_bytes"] += res_b
         bucket["est_request_tokens"] += req_t
         bucket["est_response_tokens"] += res_t
         bucket["est_total_tokens"] += tot_t
@@ -409,14 +632,7 @@ def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, An
             {
                 "tool": tool,
                 "category": category,
-                "calls": calls,
-                "ok_calls": int(stats.get("ok_calls", 0)),
-                "error_calls": int(stats.get("error_calls", 0)),
-                "request_bytes": int(stats.get("request_bytes", 0)),
-                "response_bytes": int(stats.get("response_bytes", 0)),
-                "est_request_tokens": int(stats.get("est_request_tokens", 0)),
-                "est_response_tokens": int(stats.get("est_response_tokens", 0)),
-                "est_total_tokens": tot_tok,
+                **stats,
                 "avg_tokens_per_call": round(tot_tok / calls, 1) if calls else 0.0,
             }
         )
@@ -429,6 +645,9 @@ def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, An
             "calls": c,
             "request_bytes": g["request_bytes"],
             "response_bytes": g["response_bytes"],
+            "estimated_calls": g["estimated_calls"],
+            "estimated_request_bytes": g["estimated_request_bytes"],
+            "estimated_response_bytes": g["estimated_response_bytes"],
             "est_request_tokens": g["est_request_tokens"],
             "est_response_tokens": g["est_response_tokens"],
             "est_total_tokens": g["est_total_tokens"],
@@ -907,6 +1126,7 @@ class AuditLog:
                     "category": "codemode" if tool in CODEMODE_TOOLS else "regular",
                     "ok": entry.get("ok"),
                     "duration_ms": entry.get("duration_ms"),
+                    **({"io_estimated": True} if detail.get("io_estimated") else {}),
                     "request_bytes": req_b,
                     "response_bytes": res_b,
                     "est_request_tokens": req_t,
