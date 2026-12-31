@@ -91,11 +91,16 @@ class SystemStatusCache:
             return self._static_host
 
     def get_cached(self) -> dict[str, Any] | None:
-        with self._lock:
-            now = self._clock()
-            if self._snapshot is not None and now < self._expires_at:
+        # The dashboard's auto path runs on the event loop. Static metadata
+        # collection can own this lock for the duration of a slow host probe.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._snapshot is not None and self._clock() < self._expires_at:
                 return _copy_telemetry(self._snapshot)
             return None
+        finally:
+            self._lock.release()
 
     def get_or_collect(self, collector: Callable[[], dict[str, Any]]) -> dict[str, Any]:
         while True:
@@ -254,7 +259,9 @@ def _collect_telemetry(cache: SystemStatusCache) -> dict[str, Any]:
 
 
 def get_cached_system_status(deps: ToolDeps, include_policy: bool = True) -> dict[str, Any] | None:
-    cache = _get_system_status_cache(deps)
+    cache = deps.system_status_cache
+    if cache is None:
+        return None
     payload = cache.get_cached()
     if payload is None:
         return None

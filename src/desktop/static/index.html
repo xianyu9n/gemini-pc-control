@@ -449,12 +449,18 @@ td.right { text-align:right; }
     if (!reloadUnsupported) pollers.reload.schedule();
   }
 
-  function fallbackResume() {
+  function fallbackDashboard(mode) {
+    if (mode === 'boot') {
+      refreshState();
+      refreshAudit();
+      pollers.tunnel.run(false);
+    } else {
+      pollers.tunnel.schedule();
+    }
     pollers.system.run(false);
     pollers.tasks.run(false);
     pollers.leases.run(false);
     pollers.undo.run(false);
-    pollers.tunnel.schedule();
     if (!reloadUnsupported) pollers.reload.run(false);
     refreshTokenStats();
   }
@@ -467,13 +473,7 @@ td.right { text-align:right; }
         applyDashboardSnapshot(data, targetMode);
         schedulePollersAfterSnapshot(data, targetMode);
       }).catch(function () {
-        if (targetMode === 'boot') {
-          setClass('pill-app', 'pill bad');
-          text('pill-app', '服务未响应');
-          schedulePollersAfterSnapshot(null, targetMode);
-        } else {
-          fallbackResume();
-        }
+        fallbackDashboard(targetMode);
       });
     });
   }

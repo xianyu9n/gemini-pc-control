@@ -674,6 +674,41 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     assert idle_rpm_supervisor <= 24.0
 
 
+async def test_dashboard_auto_returns_before_busy_host_loader_finishes(desktop: DesktopEnv, monkeypatch) -> None:
+    import threading
+
+    from src.mcp_server import tools_system
+
+    cache = tools_system.SystemStatusCache(ttl_seconds=60)
+    monkeypatch.setattr(desktop.deps, "system_status_cache", cache)
+    started, release, timed_out = threading.Event(), threading.Event(), threading.Event()
+
+    def load_host():
+        started.set()
+        if not release.wait(5):
+            timed_out.set()
+        return tools_system._load_static_host()
+
+    loader = asyncio.create_task(asyncio.to_thread(cache.get_static_host, load_host))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        response = await desktop.admin.get("/api/dashboard?mode=boot&include_system=auto")
+        assert response.status_code == 200
+        assert response.json()["system_pending"] is True and response.json()["system"] is None
+        assert (await desktop.admin.get("/api/ping")).status_code == 200
+        assert not timed_out.is_set() and not loader.done(), "auto waited for the static loader"
+    finally:
+        release.set()
+        await loader
+
+    forced = await desktop.admin.get("/api/dashboard?include_system=1")
+    assert forced.status_code == 200 and forced.json()["system_pending"] is False
+    assert forced.json()["system"]["cpu"]["percent"] >= 0
+    hot = await desktop.admin.get("/api/dashboard?include_system=auto")
+    assert hot.status_code == 200 and hot.json()["system_pending"] is False
+    assert hot.json()["system"] == forced.json()["system"]
+
+
 async def test_dashboard_snapshot_single_process_boot_and_resume(desktop: DesktopEnv) -> None:
     if desktop.deps.system_status_cache is not None:
         desktop.deps.system_status_cache.clear(include_static=False)
