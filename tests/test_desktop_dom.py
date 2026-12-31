@@ -129,6 +129,7 @@ _SCENARIOS = r"""
     h.apiState.system.top_processes = [];
     h.apiState.tasks = { running: 0, tasks: [] };
     h.apiState.leases = { leases: [] };
+    h.getEventSource().emit('approval', { type: 'lease_updated', leases: [] });
     h.apiState.undo = { entries: [] };
     h.apiState.tokenStats = {
       session: { totals: {}, comparison: {}, by_tool: [] },
@@ -238,6 +239,11 @@ _SCENARIOS = r"""
     h.apiState.tokenStats.session.by_tool[0].calls = 9;
 
     await h.advanceTime(15000);
+    // Lease and undo HTTP polling was replaced by events and the resume snapshot.
+    h.setHidden(true);
+    h.setHidden(false);
+    await h.advanceTime(150);
+    assert(h.calls.some(c => c.url === '/api/dashboard?mode=resume'), 'missing resume snapshot');
     // Also trigger token stats refresh via SSE
     const beforeSse = { ...stats };
     assert(beforeSse.createElement === 0, '0 createElement on in-place system/lease/undo updates, got ' + beforeSse.createElement);

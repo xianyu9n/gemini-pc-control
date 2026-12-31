@@ -666,12 +666,19 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     for key in ("system", "tasks", "leases", "tunnel", "undo", "reload", "token_stats"):
         assert f"runGuarded('{key}'" in html, f"missing in-flight guard for {key}"
 
-    # SSE audit and approval listeners must gate refreshes on !document.hidden.
+    # SSE audit and approval listeners must gate refreshes on !document.hidden and consume pushed lease payloads.
     assert "entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();" in html
-    assert "payload.type === 'lease_updated' && !document.hidden) refreshLeases();" in html
+    assert (
+        "(entry.event === 'tool_call' || entry.event === 'undo_restore') && !document.hidden) scheduleUndoRefresh();"
+        in html
+    )
+    assert "applyLeases(payload.leases);" in html
+    assert "API + '/undo?limit=8'" in html
 
-    # Hidden tabs must clear pending tokenStatsTimer on visibilitychange and skip refreshTokenStats.
+    # Hidden tabs must clear pending debounce/countdown timers on visibilitychange and skip hidden refreshes.
     assert "clearTimeout(tokenStatsTimer);" in html
+    assert "clearTimeout(undoRefreshTimer);" in html
+    assert "clearLeaseCountdown();" in html
     assert "if (!force && document.hidden) return Promise.resolve();" in html
 
     # fetchJson must preserve HTTP status so 404 on /api/reload/status stops polling permanently.
@@ -683,7 +690,13 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     # SSE hello must skip initial duplicate refreshState / refreshReload and only resync on reconnect.
     assert "sseHelloSeen" in html
 
-    # Idle steady-state poll intervals must keep total idle traffic <= 24 req/min and below 30s keepalive.
+    # Leases and undo must not run periodic background HTTP pollers.
+    assert "POLL_LEASES_ACTIVE_MS" not in html
+    assert "POLL_UNDO_MS" not in html
+    assert "createPoller('leases'" not in html
+    assert "createPoller('undo'" not in html
+
+    # Idle steady-state poll intervals must keep total idle traffic <= 18 req/min and below 30s keepalive.
     def _ms(name: str) -> int:
         match = re.search(rf"var\s+{name}\s*=\s*(\d+)\s*;", html)
         assert match is not None, f"missing poll constant {name}"
@@ -692,19 +705,47 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
     poll_system = _ms("POLL_SYSTEM_MS")
     poll_tasks_idle = _ms("POLL_TASKS_IDLE_MS")
     poll_tasks_active = _ms("POLL_TASKS_ACTIVE_MS")
-    poll_leases_active = _ms("POLL_LEASES_ACTIVE_MS")
     poll_tunnel = _ms("POLL_TUNNEL_MS")
-    poll_undo = _ms("POLL_UNDO_MS")
     poll_reload = _ms("POLL_RELOAD_MS")
 
     assert poll_tasks_active < poll_tasks_idle
-    assert poll_leases_active > 0
-    for interval in (poll_system, poll_tasks_idle, poll_tunnel, poll_undo, poll_reload):
+    for interval in (poll_system, poll_tasks_idle, poll_tunnel, poll_reload):
         assert 5000 <= interval < 30000
 
-    # Leases do not poll while idle (0 req/min); supervisor idle rate is sum of the remaining 5 pollers.
-    idle_rpm_supervisor = sum(60000.0 / ms for ms in (poll_system, poll_tasks_idle, poll_tunnel, poll_undo, poll_reload))
-    assert idle_rpm_supervisor <= 24.0
+    # Leases and undo do not poll (0 req/min); supervisor idle rate is sum of the remaining 4 pollers (18.0 req/min).
+    idle_rpm_supervisor = sum(60000.0 / ms for ms in (poll_system, poll_tasks_idle, poll_tunnel, poll_reload))
+    assert idle_rpm_supervisor <= 18.0
+
+
+async def test_list_undo_limit_query_param(desktop: DesktopEnv) -> None:
+    ws = desktop.workspace
+    for idx in range(32):
+        target = ws / f"undo_sample_{idx:02d}.txt"
+        target.write_text(f"before-{idx}\n", encoding="utf-8")
+        entry = desktop.service.deps.undo.snapshot_before_write(target, tool="write_file")
+        assert entry is not None
+
+    default_resp = await desktop.admin.get("/api/undo")
+    assert default_resp.status_code == 200
+    default_entries = default_resp.json()["entries"]
+    assert len(default_entries) == 30
+
+    for mode in ("boot", "resume"):
+        snapshot = await desktop.admin.get(f"/api/dashboard?mode={mode}&include_system=0")
+        assert snapshot.status_code == 200
+        assert snapshot.json()["undo"]["entries"] == default_entries[:8]
+
+    bounded_resp = await desktop.admin.get("/api/undo?limit=8")
+    assert bounded_resp.status_code == 200
+    bounded_entries = bounded_resp.json()["entries"]
+    assert len(bounded_entries) == 8
+    assert [e["id"] for e in bounded_entries] == [e["id"] for e in default_entries[:8]]
+    assert len(bounded_resp.content) < len(default_resp.content) * 0.35
+
+    for bad_query in ("?limit=abc", "?limit=0", "?limit=-5", "?limit="):
+        resp = await desktop.admin.get(f"/api/undo{bad_query}")
+        assert resp.status_code == 200
+        assert len(resp.json()["entries"]) == 30
 
 
 async def test_dashboard_auto_returns_before_busy_host_loader_finishes(desktop: DesktopEnv, monkeypatch) -> None:

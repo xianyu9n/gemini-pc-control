@@ -349,9 +349,7 @@ td.right { text-align:right; }
   var POLL_SYSTEM_MS = 10000;
   var POLL_TASKS_ACTIVE_MS = 2500;
   var POLL_TASKS_IDLE_MS = 15000;
-  var POLL_LEASES_ACTIVE_MS = 2500;
   var POLL_TUNNEL_MS = 15000;
-  var POLL_UNDO_MS = 15000;
   var POLL_RELOAD_MS = 15000;
   var VISIBILITY_DEBOUNCE_MS = 150;
 
@@ -359,7 +357,6 @@ td.right { text-align:right; }
   var pollers = {};
   var visibilityTimer = null;
   var hasRunningTasks = false;
-  var hasActiveLeases = false;
 
   function runGuarded(key, taskFn) {
     if (inflight[key]) return inflight[key];
@@ -421,7 +418,7 @@ td.right { text-align:right; }
     setTimeout(scheduleClock, 1000);
   }
 
-  function applyDashboardSnapshot(data, mode) {
+  function applyDashboardSnapshot(data, revisions) {
     if (!data) return;
     if (data.state) applyStatePayload(data.state);
     if (data.tunnel) applyTunnel(data.tunnel);
@@ -430,9 +427,9 @@ td.right { text-align:right; }
     if (data.system) renderSystem(data.system);
     if (data.tasks) renderTasks(data.tasks);
     if (data.audit) renderAudit(data.audit);
-    if (data.audit_stats) applyTokenStats(data.audit_stats);
-    if (data.leases) renderLeases(data.leases);
-    if (data.undo) renderUndo(data.undo);
+    if (data.audit_stats && revisions.stats === tokenStatsRevision) applyTokenStats(data.audit_stats);
+    if (data.leases && revisions.leases === leaseRevision) applyLeases(data.leases.leases || []);
+    if (data.undo && revisions.undo === undoRevision) renderUndo(data.undo);
   }
 
   function schedulePollersAfterSnapshot(data, mode) {
@@ -442,10 +439,7 @@ td.right { text-align:right; }
       pollers.system.schedule();
     }
     pollers.tasks.schedule();
-    if (hasActiveLeases) pollers.leases.schedule();
-    else pollers.leases.clear();
     pollers.tunnel.schedule();
-    pollers.undo.schedule();
     if (!reloadUnsupported) pollers.reload.schedule();
   }
 
@@ -459,8 +453,8 @@ td.right { text-align:right; }
     }
     pollers.system.run(false);
     pollers.tasks.run(false);
-    pollers.leases.run(false);
-    pollers.undo.run(false);
+    refreshLeases();
+    refreshUndo();
     if (!reloadUnsupported) pollers.reload.run(false);
     refreshTokenStats();
   }
@@ -469,8 +463,9 @@ td.right { text-align:right; }
     var targetMode = mode === 'resume' ? 'resume' : 'boot';
     if (!force && document.hidden) return Promise.resolve();
     return runGuarded('dashboard_' + targetMode, function () {
+      var revisions = { leases: ++leaseRevision, undo: ++undoRevision, stats: ++tokenStatsRevision };
       return fetchJson(API + '/dashboard?mode=' + targetMode).then(function (data) {
-        applyDashboardSnapshot(data, targetMode);
+        applyDashboardSnapshot(data, revisions);
         schedulePollersAfterSnapshot(data, targetMode);
       }).catch(function () {
         fallbackDashboard(targetMode);
@@ -481,9 +476,7 @@ td.right { text-align:right; }
   function boot() {
     createPoller('system', refreshSystem, function () { return POLL_SYSTEM_MS; });
     createPoller('tasks', refreshTasks, function () { return hasRunningTasks ? POLL_TASKS_ACTIVE_MS : POLL_TASKS_IDLE_MS; });
-    createPoller('leases', refreshLeases, function () { return hasActiveLeases ? POLL_LEASES_ACTIVE_MS : 0; });
     createPoller('tunnel', refreshTunnel, function () { return POLL_TUNNEL_MS; });
-    createPoller('undo', refreshUndo, function () { return POLL_UNDO_MS; });
     createPoller('reload', refreshReload, function () { return reloadUnsupported ? 0 : POLL_RELOAD_MS; });
 
     refreshDashboard('boot', true);
@@ -499,11 +492,17 @@ td.right { text-align:right; }
         clearTimeout(tokenStatsTimer);
         tokenStatsTimer = null;
       }
+      if (undoRefreshTimer !== null) {
+        clearTimeout(undoRefreshTimer);
+        undoRefreshTimer = null;
+      }
+      clearLeaseCountdown();
       clearAllPollers();
       if (document.hidden) return;
       visibilityTimer = setTimeout(function () {
         visibilityTimer = null;
         if (document.hidden) return;
+        scheduleLeaseCountdown();
         refreshDashboard('resume', false);
       }, VISIBILITY_DEBOUNCE_MS);
     });
@@ -1157,6 +1156,7 @@ td.right { text-align:right; }
   var tokenStatsData = null;
   var tokenStatsScope = 'session';
   var tokenStatsTimer = null;
+  var tokenStatsRevision = 0;
   var lastTokenStatsSnap = null;
   var lastTokenTrendSnap = null;
   var lastTokenToolSnap = null;
@@ -1201,7 +1201,10 @@ td.right { text-align:right; }
   function refreshTokenStats(force) {
     if (!force && document.hidden) return Promise.resolve();
     return runGuarded('token_stats', function () {
-      return fetchJson(API + '/audit/stats?recent=40').then(applyTokenStats).catch(function () {});
+      var revision = ++tokenStatsRevision;
+      return fetchJson(API + '/audit/stats?recent=40').then(function (data) {
+        if (revision === tokenStatsRevision) applyTokenStats(data);
+      }).catch(function () {});
     });
   }
 
@@ -1360,11 +1363,29 @@ td.right { text-align:right; }
   }
 
   // ---------- audit ----------
+  var pendingAudit = [];
+
   function renderAudit(data) {
     if (!data) return;
     var container = el('audit-list');
+    var entries = (data.entries || []).slice();
+    // A boot response can include some of the events already pushed by SSE.
+    // Preserve multiplicity for identical events and cap the startup buffer.
+    if (pendingAudit && pendingAudit.length) {
+      var counts = new Map();
+      entries.forEach(function (entry) {
+        var key = JSON.stringify(entry);
+        counts.set(key, (counts.get(key) || 0) + 1);
+      });
+      pendingAudit.forEach(function (entry) {
+        var key = JSON.stringify(entry);
+        if (counts.get(key)) counts.set(key, counts.get(key) - 1);
+        else entries.push(entry);
+      });
+    }
+    pendingAudit = null;
     container.textContent = '';
-    (data.entries || []).slice().reverse().forEach(function (entry) { container.appendChild(auditItem(entry)); });
+    entries.slice(-60).reverse().forEach(function (entry) { container.appendChild(auditItem(entry)); });
     if (!container.children.length) {
       var empty = document.createElement('div');
       empty.className = 'empty';
@@ -1406,17 +1427,53 @@ td.right { text-align:right; }
     return item;
   }
 
-  var lastLeaseSnap = null;
   var leaseRows = {};
+  var leasesSyncedAt = 0;
+  var leaseCountdownTimer = null;
+  var leaseRevision = 0;
+  var leaseRetryAt = 0;
+  var leaseRetryDelay = 1000;
 
-  function renderLeases(data) {
-    if (!data) return;
-    var leases = data.leases || [];
-    hasActiveLeases = leases.length > 0;
-    var leaseSnap = JSON.stringify(leases);
-    if (leaseSnap === lastLeaseSnap) return;
-    lastLeaseSnap = leaseSnap;
+  function clearLeaseCountdown() {
+    if (leaseCountdownTimer !== null) {
+      clearTimeout(leaseCountdownTimer);
+      leaseCountdownTimer = null;
+    }
+  }
 
+  function computeLeaseRemainingSec(lease, nowMs) {
+    var base = Number(lease && lease.remaining_sec || 0);
+    var elapsedSec = leasesSyncedAt > 0 ? Math.max(0, Math.floor((nowMs - leasesSyncedAt) / 1000)) : 0;
+    return Math.max(0, base - elapsedSec);
+  }
+
+  function scheduleLeaseCountdown() {
+    clearLeaseCountdown();
+    if (document.hidden || !Object.keys(leaseRows).length) return;
+    leaseCountdownTimer = setTimeout(tickLeaseCountdown, 1000);
+  }
+
+  function tickLeaseCountdown() {
+    leaseCountdownTimer = null;
+    if (document.hidden || !Object.keys(leaseRows).length) return;
+    var nowMs = Date.now();
+    var expired = false;
+    Object.keys(leaseRows).forEach(function (key) {
+      var item = leaseRows[key]._refs;
+      var rem = computeLeaseRemainingSec(item.lease, nowMs);
+      setTextIfChanged(item.label, (item.lease.summary || item.lease.lease_id) + ' · 剩余 ' + rem + 's');
+      if (rem === 0) expired = true;
+    });
+    // Keep the local clock running even when calibration is slow or fails.
+    scheduleLeaseCountdown();
+    if (expired && nowMs >= leaseRetryAt && !inflight.leases) refreshLeases();
+  }
+
+  function applyLeases(leases) {
+    leaseRevision++;
+    leasesSyncedAt = Date.now();
+    leaseRetryAt = 0;
+    leaseRetryDelay = 1000;
     var container = el('lease-list');
     var orderedKeys = [];
     var seenLeases = {};
@@ -1451,23 +1508,31 @@ td.right { text-align:right; }
         setTextIfChanged(refs.label, labelText);
         setPropIfChanged(refs.label, 'title', labelTitle);
       }
+      row._refs.lease = lease;
     });
     reconcileKeyedChildren(container, leaseRows, orderedKeys, function () {
       return createEmptyDiv('暂无生效租约');
     });
+    scheduleLeaseCountdown();
   }
 
-  function refreshLeases() {
+  function refreshLeases(force) {
+    if (!force && document.hidden) return Promise.resolve();
     return runGuarded('leases', function () {
-      return fetchJson(API + '/leases').then(renderLeases).catch(function () {}).finally(function () {
-        if (pollers.leases) {
-          if (hasActiveLeases) pollers.leases.schedule();
-          else pollers.leases.clear();
-        }
+      var revision = ++leaseRevision;
+      return fetchJson(API + '/leases').then(function (data) {
+        if (revision === leaseRevision) applyLeases(data.leases || []);
+      }).catch(function () {
+        if (revision !== leaseRevision) return;
+        leaseRetryAt = Date.now() + leaseRetryDelay;
+        leaseRetryDelay = Math.min(leaseRetryDelay * 2, 30000);
       });
     });
   }
 
+  var undoRevision = 0;
+  var undoRefreshTimer = null;
+  var undoDirty = false;
   var lastUndoSnap = null;
   var undoRows = {};
 
@@ -1521,9 +1586,32 @@ td.right { text-align:right; }
     });
   }
 
-  function refreshUndo() {
+  function scheduleUndoRefresh() {
+    undoDirty = true;
+    // The first event sets the deadline. Further events cannot postpone it.
+    if (document.hidden || inflight.undo || undoRefreshTimer !== null) return;
+    undoRefreshTimer = setTimeout(function () {
+      undoRefreshTimer = null;
+      refreshUndo();
+    }, 250);
+  }
+
+  function refreshUndo(force) {
+    if (!force && document.hidden) return Promise.resolve();
+    if (inflight.undo) {
+      undoDirty = true;
+      return inflight.undo;
+    }
+    clearTimeout(undoRefreshTimer);
+    undoRefreshTimer = null;
+    undoDirty = false;
     return runGuarded('undo', function () {
-      return fetchJson(API + '/undo').then(renderUndo).catch(function () {});
+      var revision = ++undoRevision;
+      return fetchJson(API + '/undo?limit=8').then(function (data) {
+        if (revision === undoRevision) renderUndo(data);
+      }).catch(function () {});
+    }).finally(function () {
+      if (undoDirty) scheduleUndoRefresh();
     });
   }
 
@@ -1538,6 +1626,8 @@ td.right { text-align:right; }
         return;
       }
       refreshState();
+      refreshLeases();
+      refreshUndo();
       if (!reloadUnsupported) refreshReload();
     });
     source.addEventListener('state', function (event) {
@@ -1546,17 +1636,28 @@ td.right { text-align:right; }
     source.addEventListener('audit', function (event) {
       try {
         var entry = JSON.parse(event.data);
+        if (pendingAudit) {
+          pendingAudit.push(entry);
+          if (pendingAudit.length > 60) pendingAudit.shift();
+        }
         var container = el('audit-list');
         if (container.firstChild && container.firstChild.className === 'empty') container.textContent = '';
         container.insertBefore(auditItem(entry), container.firstChild);
         while (container.children.length > 60) container.removeChild(container.lastChild);
         if (entry && entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();
+        if (entry && (entry.event === 'tool_call' || entry.event === 'undo_restore') && !document.hidden) scheduleUndoRefresh();
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {
       try {
         var payload = JSON.parse(event.data);
-        if (payload && payload.type === 'lease_updated' && !document.hidden) refreshLeases();
+        if (payload && payload.type === 'lease_updated') {
+          if (Array.isArray(payload.leases)) {
+            applyLeases(payload.leases);
+          } else if (!document.hidden) {
+            refreshLeases();
+          }
+        }
       } catch (err) {}
     });
     source.onerror = function () { setClass('pill-app', 'pill warn'); text('pill-app', '事件流重连中…'); };

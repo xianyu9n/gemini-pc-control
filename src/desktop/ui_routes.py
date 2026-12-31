@@ -92,7 +92,7 @@ def build_admin_routes(
         except ValueError:
             recent = 40
 
-        undo_coro = asyncio.to_thread(deps.undo.list_entries, 30)
+        undo_coro = asyncio.to_thread(deps.undo.list_entries, 8)
         stats_coro = asyncio.to_thread(deps.audit.token_stats, recent_limit=recent)
         system_payload: dict[str, Any] | None = None
         system_pending = False
@@ -163,7 +163,13 @@ def build_admin_routes(
         return _json({"ok": True, "lease_id": lease_id})
 
     async def list_undo(request: Request) -> JSONResponse:
-        entries = await asyncio.to_thread(deps.undo.list_entries, 30)
+        try:
+            limit = int(request.query_params.get("limit", "30"))
+        except ValueError:
+            limit = 30
+        if limit < 1:
+            limit = 30
+        entries = await asyncio.to_thread(deps.undo.list_entries, limit)
         return _json({"entries": entries})
 
     async def restore_undo(request: Request) -> JSONResponse:
