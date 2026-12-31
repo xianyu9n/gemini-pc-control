@@ -192,6 +192,41 @@ def _normalize_glob_pattern(pattern: str) -> str:
     return pattern.replace("\\", "/").strip()
 
 
+_GLOB_WILDCARD_CHARS = frozenset("*?[")
+
+
+def _split_literal_glob_prefix(pattern: str) -> tuple[tuple[str, ...], str]:
+    """Split a normalized glob pattern into leading literal directory segments and remainder.
+
+    Stops before the final path segment and at the first segment that is empty,
+    ``.``, ``..``, or contains any glob wildcard character (``*``, ``?``, ``[``).
+
+    Tradeoff: when a bare multi-segment pattern such as ``sub/*.py`` matches an
+    existing top-level directory ``root/sub``, callers that jump to ``root/sub``
+    scan only ``root/sub`` and skip deeper ``pkg/sub`` directories. When
+    ``root/sub`` does not exist, callers fall back to a full BFS from ``root``.
+    """
+    if "/" not in pattern:
+        return (), pattern
+    parts = pattern.split("/")
+    prefix: list[str] = []
+    for segment in parts[:-1]:
+        if not segment or segment in (".", "..") or any(ch in _GLOB_WILDCARD_CHARS for ch in segment):
+            break
+        prefix.append(segment)
+    if not prefix:
+        return (), pattern
+    return tuple(prefix), "/".join(parts[len(prefix) :])
+
+
+def _is_literal_relative_dir(dir_pat: str) -> bool:
+    if not dir_pat or dir_pat.startswith("/") or "//" in dir_pat:
+        return False
+    if any(ch in _GLOB_WILDCARD_CHARS for ch in dir_pat):
+        return False
+    return all(seg not in (".", "..") for seg in dir_pat.split("/"))
+
+
 def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> bool:
     pat = pattern if normalized else _normalize_glob_pattern(pattern)
     if not pat:
@@ -218,11 +253,18 @@ def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> 
         return True
     if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
         return True
-    last_pat = pat[pat.rfind("/") + 1 :]
+    last_slash = pat.rfind("/")
+    last_pat = pat[last_slash + 1 :]
     if last_pat and last_pat != "**":
         slash = rel_posix.rfind("/")
         name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
         if not fnmatch.fnmatch(name, last_pat):
+            return False
+        dir_pat = pat[:last_slash]
+        if _is_literal_relative_dir(dir_pat):
+            parent = rel_posix[:slash] if slash != -1 else ""
+            if parent == dir_pat or parent.endswith(f"/{dir_pat}"):
+                return fnmatch.fnmatchcase(name, last_pat)
             return False
     # Also support PurePosixPath.match for multi-segment relative patterns like "sub/*.py"
     try:
@@ -533,6 +575,35 @@ class WorkspaceBridge:
         max_entries = int(params.get("max_entries", 200))
         return list_directory(self.deps, str(target), max_depth=max_depth, max_entries=max_entries)
 
+    def _descend_literal_prefix(
+        self,
+        root: Path,
+        segments: tuple[str, ...],
+    ) -> tuple[Literal["ok", "missing", "blocked"], Path | None]:
+        """Step through literal directory segments from *root* with full sandbox checks."""
+        current = root
+        for segment in segments:
+            if segment in SKIP_DIRS:
+                return "blocked", None
+            candidate = current / segment
+            try:
+                st = os.lstat(candidate)
+            except (FileNotFoundError, NotADirectoryError):
+                return "missing", None
+            except OSError:
+                return "blocked", None
+            if (
+                stat_mod.S_ISLNK(st.st_mode)
+                or candidate.is_symlink()
+                or _is_reparse_or_symlink(candidate, st=st)
+                or self.deps.sandbox.is_protected_resolved(candidate)
+            ):
+                return "blocked", None
+            if not stat_mod.S_ISDIR(st.st_mode):
+                return "missing", None
+            current = candidate
+        return "ok", current
+
     def _op_glob(self, params: dict[str, Any]) -> list[str]:
         pattern = _normalize_glob_pattern(str(params.get("pattern") or ""))
         if not pattern:
@@ -547,7 +618,21 @@ class WorkspaceBridge:
         matches: list[str] = []
         root_rel = _normalize_rel(root, self.workspace_root)
         ws_root_prefix = "" if root_rel == "." else f"{root_rel}/"
-        queue: deque[tuple[Path, str, str]] = deque([(root, "", ws_root_prefix)])
+        start_dir = root
+        start_root_prefix = ""
+        start_ws_prefix = ws_root_prefix
+        prefix_segments, _ = _split_literal_glob_prefix(pattern)
+        if prefix_segments:
+            status, target_dir = self._descend_literal_prefix(root, prefix_segments)
+            if status == "blocked":
+                return matches
+            if status == "ok" and target_dir is not None:
+                prefix_rel = "/".join(prefix_segments) + "/"
+                start_dir = target_dir
+                start_root_prefix = prefix_rel
+                start_ws_prefix = f"{ws_root_prefix}{prefix_rel}"
+
+        queue: deque[tuple[Path, str, str]] = deque([(start_dir, start_root_prefix, start_ws_prefix)])
         scanned = 0
         while queue and len(matches) < max_results and scanned < MAX_SEARCH_FILES:
             current, root_prefix, ws_prefix = queue.popleft()
@@ -848,7 +933,25 @@ class WorkspaceBridge:
 
         root_rel = _normalize_rel(root, self.workspace_root)
         root_prefix = "" if root_rel == "." else f"{root_rel}/"
-        queue: deque[tuple[Path, str]] = deque([(root, root_prefix)])
+        start_dir = root
+        start_rel_prefix = root_prefix
+        if file_glob:
+            aligned_glob = (
+                file_glob[len(root_prefix) :]
+                if root_prefix and file_glob.startswith(root_prefix)
+                else file_glob
+            )
+            prefix_segments, _ = _split_literal_glob_prefix(aligned_glob)
+            if prefix_segments:
+                status, target_dir = self._descend_literal_prefix(root, prefix_segments)
+                if status == "blocked":
+                    return matches
+                if status == "ok" and target_dir is not None:
+                    prefix_rel = "/".join(prefix_segments) + "/"
+                    start_dir = target_dir
+                    start_rel_prefix = f"{root_prefix}{prefix_rel}"
+
+        queue: deque[tuple[Path, str]] = deque([(start_dir, start_rel_prefix)])
         while (
             queue
             and len(matches) < max_results

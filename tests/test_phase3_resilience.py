@@ -284,6 +284,12 @@ def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
     assert _matches_glob("pkg/sub/deep.py", "deep.py") is True
     assert _matches_glob("pkg/sub/notes.md", "deep.py") is False
     assert _matches_glob("pkg/sub/notes.md", "sub/*.py") is False
+    assert _matches_glob("pkg/sub/deep.py", "sub/*.py") is True
+    assert _matches_glob("pkg/other/deep.py", "sub/*.py") is False
+    assert _matches_glob("root.py", "sub/*.py") is False
+    assert _matches_glob("target_pkg/sub/deep.py", "target_pkg/sub/*.py") is True
+    assert _matches_glob("other_pkg/sub/deep.py", "target_pkg/sub/*.py") is False
+    assert _matches_glob("target_pkg/sub/nested/test_a.py", "target_pkg/sub/test_*.py") is False
     assert pure_posix_calls == 0
 
     # Verify single-stat per scanned file and zero file stats for non-matching file_glob
