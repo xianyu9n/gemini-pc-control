@@ -7,10 +7,12 @@ the portless stdin/stdout JSON-RPC channel.
 
 from __future__ import annotations
 
-from typing import Any, Callable
+MYPY = False
+if MYPY:
+    from typing import Any, Callable
 
-RpcCallable = Callable[[str, dict[str, Any]], Any]
-EmitCallable = Callable[[str, Any], None]
+    RpcCallable = Callable[[str, dict[str, Any]], Any]
+    EmitCallable = Callable[[str, Any], None]
 
 
 class WorkspaceSDK:

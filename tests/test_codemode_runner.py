@@ -602,3 +602,165 @@ async def test_runner_offloads_temp_dir_and_cleans_up_on_cancellation(
     assert not temp_dir.exists()
     assert any(path == temp_dir and tid != loop_thread_id for path, tid in removed_dirs)
 
+
+# ---------------------------------------------------------------------------
+# 5. Lazy script-requested stdlib import regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_validator_records_imported_modules() -> None:
+    empty_res = validate_script("ws.emit('ok', 1)")
+    assert empty_res.ok, empty_res.summary
+    assert empty_res.imported_modules == ()
+
+    multi_res = validate_script(
+        "import re as rx\n"
+        "import math, json\n"
+        "from collections import Counter\n"
+        "from pathlib import PurePath, PureWindowsPath\n"
+        "from re import match\n"
+        "ws.emit('ok', bool(rx and math and json and Counter and PurePath and PureWindowsPath and match))\n"
+    )
+    assert multi_res.ok, multi_res.summary
+    assert multi_res.imported_modules == ("collections", "json", "math", "pathlib", "re")
+
+    bad_res = validate_script("import os\nimport math\n")
+    assert not bad_res.ok
+    assert bad_res.imported_modules == ()
+
+
+def test_audit_hook_respects_narrow_allowed_imports() -> None:
+    dummy_code = compile("x = 1", "<codemode>", "exec")
+    assert isinstance(dummy_code, types.CodeType)
+    hook = make_audit_hook(dummy_code, allowed_imports=frozenset({"re"}))
+
+    hook("import", ("re", None, None, None, None))
+    for blocked in ("math", "datetime", "pathlib", "_strptime", "ast"):
+        with pytest.raises(PermissionError):
+            hook("import", (blocked, None, None, None, None))
+
+
+def test_guest_bootstrap_skips_unused_stdlib_imports_for_trivial_script() -> None:
+    from src.codemode.runner import BOOTSTRAP_PATH
+
+    req = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "run",
+        "params": {"script": "ws.emit('ok', 1)", "imported_modules": []},
+    }) + "\n"
+    flags = [resolve_base_python_executable(), "-I", "-B", "-X", "utf8", "-X", "importtime"]
+    baseline = subprocess.run(
+        [*flags, "-c", "pass"], capture_output=True, text=True, timeout=15, check=True,
+    )
+    proc = subprocess.run(
+        [*flags, str(BOOTSTRAP_PATH)],
+        input=req,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    resp = json.loads(proc.stdout.strip())
+    assert resp["result"]["ok"] is True
+    assert resp["result"]["emitted"] == {"ok": 1}
+
+    def import_trace(stderr: str) -> set[str]:
+        names = {
+            parts[2].strip()
+            for line in stderr.splitlines()
+            if line.startswith("import time:") and len(parts := line.split("|")) == 3
+        }
+        assert "encodings" in names, "missing interpreter import trace"
+        return names
+
+    # Isolated mode can still run system site initialization. Measure only
+    # imports added by the guest, with exactly the same interpreter flags.
+    startup = import_trace(baseline.stderr)
+    guest = import_trace(proc.stderr)
+    assert "json" in guest
+    imported = guest - startup
+
+    skipped_modules = {
+        "ast",
+        "_strptime",
+        "pathlib",
+        "statistics",
+        "traceback",
+        "difflib",
+        "typing",
+        "importlib.util",
+        "datetime",
+        "fnmatch",
+        "math",
+    }
+    assert imported.isdisjoint(skipped_modules), f"Unexpectedly imported: {sorted(imported & skipped_modules)}"
+
+
+def test_guest_bootstrap_blocks_unrequested_allowlisted_imports() -> None:
+    from src.codemode.runner import BOOTSTRAP_PATH
+
+    req = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "run",
+        "params": {"script": "import re\nws.emit('ok', 1)", "imported_modules": []},
+    }) + "\n"
+    proc = subprocess.run(
+        [resolve_base_python_executable(), "-I", "-B", "-X", "utf8", str(BOOTSTRAP_PATH)],
+        input=req,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    resp = json.loads(proc.stdout.strip())
+    assert resp["result"]["ok"] is False
+    assert resp["result"]["error"]["code"] == "security_violation"
+
+
+async def test_runner_lazy_imports_support_requested_modules_and_fallback(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    runner = IsolatedRunner(RunnerConfig(timeout_sec=10.0, memory_limit_mb=256))
+
+    # datetime.strptime works even when `re` is not requested by the script.
+    dt_res = await runner.run(
+        "import datetime\n"
+        "dt = datetime.datetime.strptime('2026-05-01', '%Y-%m-%d')\n"
+        "ws.emit('year', dt.year)\n",
+        workspace_root=workspace,
+    )
+    assert dt_res.ok, dt_res.to_dict()
+    assert dt_res.emitted == {"year": 2026}
+
+    # pathlib (PurePath / PureWindowsPath), ast, and re work when requested.
+    combo_res = await runner.run(
+        "import ast\n"
+        "import re\n"
+        "from pathlib import PurePath, PureWindowsPath\n"
+        "node_dump = ast.dump(ast.Constant(42))\n"
+        "m = re.search(r'(\\d+)', 'v42')\n"
+        "ws.emit('ast_dump', node_dump)\n"
+        "ws.emit('num', int(m.group(1)))\n"
+        "ws.emit('pure', PurePath('a/b.txt').name)\n"
+        "ws.emit('win', PureWindowsPath(r'C:\\dir\\c.py').suffix)\n",
+        workspace_root=workspace,
+    )
+    assert combo_res.ok, combo_res.to_dict()
+    assert combo_res.emitted == {"ast_dump": "Constant(value=42)", "num": 42, "pure": "b.txt", "win": ".py"}
+
+    # skip_ast_validation=True omits imported_modules and falls back to all 12 allowlisted modules.
+    fallback_res = await runner.run(
+        "import datetime\n"
+        "from pathlib import PurePath\n"
+        "dt = datetime.datetime.strptime('2026-06-15', '%Y-%m-%d')\n"
+        "ws.emit('month', dt.month)\n"
+        "ws.emit('name', PurePath('x/y.py').name)\n",
+        workspace_root=workspace,
+        skip_ast_validation=True,
+    )
+    assert fallback_res.ok, fallback_res.to_dict()
+    assert fallback_res.emitted == {"month": 6, "name": "y.py"}
+
+

@@ -197,6 +197,7 @@ class IsolatedRunner:
                 duration_ms=(time.perf_counter() - started) * 1000.0,
             )
 
+        imported_modules: tuple[str, ...] | None = None
         if not skip_ast_validation:
             validation = validate_script(script)
             if not validation.ok:
@@ -208,6 +209,7 @@ class IsolatedRunner:
                     validation_issues=tuple(issue.to_dict() for issue in validation.issues),
                     duration_ms=(time.perf_counter() - started) * 1000.0,
                 )
+            imported_modules = validation.imported_modules
 
         effective_config = RunnerConfig(
             timeout_sec=self._config.timeout_sec if timeout_sec is None else timeout_sec,
@@ -251,7 +253,7 @@ class IsolatedRunner:
             job.assign_pid(process.pid)
 
             final_frame = await asyncio.wait_for(
-                self._communicate(process, script, rpc_handler),
+                self._communicate(process, script, rpc_handler, imported_modules=imported_modules),
                 timeout=effective_timeout,
             )
 
@@ -319,6 +321,8 @@ class IsolatedRunner:
         process: asyncio.subprocess.Process,
         script: str,
         rpc_handler: RpcHandler | None,
+        *,
+        imported_modules: tuple[str, ...] | None = None,
     ) -> dict[str, Any] | None:
         assert process.stdin is not None  # noqa: S101
         assert process.stdout is not None  # noqa: S101
@@ -333,11 +337,14 @@ class IsolatedRunner:
             if response != {"jsonrpc": "2.0", "id": 0, "result": "low"}:
                 raise _HardeningError
 
+        run_params: dict[str, Any] = {"script": script}
+        if imported_modules is not None:
+            run_params["imported_modules"] = list(imported_modules)
         run_req = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "run",
-            "params": {"script": script},
+            "params": run_params,
         }
         process.stdin.write((json.dumps(run_req, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
         await process.stdin.drain()

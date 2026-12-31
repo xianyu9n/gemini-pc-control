@@ -106,6 +106,7 @@ class ValidationResult:
 
     ok: bool
     issues: tuple[ValidationIssue, ...] = field(default_factory=tuple)
+    imported_modules: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def summary(self) -> str:
@@ -128,6 +129,7 @@ class ScriptValidationError(ValueError):
 class _AstPolicyVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
         self.issues: list[ValidationIssue] = []
+        self.imported_modules: set[str] = set()
         self.node_count = 0
 
     def _add(self, node: ast.AST, code: str, message: str) -> None:
@@ -164,6 +166,8 @@ class _AstPolicyVisitor(ast.NodeVisitor):
                     "forbidden_import",
                     f"禁止导入模块: {mod_name}",
                 )
+            else:
+                self.imported_modules.add(mod_name)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         self.node_count += 1
@@ -174,6 +178,7 @@ class _AstPolicyVisitor(ast.NodeVisitor):
         if mod_name not in ALLOWED_MODULES:
             self._add(node, "forbidden_import", f"禁止导入模块: {mod_name or '<empty>'}")
             return
+        valid_import = False
         for alias in node.names:
             if alias.name == "*":
                 self._add(node, "forbidden_import", f"禁止使用通配符导入: from {mod_name} import *")
@@ -184,6 +189,10 @@ class _AstPolicyVisitor(ast.NodeVisitor):
                     "forbidden_import",
                     f"pathlib 仅允许导入 PurePath / PureWindowsPath，禁止导入: {alias.name}",
                 )
+                continue
+            valid_import = True
+        if valid_import:
+            self.imported_modules.add(mod_name)
 
     def _check_attr_name(self, node: ast.AST, attr: str) -> None:
         if attr.startswith("__"):
@@ -261,4 +270,4 @@ def validate_script(script: str) -> ValidationResult:
     visitor.visit(tree)
     if visitor.issues:
         return ValidationResult(ok=False, issues=tuple(visitor.issues))
-    return ValidationResult(ok=True)
+    return ValidationResult(ok=True, imported_modules=tuple(sorted(visitor.imported_modules)))
