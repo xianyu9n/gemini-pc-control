@@ -21,9 +21,11 @@ import secrets
 import stat as stat_mod
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing, suppress
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 import re2
 from mcp.server.mcpserver import MCPServer
@@ -45,6 +47,7 @@ MAX_SEARCH_FILES = 5000
 MAX_SEARCH_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_SEARCH_SECONDS = 10.0
 DEFAULT_TAIL_CHARS = 200
+_SEARCH_OPEN_LIMIT = 4
 _READ_CHUNK_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1024 * 1024
 
@@ -631,6 +634,79 @@ def _compile_bytes_literal_prefilter(needle_lower: str) -> SafeBytesRegexPattern
     return compiled
 
 
+def _search_streams(
+    deps: ToolDeps, root: Path, deadline: float, capacity: Callable[[], int], expired: Callable[[], bool],
+) -> Generator[tuple[os.DirEntry[str], BinaryIO | None], None, None]:
+    """Overlap cold opens only. The caller owns each yielded stream, in BFS order."""
+    def open_entry(item: os.DirEntry[str]) -> BinaryIO | None:
+        try:
+            st = item.stat(follow_symlinks=False)
+            if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
+                return None
+            if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
+                return None
+            if time.monotonic() < deadline:
+                return Path(item.path).open("rb")
+        except OSError:
+            pass
+        return None
+
+    pending: deque[tuple[os.DirEntry[str], Future[BinaryIO | None]]] = deque()
+
+    def take_first() -> tuple[os.DirEntry[str], BinaryIO | None]:
+        entry, future = pending.popleft()
+        return entry, future.result()
+
+    queue = deque([root])
+    with ThreadPoolExecutor(max_workers=_SEARCH_OPEN_LIMIT, thread_name_prefix="search-open") as pool:
+        try:
+            while queue:
+                if expired():
+                    return
+                try:
+                    with os.scandir(queue.popleft()) as it:
+                        items = sorted(it, key=lambda item: item.name.lower())
+                except OSError:
+                    continue
+                for item in items:
+                    if expired():
+                        return
+                    try:
+                        if item.is_symlink():
+                            continue
+                        if item.is_dir(follow_symlinks=False):
+                            if item.name in SKIP_DIRS:
+                                continue
+                            st = item.stat(follow_symlinks=False)
+                            if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
+                                continue
+                            queue.append(Path(item.path))
+                            continue
+                    except OSError:
+                        continue
+                    limit = capacity()
+                    while pending and len(pending) >= limit:
+                        yield take_first()
+                        limit = capacity()
+                    if not limit:
+                        return
+                    if len(items) < _SEARCH_OPEN_LIMIT or limit == 1:
+                        yield item, open_entry(item)
+                    else:
+                        pending.append((item, pool.submit(open_entry, item)))
+                while pending:
+                    yield take_first()
+        finally:
+            # A result limit, a deadline or a consumer error can leave successful
+            # opens in the queue. No unread stream may outlive this search.
+            for _, future in pending:
+                if not future.cancel() and future.exception() is None:
+                    handle = future.result()
+                    if handle is not None:
+                        with suppress(OSError):
+                            handle.close()
+
+
 def search_files(
     deps: ToolDeps,
     query: str,
@@ -676,49 +752,34 @@ def search_files(
     truncate_reason: str | None = None
     deadline = time.monotonic() + MAX_SEARCH_SECONDS
 
-    queue: deque[Path] = deque([root])
-    while queue and not truncated:
+    def expired() -> bool:
+        nonlocal truncated, truncate_reason
         if time.monotonic() >= deadline:
             truncated = True
             truncate_reason = "time_budget"
-            break
-        current = queue.popleft()
-        try:
-            with os.scandir(current) as it:
-                items = sorted(it, key=lambda item: item.name.lower())
-        except OSError:
-            continue
-        for item in items:
-            if time.monotonic() >= deadline:
-                truncated = True
-                truncate_reason = "time_budget"
-                break
+            return True
+        return False
+
+    def capacity() -> int:
+        nonlocal truncated, truncate_reason
+        remaining = MAX_SEARCH_TOTAL_BYTES - total_read_bytes
+        if scanned >= MAX_SEARCH_FILES or remaining <= 0:
+            truncated = True
+            truncate_reason = "max_files" if scanned >= MAX_SEARCH_FILES else "max_bytes"
+            return 0
+        # Reserve a full file per outstanding open, even if its size changes.
+        return min(_SEARCH_OPEN_LIMIT, MAX_SEARCH_FILES - scanned, max(1, remaining // MAX_SEARCH_FILE_BYTES))
+
+    with closing(_search_streams(deps, root, deadline, capacity, expired)) as streams:
+        for item, handle in streams:
+            if handle is None:
+                if expired():
+                    break
+                continue
             try:
-                if item.is_symlink():
-                    continue
-                if item.is_dir(follow_symlinks=False):
-                    if item.name in SKIP_DIRS:
-                        continue
-                    st = item.stat(follow_symlinks=False)
-                    if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
-                        continue
-                    queue.append(Path(item.path))
-                    continue
-                if scanned >= MAX_SEARCH_FILES:
-                    truncated = True
-                    truncate_reason = "max_files"
-                    break
-                if total_read_bytes >= MAX_SEARCH_TOTAL_BYTES:
-                    truncated = True
-                    truncate_reason = "max_bytes"
-                    break
-                st = item.stat(follow_symlinks=False)
-                if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
-                    continue
-                if not stat_mod.S_ISREG(st.st_mode) or st.st_size > MAX_SEARCH_FILE_BYTES:
-                    continue
-                file_path = Path(item.path)
-                with file_path.open("rb") as handle:
+                with handle:
+                    if expired():
+                        break
                     head = handle.read(_READ_CHUNK_BYTES)
                     total_read_bytes += len(head)
                     if b"\x00" in head:
@@ -788,9 +849,7 @@ def search_files(
                         while pos != -1:
                             line_no += text.count("\n", scan_pos, pos)
                             if line_no >= next_deadline_line:
-                                if time.monotonic() >= deadline:
-                                    truncated = True
-                                    truncate_reason = "time_budget"
+                                if expired():
                                     break
                                 next_deadline_line = (
                                     (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
@@ -843,9 +902,7 @@ def search_files(
                             break
                         line_no += text.count("\n", scan_pos, start)
                         if line_no >= next_deadline_line:
-                            if time.monotonic() >= deadline:
-                                truncated = True
-                                truncate_reason = "time_budget"
+                            if expired():
                                 break
                             next_deadline_line = (
                                 (line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
@@ -884,9 +941,7 @@ def search_files(
                             cur_line_no = line_no
                             while True:
                                 if cur_line_no >= next_deadline_line:
-                                    if time.monotonic() >= deadline:
-                                        truncated = True
-                                        truncate_reason = "time_budget"
+                                    if expired():
                                         break
                                     next_deadline_line = (
                                         (cur_line_no // _SEARCH_DEADLINE_LINE_STRIDE) + 1
@@ -930,9 +985,7 @@ def search_files(
 
                 if use_fallback:
                     for number, line in enumerate(text.splitlines(), 1):
-                        if (number & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and time.monotonic() >= deadline:
-                            truncated = True
-                            truncate_reason = "time_budget"
+                        if (number & (_SEARCH_DEADLINE_LINE_STRIDE - 1)) == 0 and expired():
                             break
                         matched = (
                             needle_lower in line.lower()
