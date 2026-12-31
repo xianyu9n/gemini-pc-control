@@ -762,5 +762,3 @@ async def test_runner_lazy_imports_support_requested_modules_and_fallback(tmp_pa
     )
     assert fallback_res.ok, fallback_res.to_dict()
     assert fallback_res.emitted == {"month": 6, "name": "y.py"}
-
-

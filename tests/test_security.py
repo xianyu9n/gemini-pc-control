@@ -4181,5 +4181,3 @@ def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_rep
         assert secret not in summary.summary, (cmd, summary)
         assert "with spaces" not in summary.summary, (cmd, summary)
         assert extra_calls == 0, (cmd, extra_calls)
-
-

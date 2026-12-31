@@ -1777,7 +1777,3 @@ async def test_search_files_bytes_prefilter_skips_decode_and_lower_on_non_matchi
     assert [(m["relative"], m["line"]) for m in res_hit["matches"]] == [("03_utf8_hit.txt", 2)]
     assert decode_calls == 1
     assert lower_calls == 1
-
-
-
-

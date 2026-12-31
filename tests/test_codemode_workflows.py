@@ -1453,7 +1453,3 @@ async def test_write_text_dry_run_does_not_hold_write_lock(mcp: McpEnv, monkeypa
         )
     if bridge.journal is not None:
         bridge.journal.finish(rollback=True)
-
-
-
-

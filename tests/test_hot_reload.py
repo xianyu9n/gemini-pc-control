@@ -721,6 +721,3 @@ async def test_supervisor_dashboard_returns_worker_non_200_verbatim(settings: Se
     header_map = {k.lower(): v for k, v in start["headers"]}
     assert header_map[b"cache-control"] == b"no-store"
     assert body["body"] == b'{"detail":"worker rejected"}'
-
-
-

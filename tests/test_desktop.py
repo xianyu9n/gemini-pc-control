@@ -857,7 +857,3 @@ async def test_panel_uses_batched_dashboard_snapshot(desktop: DesktopEnv) -> Non
     assert "refreshDashboard('boot', true)" in html
     assert "refreshDashboard('resume', false)" in html
     assert "applyReloadUnsupported(true)" in html
-
-
-
-
