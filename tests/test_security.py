@@ -1383,6 +1383,86 @@ def test_op_glob_prefilters_before_stat_zero_relpath_and_enforces_security(
     assert counts["stat"] == 0
 
 
+def test_op_glob_and_grep_literal_prefix_blocks_skip_dirs_symlinks_and_protected(
+    tmp_path: Path, settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.bridge import WorkspaceBridge
+    from src.mcp_server.common import ToolDeps
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    outside = (tmp_path / "outside_prefix_escape").resolve()
+    outside.mkdir(parents=True, exist_ok=True)
+    (outside / "sub").mkdir(exist_ok=True)
+    (outside / "sub" / "leak.py").write_text("SECRET_PREFIX_TOKEN\n", encoding="utf-8")
+
+    # 1. SKIP_DIRS intermediate directory (.git/sub/*.py)
+    git_sub = ws / ".git" / "sub"
+    git_sub.mkdir(parents=True)
+    (git_sub / "hook.py").write_text("SECRET_PREFIX_TOKEN\n", encoding="utf-8")
+
+    # 2. Protected intermediate directory (.env_vault/sub/*.py)
+    env_sub = ws / ".env_vault" / "sub"
+    env_sub.mkdir(parents=True)
+    (env_sub / "cfg.py").write_text("SECRET_PREFIX_TOKEN\n", encoding="utf-8")
+
+    # 3. Real directory simulating a Windows reparse point / junction
+    reparse_sub = ws / "reparse_prefix" / "sub"
+    reparse_sub.mkdir(parents=True)
+    (reparse_sub / "junc.py").write_text("SECRET_PREFIX_TOKEN\n", encoding="utf-8")
+
+    # 4. Symlinked intermediate prefix directory (when OS supports symlinks)
+    sym_link = ws / "sym_prefix"
+    has_symlink = False
+    try:
+        sym_link.symlink_to(outside, target_is_directory=True)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+
+    deps = ToolDeps.build(settings, store)
+    bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
+
+    orig_reparse = bridge_mod._is_reparse_or_symlink
+
+    def fake_reparse(path: Path | str, *, st: os.stat_result | None = None) -> bool:
+        if Path(str(path)).name == "reparse_prefix":
+            return True
+        return orig_reparse(path, st=st)
+
+    monkeypatch.setattr(bridge_mod, "_is_reparse_or_symlink", fake_reparse)
+
+    scandir_calls: list[Path] = []
+    orig_scandir = os.scandir
+
+    def spy_scandir(path: os.PathLike[str] | str) -> object:
+        scandir_calls.append(Path(path).resolve())
+        return orig_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+
+    blocked_patterns = [
+        ".git/sub/*.py",
+        ".env_vault/sub/*.py",
+        "reparse_prefix/sub/*.py",
+    ]
+    if has_symlink:
+        blocked_patterns.append("sym_prefix/sub/*.py")
+
+    for relative in blocked_patterns:
+        assert bridge._op_glob({"pattern": relative, "root": "."}) == []
+        assert bridge._op_grep({"pattern": "SECRET_PREFIX_TOKEN", "path": ".", "file_glob": relative}) == []
+        pat = "/" + relative
+        scandir_calls.clear()
+        assert bridge._op_glob({"pattern": pat, "root": "."}) == []
+        assert scandir_calls == [], f"blocked glob {pat!r} should not fall back to os.scandir"
+
+        scandir_calls.clear()
+        assert bridge._op_grep({"pattern": "SECRET_PREFIX_TOKEN", "path": ".", "file_glob": pat}) == []
+        assert scandir_calls == [], f"blocked grep {pat!r} should not fall back to os.scandir"
+
+
 # ---------------------------------------------------------------------------
 # Unified shell tokenization & wrapper unwrapping regression tests
 # ---------------------------------------------------------------------------

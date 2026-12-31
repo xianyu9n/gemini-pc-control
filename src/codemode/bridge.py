@@ -424,10 +424,23 @@ def _normalize_glob_pattern(pattern: str) -> str:
     return pattern.replace("\\", "/").strip()
 
 
+_GLOB_WILDCARD_CHARS = frozenset("*?[")
+
+
+def _is_literal_relative_dir(dir_pat: str) -> bool:
+    if not dir_pat or dir_pat.startswith("/") or "//" in dir_pat:
+        return False
+    if any(ch in _GLOB_WILDCARD_CHARS for ch in dir_pat):
+        return False
+    return all(seg not in (".", "..") for seg in dir_pat.split("/"))
+
+
 def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> bool:
     pat = pattern if normalized else _normalize_glob_pattern(pattern)
     if not pat:
         return True
+    if pat.startswith("/"):
+        return fnmatch.fnmatch(rel_posix, pat[1:])
     if "/" not in pat:
         if pat.startswith("*"):
             return fnmatch.fnmatch(rel_posix, pat)
@@ -450,12 +463,19 @@ def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> 
         return True
     if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
         return True
-    last_pat = pat[pat.rfind("/") + 1 :]
+    last_slash = pat.rfind("/")
+    last_pat = pat[last_slash + 1 :]
     if last_pat and last_pat != "**":
         slash = rel_posix.rfind("/")
         name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
         if not fnmatch.fnmatch(name, last_pat):
             return False
+        dir_pat = pat[:last_slash]
+        if _is_literal_relative_dir(dir_pat):
+            parent = rel_posix[:slash] if slash != -1 else ""
+            if os.name == "nt":
+                parent, dir_pat = parent.lower(), dir_pat.lower()
+            return parent == dir_pat or parent.endswith(f"/{dir_pat}")
     # Also support PurePosixPath.match for multi-segment relative patterns like "sub/*.py"
     try:
         if PurePosixPath(rel_posix).match(pat):
@@ -727,9 +747,9 @@ class WorkspaceBridge:
             "help": "ws.help(topic='') -> API signatures, 'sandbox' rules, or one method",
             "sandbox": sandbox_rules,
             "list_dir": "ws.list_dir(path='.', max_depth=3, max_entries=200)",
-            "glob": "ws.glob(pattern, root='.', max_results=500)",
+            "glob": "ws.glob(pattern, root='.', max_results=500) — leading / anchors pattern to root",
             "read_text": "ws.read_text(path, start_line=None, end_line=None, max_bytes=None)",
-            "grep": "ws.grep(pattern, path='.', is_regex=False, max_results=200, file_glob=None)",
+            "grep": "ws.grep(pattern, path='.', is_regex=False, max_results=200, file_glob=None) — leading / anchors file_glob to path",
             "git_status": "ws.git_status()",
             "git_diff": "ws.git_diff(path=None, staged=False)",
             "load_state": "ws.load_state(key) -> scoped JSON or None; expires or clears on restart",
@@ -773,6 +793,33 @@ class WorkspaceBridge:
         max_entries = int(params.get("max_entries", 200))
         return list_directory(self.deps, str(target), max_depth=max_depth, max_entries=max_entries)
 
+    def _glob_start(self, root: Path, pattern: str | None) -> Path | None:
+        """Only an explicit leading slash excludes matches below other parents."""
+        if not pattern or not pattern.startswith("/"):
+            return root
+        current = root
+        for segment in pattern[1:].split("/")[:-1]:
+            if any(ch in _GLOB_WILDCARD_CHARS for ch in segment):
+                break
+            if not segment or segment in (".", "..") or ":" in segment or "\x00" in segment:
+                return None
+            candidate = current / segment
+            try:
+                st = candidate.lstat()
+                if not stat_mod.S_ISDIR(st.st_mode) or _is_reparse_or_symlink(candidate, st=st):
+                    return None
+                # Recover the on-disk name on Windows, including for mixed-case queries.
+                actual = candidate.resolve(strict=True)
+            except (OSError, RuntimeError):
+                return None
+            if (
+                actual != candidate or actual.name in SKIP_DIRS
+                or self.deps.sandbox.is_protected_resolved(actual)
+            ):
+                return None
+            current = actual
+        return current
+
     def _op_glob(self, params: dict[str, Any]) -> list[str]:
         pattern = _normalize_glob_pattern(str(params.get("pattern") or ""))
         if not pattern:
@@ -787,7 +834,12 @@ class WorkspaceBridge:
         matches: list[str] = []
         root_rel = _normalize_rel(root, self.workspace_root)
         ws_root_prefix = "" if root_rel == "." else f"{root_rel}/"
-        queue: deque[tuple[Path, str, str]] = deque([(root, "", ws_root_prefix)])
+        start = self._glob_start(root, pattern)
+        if start is None:
+            return matches
+        prefix = "" if start == root else start.relative_to(root).as_posix() + "/"
+        queue = deque([(start, prefix, ws_root_prefix + prefix)])
+        preferred = os.path.normcase(pattern) if "/" in pattern and not pattern.startswith("/") else ""
         scanned = 0
         while queue and len(matches) < max_results and scanned < MAX_SEARCH_FILES:
             current, root_prefix, ws_prefix = queue.popleft()
@@ -808,7 +860,14 @@ class WorkspaceBridge:
                         st = item.stat(follow_symlinks=False)
                         if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
                             continue
-                        queue.append((Path(item.path), f"{root_prefix}{item.name}/", f"{ws_prefix}{item.name}/"))
+                        child = f"{root_prefix}{item.name}/"
+                        node = (Path(item.path), child, f"{ws_prefix}{item.name}/")
+                        # Prioritize the literal prefix within the file budget without
+                        # excluding other directories that could contain suffix matches.
+                        if preferred and preferred.startswith(os.path.normcase(child)):
+                            queue.appendleft(node)
+                        else:
+                            queue.append(node)
                     else:
                         scanned += 1
                         rel = f"{root_prefix}{item.name}"
@@ -905,8 +964,10 @@ class WorkspaceBridge:
                 return
             if ws_rel is None:
                 ws_rel = _normalize_rel(file_path, self.workspace_root)
-            if not glob_checked and file_glob and not _matches_glob(ws_rel, file_glob, normalized=True):
-                return
+            if not glob_checked and file_glob:
+                name = file_path.name if file_glob.startswith("/") else ws_rel
+                if not _matches_glob(name, file_glob, normalized=True):
+                    return
             if st is None:
                 try:
                     st = file_path.stat()
@@ -1088,7 +1149,12 @@ class WorkspaceBridge:
 
         root_rel = _normalize_rel(root, self.workspace_root)
         root_prefix = "" if root_rel == "." else f"{root_rel}/"
-        queue: deque[tuple[Path, str]] = deque([(root, root_prefix)])
+        start = self._glob_start(root, file_glob)
+        if start is None:
+            return matches
+        start_prefix = "" if start == self.workspace_root else start.relative_to(self.workspace_root).as_posix() + "/"
+        match_offset = len(root_prefix) if file_glob and file_glob.startswith("/") else 0
+        queue = deque([(start, start_prefix)])
         while (
             queue
             and len(matches) < max_results
@@ -1123,7 +1189,7 @@ class WorkspaceBridge:
                             continue
                         queue.append((Path(item.path), f"{ws_rel}/"))
                     else:
-                        if file_glob and not _matches_glob(ws_rel, file_glob, normalized=True):
+                        if file_glob and not _matches_glob(ws_rel[match_offset:], file_glob, normalized=True):
                             continue
                         st = item.stat(follow_symlinks=False)
                         if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
