@@ -11,7 +11,7 @@ Give Gemini direct, auditable access to your Windows PC (files, shells, screensh
 ![MCP 2.3](https://img.shields.io/badge/Protocol-MCP%202.3-111827?style=flat-square)
 ![OAuth 2.1](https://img.shields.io/badge/Auth-OAuth%202.1%20%2B%20DCR-0F766E?style=flat-square)
 
-[Why](#why) · [Quick Start](#quick-start) · [Security Model](#security-model) · [Available Tools](#available-mcp-tools) · [Architecture](#architecture) · [Development](#development)
+[Why](#why) · [Quick Start](#quick-start) · [Security Model](#security-model) · [Available Tools](#available-mcp-tools) · [Architecture](#architecture) · [Development](#development) · [Benchmarks](benchmarks/PERFORMANCE.md)
 
 ## Why
 
@@ -19,11 +19,11 @@ Cloud Gemini cannot read your local repositories, run local tests, or inspect yo
 
 Gemini PC Control solves both problems by pairing **zero-VPS tunneling** (Tailscale Funnel or ngrok, with periodic watchdog auto-recovery) with a **security-first local MCP runtime**:
 
-- **Zero-VPS OAuth 2.1**: Supports Dynamic Client Registration (DCR), optional static clients, and refresh-token rotation with a configurable replay grace window (`REPLAY_GRACE_SECONDS`).
-- **Dual-Port Isolation**: Separates the tunneled public MCP/OAuth endpoint from the local-only Web control panel (protected by bootstrap authentication before minting admin session cookies), so admin controls are never exposed to the internet.
-- **Layered Approval & Undo**: Every operation passes through a workspace path sandbox (blocking `.git` writes and symlink escapes), unified lexical command guard and static classifier, desktop/PIN approval gate, JSONL audit log with secret redaction, and tracked file-edit rollback.
-- **Sandboxed Python Code Mode & Linux Wasm Sandbox**: Multi-file analysis and batch refactoring run inside a restricted Python guest constrained by AST validation, Windows Job Objects, output guards, and transactional rollback; `run_linux_sandbox` adds an offline, ephemeral, read-only Linux environment (BusyBox / Alpine via `unkernel`).
-- **Blue-Green Hot Reload**: Editing `src/` automatically triggers zero-downtime reloads in both desktop and headless watch modes.
+- **Zero-VPS OAuth 2.1** — Supports Dynamic Client Registration (DCR), optional static clients, and refresh-token rotation with a configurable replay grace window (`REPLAY_GRACE_SECONDS`).
+- **Dual-Port Isolation** — Separates the tunneled public MCP/OAuth endpoint from the local-only Web control panel (protected by bootstrap authentication before minting admin session cookies), so admin controls are never exposed to the internet.
+- **Layered Approval & Undo** — Workspace checks restrict file access. Shell calls pass through a command guard and risk classifier. The control panel shows redacted audit records and available undo snapshots.
+- **Sandboxed Python Code Mode & Linux Wasm Sandbox** — Code Mode uses AST validation, Windows Job Objects and output limits. Select atomic mode for transactional rollback. `run_linux_sandbox` provides an ephemeral, offline Linux environment with a read-only workspace (BusyBox / Alpine via `unkernel`).
+- **Blue-Green Hot Reload** — In desktop and headless watch modes, edits to `src/` start a replacement worker. The gateway switches new requests to the ready worker while the old worker drains.
 
 **Who it is for**: Windows developers and power users who want Gemini to read, edit, test, and orchestrate local workspaces safely.  
 **Who it is not for**: macOS/Linux hosts (Code Mode and desktop controls rely on Windows Job Objects and WebView2) or unattended servers that require zero human approval.
@@ -89,17 +89,26 @@ Stop both the server and tunnel cleanly with `.\stop.bat`. Once running, registe
 
 ### 4. First test in Gemini
 
-- **Read-only check (runs immediately)**: Ask Gemini to inspect your system status or list files in one of your allowlisted `DEFAULT_WORKSPACES`.
-- **Multi-step write task (leased approval)**: Ask Gemini to request a scoped work lease (`request_work_lease`) for a workspace, approve it once with your PIN, and let it edit files and run tests without repeated prompts.
+- **Read-only check** — Ask Gemini to list files in one of your configured workspaces.
+- **Preview a change** — Ask Gemini to use `run_workspace_script` with `access_mode="read_write"` and `dry_run=true`. Review the diff before allowing writes.
 
 ## Security Model
 
-| Risk Tier | Examples | Enforcement |
+The default sandbox limits file access to configured workspaces. Protected paths remain blocked in full-disk mode. For example, the service rejects writes to its own directory unless you enable `ALLOW_SELF_EDIT`. A PIN cannot override a sandbox denial.
+
+The server evaluates each call before choosing an approval path. A single tool can have different risk levels depending on its arguments.
+
+| Effective risk | Examples | What happens |
 | :--- | :--- | :--- |
-| **Read-Only** | `list_directory`, `read_file`, `search_files`, `run_readonly_workspace_script`, `run_linux_sandbox` | Path-sandboxed to `DEFAULT_WORKSPACES` (filtering protected files/symlinks, linear-time `google-re2` search, hardened read-only Git); auto-allowed by default. |
-| **Reversible Write / Dev** | `write_file`, `edit_file`, `run_workspace_script`, dev shell commands | Requires approval or an active scoped work lease (1-60 min). File writes record undo checkpoints. |
-| **Privacy-Sensitive** | `take_screenshot` | Isolated `screen_capture` capability (never included in `all_high_risk`); toggleable in `/ui`. |
-| **Critical / High-Risk** | Destructive commands, self-edit (`ALLOW_SELF_EDIT=false` by default), security changes | Always requires explicit two-stage PIN confirmation via `confirm_pending_action`. |
+| `read_only` | File searches, read-only scripts, Code Mode dry runs | Runs automatically after the applicable checks. |
+| `reversible_write` | Ordinary `write_file` and `edit_file` calls inside a workspace | Runs automatically. Check the result for an `undo_id` when an undo snapshot is available. |
+| `high_risk` | Some shell commands and background tasks | Runs automatically by default after local checks. Optional offline review can deny the call or ask for confirmation. |
+| `critical` | Writes to critical targets, issuing a work lease | Returns a pending proposal. Execution requires a second call to `confirm_pending_action` with the approval ID and the user's PIN. |
+
+**Scoped leases.** Use `request_work_lease` to request only the capabilities you need for 1–60 minutes. Review the scope before approving with your PIN. Any action that still resolves to `critical` requires its own PIN confirmation.
+
+- To apply Code Mode writes, confirm one run with your PIN or request a lease covering the workspace with `workspace_script`. Ask for this capability explicitly when using `request_work_lease`.
+- A screenshot requires a PIN unless a matching lease explicitly includes `screen_capture`. The `all_high_risk` capability excludes screenshots. You can disable `take_screenshot` in `/ui`.
 
 ## Available MCP Tools
 
@@ -111,6 +120,16 @@ Stop both the server and tunnel cleanly with `.\stop.bat`. Once running, registe
 | **Binary & Transfer** | `read_binary_file`, `write_binary_file`, `download_url_to_workspace` (SSRF-checked per redirect) |
 | **System & Screen** | `get_system_status`, `take_screenshot` |
 | **Approvals & Leases** | `confirm_pending_action`, `request_work_lease` |
+
+### Searching in Code Mode
+
+A relative pattern can match a suffix anywhere below the search directory. A leading `/` anchors the pattern to the directory selected by `root` for `ws.glob` or `path` for `ws.grep`. `ws.glob` returns workspace-relative paths. Each `ws.grep` result includes a workspace-relative `path` field.
+
+```python
+ws.glob("sub/*.py", root="src")     # Matches src/sub/a.py and src/pkg/sub/b.py
+ws.glob("/sub/*.py", root="src")    # Excludes src/pkg/sub/b.py
+ws.grep("TODO", path="src", file_glob="/sub/*.py")
+```
 
 ## Architecture
 
@@ -126,6 +145,10 @@ flowchart LR
     S --> LS["Linux Wasm Sandbox (unkernel · Offline · RO /work)"]
     UI["Local-Only Admin Server (Bootstrap Auth)"] --> Panel["Web Control Panel (/ui) & Health (/api/ping)"]
 ```
+
+The local panel loads a batch snapshot from `/api/dashboard` on startup and resume. It applies server-sent events from `/api/events`, ignores stale responses and reuses unchanged rows so open task logs stay visible.
+
+For large cancelled calls, the audit log can estimate I/O from a bounded sample. The panel prefixes byte counts that include estimates with **约** (approximately). In audit data, check `io_estimated` for individual calls and `estimated_calls` for totals.
 
 <details>
 <summary>Project layout</summary>
@@ -150,19 +173,23 @@ benchmarks/              # Security, protocol, and performance benchmarks
 
 ## Development
 
-Run the full CI quality gate locally:
+Install Node.js and make sure `node` is on `PATH` for the desktop tests. These tests run with Node.js 22. The optional Linux sandbox requires Node.js `>=24.20` and `unkernel`.
+
+Run the same checks as CI from the repository root.
 
 ```powershell
+uv sync --group dev
+node --version
 uv run ruff check src tests
 uv run mypy
 uv run pytest
 ```
 
-Run the security and protocol benchmark suite (see [`benchmarks/PERFORMANCE.md`](benchmarks/PERFORMANCE.md) for load suites and regression flags):
+Run the security and protocol tests, then check the hard limits across the six default benchmark suites. See [Benchmark results and methodology](benchmarks/PERFORMANCE.md) for measured results, comparisons and the optional `soak` and `sandbox` suites.
 
 ```powershell
 uv run pytest tests/test_benchmarks.py
-uv run python -m benchmarks.run
+uv run python -m benchmarks.run --suite all --fail-on-redline
 ```
 
 ## Contributing & Security
