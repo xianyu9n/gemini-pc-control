@@ -1450,7 +1450,10 @@ def test_op_glob_and_grep_literal_prefix_blocks_skip_dirs_symlinks_and_protected
     if has_symlink:
         blocked_patterns.append("sym_prefix/sub/*.py")
 
-    for pat in blocked_patterns:
+    for relative in blocked_patterns:
+        assert bridge._op_glob({"pattern": relative, "root": "."}) == []
+        assert bridge._op_grep({"pattern": "SECRET_PREFIX_TOKEN", "path": ".", "file_glob": relative}) == []
+        pat = "/" + relative
         scandir_calls.clear()
         assert bridge._op_glob({"pattern": pat, "root": "."}) == []
         assert scandir_calls == [], f"blocked glob {pat!r} should not fall back to os.scandir"

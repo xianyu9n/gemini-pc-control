@@ -180,7 +180,11 @@ def test_op_glob_output_parity_root_and_nested_zero_relpath(
     sub_matches = bridge._op_glob({"pattern": "sub/*.py", "root": "pkg"})
     assert sub_matches == ["pkg/sub/beta.py"]
     assert counts["relpath"] == 0
-    # Prefix pruning jumps directly to pkg/sub (0 scandir dir stats) + 1 matching file (pkg/sub/beta.py)
+    assert counts["stat"] == 2  # directory + matching file for a suffix search
+    counts["stat"] = 0
+    assert bridge._op_glob({"pattern": "/sub/*.py", "root": "pkg"}) == sub_matches
+    assert counts["relpath"] == 0
+    # Explicit prefix pruning jumps directly to pkg/sub.
     assert counts["stat"] == 1
 
     # Deeper nested root="pkg/sub"
@@ -190,6 +194,51 @@ def test_op_glob_output_parity_root_and_nested_zero_relpath(
     assert deep_matches == ["pkg/sub/beta.py"]
     assert counts["relpath"] == 0
     assert counts["stat"] == 1
+
+
+@pytest.mark.parametrize("root", [".", "src"])
+@pytest.mark.parametrize("api", ["glob", "grep"])
+def test_literal_glob_keeps_suffix_matches_when_top_level_changes(
+    mcp: McpEnv, root: str, api: str,  # noqa: F811
+) -> None:
+    base = mcp.workspace / root
+    nested = base / "pkg/sub/a.py"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("hello", encoding="utf-8")
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    def search() -> list[str]:
+        if api == "glob":
+            return bridge._op_glob({"root": root, "pattern": "sub/*.py"})
+        hits = bridge._op_grep({"path": root, "pattern": "hello", "file_glob": "sub/*.py"})
+        return [hit["path"] for hit in hits]
+
+    nested_name = nested.relative_to(mcp.workspace).as_posix()
+    assert search() == [nested_name]
+    direct = base / "sub/B.py"
+    direct.parent.mkdir()
+    assert search() == [nested_name]
+    direct.write_text("hello", encoding="utf-8")
+    assert search() == [direct.relative_to(mcp.workspace).as_posix(), nested_name]
+
+
+@pytest.mark.parametrize("root", [".", "src"])
+@pytest.mark.parametrize("api", ["glob", "grep"])
+def test_literal_glob_paths_use_disk_case(mcp: McpEnv, root: str, api: str) -> None:  # noqa: F811
+    target = mcp.workspace / root / "sub/B.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("hello", encoding="utf-8")
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    pattern = "SUB/*.py" if os.name == "nt" else "sub/*.py"
+    if api == "glob":
+        matches = bridge._op_glob({"root": root, "pattern": pattern})
+    else:
+        hits = bridge._op_grep({"path": root, "pattern": "hello", "file_glob": pattern})
+        matches = [hit["path"] for hit in hits]
+    assert matches == [target.relative_to(mcp.workspace).as_posix()]
+    assert bridge._op_glob({"root": root, "pattern": "/" + pattern}) == matches
+    anchored = bridge._op_grep({"path": root, "pattern": "hello", "file_glob": "/" + pattern})
+    assert [hit["path"] for hit in anchored] == matches
 
 
 def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_truncation(
@@ -222,7 +271,7 @@ def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_trunc
     monkeypatch.setattr(os, "scandir", spy_scandir)
 
     # 1. ws.glob on literal prefix visits only z_target/sub and never calls os.scandir on siblings
-    glob_matches = bridge._op_glob({"pattern": "z_target/sub/*.py", "root": "."})
+    glob_matches = bridge._op_glob({"pattern": "/z_target/sub/*.py", "root": "."})
     assert glob_matches == [
         "z_target/sub/mod_0.py",
         "z_target/sub/mod_1.py",
@@ -230,12 +279,12 @@ def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_trunc
     ]
     assert scanned_dirs == [target_sub.resolve()]
 
-    # 2. ws.grep with root="." and file_glob="z_target/sub/*.py" visits only z_target/sub
+    # 2. An anchored file_glob visits only z_target/sub
     scanned_dirs.clear()
     grep_matches = bridge._op_grep({
         "pattern": "NEEDLE_PREFIX_TEST",
         "path": ".",
-        "file_glob": "z_target/sub/*.py",
+        "file_glob": "/z_target/sub/*.py",
     })
     assert [m["path"] for m in grep_matches] == [
         "z_target/sub/mod_0.py",
@@ -244,12 +293,12 @@ def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_trunc
     ]
     assert scanned_dirs == [target_sub.resolve()]
 
-    # 3. ws.grep with nested path="z_target" aligns workspace-relative file_glob="z_target/sub/*.py"
+    # 3. The anchor is relative to the nested search root.
     scanned_dirs.clear()
     nested_grep = bridge._op_grep({
         "pattern": "NEEDLE_PREFIX_TEST",
         "path": "z_target",
-        "file_glob": "z_target/sub/*.py",
+        "file_glob": "/sub/*.py",
     })
     assert [m["path"] for m in nested_grep] == [
         "z_target/sub/mod_0.py",
@@ -258,7 +307,16 @@ def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_trunc
     ]
     assert scanned_dirs == [target_sub.resolve()]
 
-    # 4. Missing top-level prefix falls back to BFS so right-anchored suffix "sub/*.py" still matches
+    # Relative patterns must search every eligible parent, including with a nested path.
+    scanned_dirs.clear()
+    assert bridge._op_glob({"pattern": "z_target/sub/*.py", "root": "."}) == glob_matches
+    assert scanned_dirs == [ws, ws / "z_target", target_sub, *(ws / f"a_sibling_{i:02d}" for i in range(5))]
+    for root in (".", "z_target"):
+        assert bridge._op_grep({
+            "path": root, "pattern": "NEEDLE_PREFIX_TEST", "file_glob": "z_target/sub/*.py",
+        }) == grep_matches
+
+    # 4. A right-anchored suffix "sub/*.py" still matches
     scanned_dirs.clear()
     fallback_glob = bridge._op_glob({"pattern": "sub/*.py", "root": "."})
     assert fallback_glob == [
@@ -271,13 +329,16 @@ def test_op_glob_and_grep_literal_prefix_pruning_skips_siblings_and_avoids_trunc
     # 5. Prefix pruning avoids false truncation when sibling files exceed MAX_SEARCH_FILES
     monkeypatch.setattr(bridge_mod, "MAX_SEARCH_FILES", 10)
     scanned_dirs.clear()
-    untruncated = bridge._op_glob({"pattern": "z_target/sub/*.py", "root": "."})
+    untruncated = bridge._op_glob({"pattern": "/z_target/sub/*.py", "root": "."})
     assert untruncated == [
         "z_target/sub/mod_0.py",
         "z_target/sub/mod_1.py",
         "z_target/sub/mod_2.py",
     ]
     assert scanned_dirs == [target_sub.resolve()]
+    scanned_dirs.clear()
+    assert bridge._op_glob({"pattern": "z_target/sub/*.py", "root": "."}) == untruncated
+    assert scanned_dirs == [ws, ws / "z_target", target_sub, ws / "a_sibling_00", ws / "a_sibling_01"]
 
 
 async def test_git_status_and_git_diff_readonly(mcp: McpEnv) -> None:  # noqa: F811
