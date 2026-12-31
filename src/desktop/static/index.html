@@ -850,7 +850,85 @@ td.right { text-align:right; }
     el('reload-modal').className = 'overlay show';
   }
 
+  // ---------- DOM reconciliation helpers ----------
+  function setTextIfChanged(node, value) {
+    var next = value == null ? '' : String(value);
+    if (node.textContent !== next) node.textContent = next;
+  }
+
+  function setPropIfChanged(node, prop, value) {
+    if (node[prop] !== value) node[prop] = value;
+  }
+
+  function isEmptyPlaceholder(node) {
+    if (!node) return false;
+    if (node._isEmptyPlaceholder || node.className === 'empty') return true;
+    return node.tagName === 'TR' && node.firstChild && node.firstChild.className === 'empty';
+  }
+
+  function createEmptyDiv(message, styleOverrides) {
+    var empty = document.createElement('div');
+    empty.className = 'empty';
+    if (styleOverrides) {
+      Object.keys(styleOverrides).forEach(function (k) { empty.style[k] = styleOverrides[k]; });
+    }
+    empty.textContent = message;
+    return empty;
+  }
+
+  function reconcileKeyedChildren(container, map, orderedKeys, emptyFactory) {
+    var keep = {};
+    orderedKeys.forEach(function (k) { keep[k] = true; });
+    Object.keys(map).forEach(function (k) {
+      if (!keep[k]) {
+        var oldNode = map[k];
+        if (oldNode && oldNode.parentNode === container) container.removeChild(oldNode);
+        delete map[k];
+      }
+    });
+
+    if (!orderedKeys.length) {
+      if (container.children.length === 1 && isEmptyPlaceholder(container.firstChild)) {
+        return container.firstChild;
+      }
+      while (container.firstChild) container.removeChild(container.firstChild);
+      if (emptyFactory) {
+        var emptyNode = emptyFactory();
+        emptyNode._isEmptyPlaceholder = true;
+        container.appendChild(emptyNode);
+        return emptyNode;
+      }
+      return null;
+    }
+
+    var child = container.firstChild;
+    while (child) {
+      var next = child.nextSibling;
+      if (isEmptyPlaceholder(child)) container.removeChild(child);
+      child = next;
+    }
+
+    for (var i = 0; i < orderedKeys.length; i++) {
+      var node = map[orderedKeys[i]];
+      var expected = container.children[i];
+      if (expected !== node) container.insertBefore(node, expected || null);
+    }
+    return null;
+  }
+
+  function uniqueKey(base, seen, idx) {
+    var key = String(base != null ? base : idx);
+    if (seen[key]) key = key + '#' + idx;
+    seen[key] = true;
+    return key;
+  }
+
   // ---------- system ----------
+  var lastDiskSnap = null;
+  var lastProcSnap = null;
+  var diskRows = {};
+  var procRows = {};
+
   function refreshSystem() {
     return runGuarded('system', function () {
       return fetchJson(API + '/system?include_policy=0').then(renderSystem).catch(function () {});
@@ -870,93 +948,151 @@ td.right { text-align:right; }
     text('host-name', os.hostname || '-');
     text('uptime', (os.uptime_hours || 0) + ' 小时');
     text('process-count', data.process_count || 0);
+
     var disks = data.disks || [];
-    var body = el('disk-body');
-    body.textContent = '';
-    disks.forEach(function (disk) {
-      var tr = document.createElement('tr');
-      [disk.mountpoint, disk.total_gb + ' GB', disk.free_gb + ' GB', disk.percent + '%'].forEach(function (value, index) {
-        var td = document.createElement('td');
-        td.textContent = value;
-        if (index > 0) td.className = 'right';
-        tr.appendChild(td);
+    var diskSnap = JSON.stringify(disks);
+    if (diskSnap !== lastDiskSnap) {
+      lastDiskSnap = diskSnap;
+      var body = el('disk-body');
+      var diskKeys = [];
+      var seenDisks = {};
+      disks.forEach(function (disk, idx) {
+        var key = uniqueKey(disk.mountpoint, seenDisks, idx);
+        diskKeys.push(key);
+        var values = [disk.mountpoint, disk.total_gb + ' GB', disk.free_gb + ' GB', disk.percent + '%'];
+        var tr = diskRows[key];
+        if (!tr) {
+          tr = document.createElement('tr');
+          values.forEach(function (value, index) {
+            var td = document.createElement('td');
+            td.textContent = value;
+            if (index > 0) td.className = 'right';
+            tr.appendChild(td);
+          });
+          diskRows[key] = tr;
+        } else {
+          values.forEach(function (value, index) {
+            setTextIfChanged(tr.children[index], value);
+          });
+        }
       });
-      body.appendChild(tr);
-    });
-    var procBody = el('proc-body');
-    procBody.textContent = '';
-    (data.top_processes || []).forEach(function (item) {
-      var tr = document.createElement('tr');
-      [item.name, item.pid, item.memory_mb].forEach(function (value, index) {
-        var td = document.createElement('td');
-        td.textContent = value;
-        if (index === 2) td.className = 'right';
-        tr.appendChild(td);
+      reconcileKeyedChildren(body, diskRows, diskKeys, null);
+    }
+
+    var procs = data.top_processes || [];
+    var procSnap = JSON.stringify(procs);
+    if (procSnap !== lastProcSnap) {
+      lastProcSnap = procSnap;
+      var procBody = el('proc-body');
+      var procKeys = [];
+      var seenProcs = {};
+      procs.forEach(function (item, idx) {
+        var key = uniqueKey(item.pid, seenProcs, idx);
+        procKeys.push(key);
+        var values = [item.name, item.pid, item.memory_mb];
+        var tr = procRows[key];
+        if (!tr) {
+          tr = document.createElement('tr');
+          values.forEach(function (value, index) {
+            var td = document.createElement('td');
+            td.textContent = value;
+            if (index === 2) td.className = 'right';
+            tr.appendChild(td);
+          });
+          procRows[key] = tr;
+        } else {
+          values.forEach(function (value, index) {
+            setTextIfChanged(tr.children[index], value);
+          });
+        }
       });
-      procBody.appendChild(tr);
-    });
+      reconcileKeyedChildren(procBody, procRows, procKeys, null);
+    }
   }
 
   // ---------- tasks ----------
+  var lastTasksSnap = null;
+  var taskCards = {};
+
   function refreshTasks() {
     return runGuarded('tasks', function () {
       return fetchJson(API + '/tasks').then(function (data) {
         hasRunningTasks = Boolean(data && data.running > 0);
         text('task-running', data.running ? ('运行中 ' + data.running + ' 个') : '');
+        var tasks = (data.tasks || []).slice().reverse();
+        var tasksSnap = JSON.stringify(tasks);
+        if (tasksSnap === lastTasksSnap) return;
+        lastTasksSnap = tasksSnap;
+
         var container = el('task-list');
-        container.textContent = '';
-        if (!data.tasks || !data.tasks.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无后台任务';
-          container.appendChild(empty);
-          return;
-        }
-        data.tasks.slice().reverse().forEach(function (task) {
-          var box = document.createElement('div');
-          box.className = 'task';
-          var line = document.createElement('div');
-          line.className = 'line';
-          var badge = document.createElement('span');
-          badge.className = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
-          badge.textContent = task.status;
-          var cmd = document.createElement('span');
-          cmd.className = 'cmd';
-          cmd.textContent = task.command;
-          cmd.title = task.command;
-          var meta = document.createElement('span');
-          meta.className = 'k';
-          meta.textContent = task.shell + ' · ' + task.duration_sec + 's';
-          var view = document.createElement('button');
-          view.className = 'small ghost';
-          view.textContent = '日志';
-          var stop = document.createElement('button');
-          stop.className = 'small';
-          stop.textContent = '停止';
-          stop.disabled = task.status !== 'running';
-          stop.addEventListener('click', function () {
-            postJson(API + '/tasks/' + task.task_id + '/stop').then(function () {
-              toast('任务已停止');
-              refreshTasks();
-            }).catch(function (err) { toast(err.message); });
-          });
-          var tail = document.createElement('pre');
-          tail.style.display = 'none';
-          view.addEventListener('click', function () {
-            if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
-            fetchJson(API + '/tasks/' + task.task_id + '?tail_lines=200').then(function (detail) {
-              tail.textContent = detail.tail || '（暂无输出）';
-              tail.style.display = 'block';
-            }).catch(function (err) { toast(err.message); });
-          });
-          line.appendChild(badge);
-          line.appendChild(cmd);
-          line.appendChild(meta);
-          line.appendChild(view);
-          line.appendChild(stop);
-          box.appendChild(line);
-          box.appendChild(tail);
-          container.appendChild(box);
+        var orderedKeys = [];
+        var seenTasks = {};
+        tasks.forEach(function (task, idx) {
+          var key = uniqueKey(task.task_id, seenTasks, idx);
+          orderedKeys.push(key);
+          var badgeClass = 'pill ' + (task.status === 'running' ? 'ok' : task.status === 'stopped' ? 'warn' : '');
+          var metaText = task.shell + ' · ' + task.duration_sec + 's';
+          var stopDisabled = task.status !== 'running';
+          var box = taskCards[key];
+          if (!box) {
+            box = document.createElement('div');
+            box.className = 'task';
+            var line = document.createElement('div');
+            line.className = 'line';
+            var badge = document.createElement('span');
+            badge.className = badgeClass;
+            badge.textContent = task.status;
+            var cmd = document.createElement('span');
+            cmd.className = 'cmd';
+            cmd.textContent = task.command;
+            cmd.title = task.command;
+            var meta = document.createElement('span');
+            meta.className = 'k';
+            meta.textContent = metaText;
+            var view = document.createElement('button');
+            view.className = 'small ghost';
+            view.textContent = '日志';
+            var stop = document.createElement('button');
+            stop.className = 'small';
+            stop.textContent = '停止';
+            stop.disabled = stopDisabled;
+            var taskId = task.task_id;
+            stop.addEventListener('click', function () {
+              postJson(API + '/tasks/' + taskId + '/stop').then(function () {
+                toast('任务已停止');
+                refreshTasks();
+              }).catch(function (err) { toast(err.message); });
+            });
+            var tail = document.createElement('pre');
+            tail.style.display = 'none';
+            view.addEventListener('click', function () {
+              if (tail.style.display !== 'none') { tail.style.display = 'none'; return; }
+              fetchJson(API + '/tasks/' + taskId + '?tail_lines=200').then(function (detail) {
+                tail.textContent = detail.tail || '（暂无输出）';
+                tail.style.display = 'block';
+              }).catch(function (err) { toast(err.message); });
+            });
+            line.appendChild(badge);
+            line.appendChild(cmd);
+            line.appendChild(meta);
+            line.appendChild(view);
+            line.appendChild(stop);
+            box.appendChild(line);
+            box.appendChild(tail);
+            box._refs = { badge: badge, cmd: cmd, meta: meta, stop: stop, tail: tail };
+            taskCards[key] = box;
+          } else {
+            var refs = box._refs;
+            setPropIfChanged(refs.badge, 'className', badgeClass);
+            setTextIfChanged(refs.badge, task.status);
+            setTextIfChanged(refs.cmd, task.command);
+            setPropIfChanged(refs.cmd, 'title', task.command);
+            setTextIfChanged(refs.meta, metaText);
+            setPropIfChanged(refs.stop, 'disabled', stopDisabled);
+          }
+        });
+        reconcileKeyedChildren(container, taskCards, orderedKeys, function () {
+          return createEmptyDiv('暂无后台任务');
         });
       }).catch(function () {}).finally(function () {
         if (pollers.tasks) pollers.tasks.schedule();
@@ -968,6 +1104,10 @@ td.right { text-align:right; }
   var tokenStatsData = null;
   var tokenStatsScope = 'session';
   var tokenStatsTimer = null;
+  var lastTokenStatsSnap = null;
+  var lastTokenTrendSnap = null;
+  var lastTokenToolSnap = null;
+  var tokenToolRows = {};
 
   function formatInt(n) {
     return Number(n || 0).toLocaleString();
@@ -1011,6 +1151,10 @@ td.right { text-align:right; }
 
   function renderTokenStats() {
     if (!tokenStatsData) return;
+    var statsSnap = tokenStatsScope + '|' + JSON.stringify(tokenStatsData);
+    if (statsSnap === lastTokenStatsSnap) return;
+    lastTokenStatsSnap = statsSnap;
+
     var bucket = tokenStatsScope === 'ring' ? tokenStatsData.ring : tokenStatsData.session;
     var totals = (bucket && bucket.totals) || {};
     var cmp = (bucket && bucket.comparison) || {};
@@ -1040,81 +1184,123 @@ td.right { text-align:right; }
     );
 
     var recent = tokenStatsData.recent || [];
-    var trendEl = el('tok-trend');
-    trendEl.textContent = '';
-    if (!recent.length) {
-      var emptyTrend = document.createElement('div');
-      emptyTrend.className = 'empty';
-      emptyTrend.style.padding = '0';
-      emptyTrend.style.alignSelf = 'center';
-      emptyTrend.textContent = '暂无工具调用趋势';
-      trendEl.appendChild(emptyTrend);
-      text('tok-trend-meta', '');
-    } else {
-      var maxTok = 1;
-      recent.forEach(function (pt) {
-        if ((pt.est_total_tokens || 0) > maxTok) maxTok = pt.est_total_tokens;
-      });
-      text('tok-trend-meta', '近 ' + recent.length + ' 次 · 峰值 ~' + formatInt(maxTok) + ' tok');
-      recent.forEach(function (pt) {
-        var bar = document.createElement('div');
-        var cls = 'tok-bar';
-        if (pt.ok === false) cls += ' err';
-        else if (pt.category === 'codemode') cls += ' cm';
-        bar.className = cls;
-        var pct = Math.max(8, Math.round(((pt.est_total_tokens || 0) / maxTok) * 100));
-        bar.style.height = pct + '%';
-        bar.title =
-          formatLocalTime(pt.ts) + ' · ' + pt.tool +
-          '\n估算 Token: ~' + formatInt(pt.est_total_tokens || 0) +
-          ' (入参 ~' + formatInt(pt.est_request_tokens || 0) + ' / 出参 ~' + formatInt(pt.est_response_tokens || 0) + ')' +
-          '\nI/O 体积: ' + formatBytes((pt.request_bytes || 0) + (pt.response_bytes || 0)) +
-          (pt.duration_ms != null ? (' · ' + pt.duration_ms + 'ms') : '');
-        trendEl.appendChild(bar);
-      });
+    var trendSnap = JSON.stringify(recent);
+    if (trendSnap !== lastTokenTrendSnap) {
+      lastTokenTrendSnap = trendSnap;
+      var trendEl = el('tok-trend');
+      if (!recent.length) {
+        if (!(trendEl.children.length === 1 && isEmptyPlaceholder(trendEl.firstChild))) {
+          while (trendEl.firstChild) trendEl.removeChild(trendEl.firstChild);
+          var emptyTrend = createEmptyDiv('暂无工具调用趋势', { padding: '0', alignSelf: 'center' });
+          emptyTrend._isEmptyPlaceholder = true;
+          trendEl.appendChild(emptyTrend);
+        }
+        text('tok-trend-meta', '');
+      } else {
+        var tc = trendEl.firstChild;
+        while (tc) {
+          var tNext = tc.nextSibling;
+          if (isEmptyPlaceholder(tc)) trendEl.removeChild(tc);
+          tc = tNext;
+        }
+        var maxTok = 1;
+        recent.forEach(function (pt) {
+          if ((pt.est_total_tokens || 0) > maxTok) maxTok = pt.est_total_tokens;
+        });
+        text('tok-trend-meta', '近 ' + recent.length + ' 次 · 峰值 ~' + formatInt(maxTok) + ' tok');
+        for (var i = 0; i < recent.length; i++) {
+          var pt = recent[i];
+          var bar = trendEl.children[i];
+          if (!bar) {
+            bar = document.createElement('div');
+            trendEl.appendChild(bar);
+          }
+          var cls = 'tok-bar';
+          if (pt.ok === false) cls += ' err';
+          else if (pt.category === 'codemode') cls += ' cm';
+          setPropIfChanged(bar, 'className', cls);
+          var pct = Math.max(8, Math.round(((pt.est_total_tokens || 0) / maxTok) * 100)) + '%';
+          if (bar.style.height !== pct) bar.style.height = pct;
+          var barTitle =
+            formatLocalTime(pt.ts) + ' · ' + pt.tool +
+            '\n估算 Token: ~' + formatInt(pt.est_total_tokens || 0) +
+            ' (入参 ~' + formatInt(pt.est_request_tokens || 0) + ' / 出参 ~' + formatInt(pt.est_response_tokens || 0) + ')' +
+            '\nI/O 体积: ' + formatBytes((pt.request_bytes || 0) + (pt.response_bytes || 0)) +
+            (pt.duration_ms != null ? (' · ' + pt.duration_ms + 'ms') : '');
+          setPropIfChanged(bar, 'title', barTitle);
+        }
+        while (trendEl.children.length > recent.length) trendEl.removeChild(trendEl.lastChild);
+      }
     }
 
-    var tbody = el('tok-tool-body');
-    tbody.textContent = '';
     var rows = (bucket && bucket.by_tool) || [];
-    if (!rows.length) {
-      var trEmpty = document.createElement('tr');
-      var tdEmpty = document.createElement('td');
-      tdEmpty.colSpan = 8;
-      tdEmpty.className = 'empty';
-      tdEmpty.textContent = tokenStatsScope === 'session' ? '本次运行暂无工具调用' : '近期日志暂无工具调用';
-      trEmpty.appendChild(tdEmpty);
-      tbody.appendChild(trEmpty);
-      return;
-    }
-    rows.forEach(function (row) {
-      var tr = document.createElement('tr');
-      var tdName = document.createElement('td');
-      tdName.textContent = row.tool;
-      tr.appendChild(tdName);
+    var toolSnap = tokenStatsScope + '|' + JSON.stringify(rows);
+    if (toolSnap !== lastTokenToolSnap) {
+      lastTokenToolSnap = toolSnap;
+      var tbody = el('tok-tool-body');
+      var emptyMsg = tokenStatsScope === 'session' ? '本次运行暂无工具调用' : '近期日志暂无工具调用';
+      var toolKeys = [];
+      var seenTools = {};
+      rows.forEach(function (row, idx) {
+        var key = uniqueKey(row.tool, seenTools, idx);
+        toolKeys.push(key);
+        var tagCls = row.category === 'codemode' ? 'tag-cm' : 'tag-reg';
+        var tagText = row.category === 'codemode' ? 'Code Mode' : '常规';
+        var metrics = [
+          formatInt(row.calls),
+          '~' + formatInt(row.est_request_tokens),
+          '~' + formatInt(row.est_response_tokens),
+          '~' + formatInt(row.est_total_tokens),
+          '~' + row.avg_tokens_per_call,
+          formatBytes((row.request_bytes || 0) + (row.response_bytes || 0))
+        ];
+        var tr = tokenToolRows[key];
+        if (!tr) {
+          tr = document.createElement('tr');
+          var tdName = document.createElement('td');
+          tdName.textContent = row.tool;
+          tr.appendChild(tdName);
 
-      var tdCat = document.createElement('td');
-      var tag = document.createElement('span');
-      tag.className = row.category === 'codemode' ? 'tag-cm' : 'tag-reg';
-      tag.textContent = row.category === 'codemode' ? 'Code Mode' : '常规';
-      tdCat.appendChild(tag);
-      tr.appendChild(tdCat);
+          var tdCat = document.createElement('td');
+          var tag = document.createElement('span');
+          tag.className = tagCls;
+          tag.textContent = tagText;
+          tdCat.appendChild(tag);
+          tr.appendChild(tdCat);
 
-      [
-        formatInt(row.calls),
-        '~' + formatInt(row.est_request_tokens),
-        '~' + formatInt(row.est_response_tokens),
-        '~' + formatInt(row.est_total_tokens),
-        '~' + row.avg_tokens_per_call,
-        formatBytes((row.request_bytes || 0) + (row.response_bytes || 0))
-      ].forEach(function (val) {
-        var td = document.createElement('td');
-        td.className = 'right';
-        td.textContent = val;
-        tr.appendChild(td);
+          var metricCells = [];
+          metrics.forEach(function (val) {
+            var td = document.createElement('td');
+            td.className = 'right';
+            td.textContent = val;
+            tr.appendChild(td);
+            metricCells.push(td);
+          });
+          tr._refs = { tdName: tdName, tag: tag, metricCells: metricCells };
+          tokenToolRows[key] = tr;
+        } else {
+          var refs = tr._refs;
+          setTextIfChanged(refs.tdName, row.tool);
+          setPropIfChanged(refs.tag, 'className', tagCls);
+          setTextIfChanged(refs.tag, tagText);
+          metrics.forEach(function (val, mIdx) {
+            setTextIfChanged(refs.metricCells[mIdx], val);
+          });
+        }
       });
-      tbody.appendChild(tr);
-    });
+      var emptyRow = reconcileKeyedChildren(tbody, tokenToolRows, toolKeys, function () {
+        var trEmpty = document.createElement('tr');
+        var tdEmpty = document.createElement('td');
+        tdEmpty.colSpan = 8;
+        tdEmpty.className = 'empty';
+        tdEmpty.textContent = emptyMsg;
+        trEmpty.appendChild(tdEmpty);
+        return trEmpty;
+      });
+      if (emptyRow && emptyRow.firstChild) {
+        setTextIfChanged(emptyRow.firstChild, emptyMsg);
+      }
+    }
   }
 
   // ---------- audit ----------
@@ -1161,38 +1347,55 @@ td.right { text-align:right; }
     return item;
   }
 
+  var lastLeaseSnap = null;
+  var leaseRows = {};
+
   function refreshLeases() {
     return runGuarded('leases', function () {
       return fetchJson(API + '/leases').then(function (data) {
-        var container = el('lease-list');
-        container.textContent = '';
         var leases = data.leases || [];
         hasActiveLeases = leases.length > 0;
-        if (!leases.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无生效租约';
-          container.appendChild(empty);
-          return;
-        }
-        leases.forEach(function (lease) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
-          label.title = JSON.stringify(lease);
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.addEventListener('click', function () {
-            postJson(API + '/leases/' + encodeURIComponent(lease.lease_id) + '/revoke').then(function () {
-              toast('已撤销租约');
-              refreshLeases();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
+        var leaseSnap = JSON.stringify(leases);
+        if (leaseSnap === lastLeaseSnap) return;
+        lastLeaseSnap = leaseSnap;
+
+        var container = el('lease-list');
+        var orderedKeys = [];
+        var seenLeases = {};
+        leases.forEach(function (lease, idx) {
+          var key = uniqueKey(lease.lease_id, seenLeases, idx);
+          orderedKeys.push(key);
+          var labelText = (lease.summary || lease.lease_id) + ' · 剩余 ' + lease.remaining_sec + 's';
+          var labelTitle = JSON.stringify(lease);
+          var row = leaseRows[key];
+          if (!row) {
+            row = document.createElement('div');
+            row.className = 'ws-item';
+            var label = document.createElement('span');
+            label.textContent = labelText;
+            label.title = labelTitle;
+            var btn = document.createElement('button');
+            btn.className = 'small ghost';
+            btn.textContent = '撤销';
+            var leaseId = lease.lease_id;
+            btn.addEventListener('click', function () {
+              postJson(API + '/leases/' + encodeURIComponent(leaseId) + '/revoke').then(function () {
+                toast('已撤销租约');
+                refreshLeases();
+              }).catch(function (err) { toast(err.message); });
+            });
+            row.appendChild(label);
+            row.appendChild(btn);
+            row._refs = { label: label, btn: btn };
+            leaseRows[key] = row;
+          } else {
+            var refs = row._refs;
+            setTextIfChanged(refs.label, labelText);
+            setPropIfChanged(refs.label, 'title', labelTitle);
+          }
+        });
+        reconcileKeyedChildren(container, leaseRows, orderedKeys, function () {
+          return createEmptyDiv('暂无生效租约');
         });
       }).catch(function () {}).finally(function () {
         if (pollers.leases) {
@@ -1203,38 +1406,57 @@ td.right { text-align:right; }
     });
   }
 
+  var lastUndoSnap = null;
+  var undoRows = {};
+
   function refreshUndo() {
     return runGuarded('undo', function () {
       return fetchJson(API + '/undo').then(function (data) {
-        var container = el('undo-list');
-        container.textContent = '';
         var entries = (data.entries || []).slice(0, 8);
-        if (!entries.length) {
-          var empty = document.createElement('div');
-          empty.className = 'empty';
-          empty.textContent = '暂无快照记录';
-          container.appendChild(empty);
-          return;
-        }
-        entries.forEach(function (entry) {
-          var row = document.createElement('div');
-          row.className = 'ws-item';
-          var label = document.createElement('span');
-          label.textContent = entry.path + (entry.restored ? '（已撤销）' : '');
-          label.title = entry.path;
-          var btn = document.createElement('button');
-          btn.className = 'small ghost';
-          btn.textContent = '撤销';
-          btn.disabled = Boolean(entry.restored);
-          btn.addEventListener('click', function () {
-            postJson(API + '/undo/' + encodeURIComponent(entry.id)).then(function () {
-              toast('已回滚文件修改');
-              refreshUndo();
-            }).catch(function (err) { toast(err.message); });
-          });
-          row.appendChild(label);
-          row.appendChild(btn);
-          container.appendChild(row);
+        var undoSnap = JSON.stringify(entries);
+        if (undoSnap === lastUndoSnap) return;
+        lastUndoSnap = undoSnap;
+
+        var container = el('undo-list');
+        var orderedKeys = [];
+        var seenUndo = {};
+        entries.forEach(function (entry, idx) {
+          var key = uniqueKey(entry.id, seenUndo, idx);
+          orderedKeys.push(key);
+          var labelText = entry.path + (entry.restored ? '（已撤销）' : '');
+          var labelTitle = entry.path;
+          var isDisabled = Boolean(entry.restored);
+          var row = undoRows[key];
+          if (!row) {
+            row = document.createElement('div');
+            row.className = 'ws-item';
+            var label = document.createElement('span');
+            label.textContent = labelText;
+            label.title = labelTitle;
+            var btn = document.createElement('button');
+            btn.className = 'small ghost';
+            btn.textContent = '撤销';
+            btn.disabled = isDisabled;
+            var entryId = entry.id;
+            btn.addEventListener('click', function () {
+              postJson(API + '/undo/' + encodeURIComponent(entryId)).then(function () {
+                toast('已回滚文件修改');
+                refreshUndo();
+              }).catch(function (err) { toast(err.message); });
+            });
+            row.appendChild(label);
+            row.appendChild(btn);
+            row._refs = { label: label, btn: btn };
+            undoRows[key] = row;
+          } else {
+            var refs = row._refs;
+            setTextIfChanged(refs.label, labelText);
+            setPropIfChanged(refs.label, 'title', labelTitle);
+            setPropIfChanged(refs.btn, 'disabled', isDisabled);
+          }
+        });
+        reconcileKeyedChildren(container, undoRows, orderedKeys, function () {
+          return createEmptyDiv('暂无快照记录');
         });
       }).catch(function () {});
     });
