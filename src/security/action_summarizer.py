@@ -9,10 +9,9 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import urlparse
 
 from .command_classifier import _strip_exe
@@ -144,56 +143,59 @@ def _display_path(raw_path: Any, workspaces: Sequence[str] = ()) -> str:
     return resolved.as_posix()
 
 
-def _split_compound_commands(command: str, *, is_pwsh: bool = False) -> list[str]:
-    """Split a shell command by unquoted &&, ||, ;, and newlines."""
-    segments: list[str] = []
-    buf: list[str] = []
-    in_single = False
-    in_double = False
-    i = 0
-    n = len(command)
-    while i < n:
-        ch = command[i]
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            buf.append(ch)
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-            buf.append(ch)
-        elif ch == "\\" and not is_pwsh and not in_single and i + 1 < n:
-            buf.append(ch)
-            buf.append(command[i + 1])
-            i += 2
+_REF_SELECTOR = re.compile(r"\{(-?[0-9]+|u|upstream|push)\}")
+
+
+def _command_index(tokens: list[str]) -> int:
+    """Skip environment assignments and simple invocation wrappers."""
+    for index, token in enumerate(tokens):
+        if token not in {"&", ".", "call", "env", "nohup", "sudo"} and not _ENV_ASSIGN_RE.match(token):
+            return index
+    return len(tokens)
+
+
+def _summary_steps(ctx: ParsedCommand) -> Iterator[tuple[str, list[str]]]:
+    """Join literal Git selectors for display only. Keep policy segments and their caches intact."""
+    posix = not ctx.is_pwsh
+    if "@{" not in ctx.text or ctx.unbalanced:
+        for index, segment in enumerate(ctx.segments):
+            yield segment, ctx.tokenize_segment_at(index, posix=posix).tokens
+        return
+
+    # The shared lexer preserves each segment's source text (without separators).
+    # Use the intervening characters to distinguish HEAD@{1} from a real group.
+    index = cursor = 0
+    while index < len(ctx.segments):
+        segment = ctx.segments[index]
+        start = ctx.text.index(segment, cursor)
+        cursor = start + len(segment)
+        tokens = ctx.tokenize_segment_at(index, posix=posix).tokens.copy()
+        index += 1
+        command = _command_index(tokens)
+        if command >= len(tokens) or _strip_exe(tokens[command]) != "git":
+            yield segment, tokens
             continue
-        elif not in_single and not in_double:
-            if ch in (";", "\n", "\r"):
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
-            elif ch in ("&", "|") and i + 1 < n and command[i + 1] == ch:
-                seg = "".join(buf).strip()
-                if seg:
-                    segments.append(seg)
-                buf.clear()
-                i += 2
-                continue
-            else:
-                buf.append(ch)
-        else:
-            buf.append(ch)
-        i += 1
-    tail = "".join(buf).strip()
-    if tail:
-        segments.append(tail)
-    return segments
-
-
-def _tokenize(segment: str, *, is_pwsh: bool = False) -> list[str]:
-    try:
-        return shlex.split(segment, posix=(not is_pwsh))
-    except ValueError:
-        return segment.split()
+        while tokens[-1].endswith("@") and index < len(ctx.segments):
+            selector = _REF_SELECTOR.match(ctx.text, cursor)
+            if not selector or selector[1] != ctx.segments[index]:
+                break
+            tokens[-1] += selector[0]
+            index += 1
+            cursor = selector.end()
+            if index == len(ctx.segments):
+                break
+            following = ctx.segments[index]
+            next_start = ctx.text.index(following, cursor)
+            if ctx.text[cursor:next_start].strip():
+                break  # a real command separator
+            tail = ctx.tokenize_segment_at(index, posix=posix).tokens
+            if next_start == cursor and tail:
+                tokens[-1] += tail[0]
+                tail = tail[1:]
+            tokens.extend(tail)
+            cursor = next_start + len(following)
+            index += 1
+        yield ctx.text[start:cursor], tokens
 
 
 def _summarize_git(args: list[str]) -> ActionSummary:
@@ -254,33 +256,14 @@ def _redact_tokens(tokens: Sequence[str]) -> list[str]:
     return out
 
 
-def _summarize_segment(
-    segment: str,
-    *,
-    is_pwsh: bool = False,
-    tokens: list[str] | None = None,
-) -> tuple[str, str] | None:
-    # Redact before extracting snippets or individual arguments.
+def _summarize_segment(segment: str, tokens: list[str]) -> tuple[str, str] | None:
     redacted_segment = redact_inline(segment)
-    if tokens is None:
-        safe_tokens = _tokenize(redacted_segment, is_pwsh=is_pwsh)
-    elif redacted_segment == segment:
-        safe_tokens = tokens
-    else:
-        safe_tokens = _redact_tokens(tokens)
+    safe_tokens = tokens if redacted_segment == segment else _redact_tokens(tokens)
     if not safe_tokens:
         return None
-    # Strip leading env assignments (FOO=bar) and simple wrappers (&, ., env, nohup)
-    idx = 0
-    while idx < len(safe_tokens):
-        tok = safe_tokens[idx]
-        if tok in {"&", ".", "call", "env", "nohup", "sudo"} or _ENV_ASSIGN_RE.match(tok):
-            idx += 1
-            continue
-        break
+    idx = _command_index(safe_tokens)
     if idx >= len(safe_tokens):
         return None
-
     cmd = _strip_exe(safe_tokens[idx])
     args = safe_tokens[idx + 1 :]
     if cmd in _CD_CMDS:
@@ -395,9 +378,8 @@ def _summarize_shell(
         ctx = parse_command(command, is_pwsh=is_pwsh)
 
     classified: list[tuple[str, str]] = []
-    for idx, seg in enumerate(ctx.segments):
-        tok_res = ctx.tokenize_segment_at(idx, posix=(not ctx.is_pwsh))
-        item = _summarize_segment(seg, is_pwsh=ctx.is_pwsh, tokens=tok_res.tokens)
+    for segment, tokens in _summary_steps(ctx):
+        item = _summarize_segment(segment, tokens)
         if item is not None:
             classified.append(item)
 

@@ -3485,6 +3485,40 @@ async def test_direct_run_shell_and_start_background_task_still_block_destructiv
         await start_background_task(deps, "rm -rf /", shell="git_bash")
 
 
+@pytest.mark.parametrize(
+    ("command", "expected", "steps"),
+    [
+        ("git diff HEAD@{1} HEAD", "git diff HEAD@{1} HEAD", 1),
+        ("git stash show stash@{0}", "git stash show stash@{0}", 1),
+        ("git diff HEAD@{1}..HEAD@{0}", "git diff HEAD@{1}..HEAD@{0}", 1),
+        ("git diff 'HEAD@{1}' HEAD", "git diff HEAD@{1} HEAD", 1),
+        ("echo done && git diff HEAD@{1} HEAD", "git diff HEAD@{1} HEAD", 2),
+        ("git stash show stash@{0}; echo done", "git stash show stash@{0}", 2),
+        ("git diff HEAD@{1} HEAD | cat", "git diff HEAD@{1} HEAD", 2),
+    ],
+)
+def test_git_summary_preserves_revision_arguments(command: str, expected: str, steps: int, monkeypatch) -> None:
+    import shlex
+
+    from src.security.shell_tokens import parse_command
+
+    direct = summarize_action("run_bash", {"command": command})
+    assert expected in direct.summary
+    if steps == 1:
+        assert "复合命令" not in direct.summary
+    else:
+        assert f"复合命令，共 {steps} 步" in direct.summary
+
+    parsed = parse_command(command, is_pwsh=False)
+    if command == "git diff HEAD@{1} HEAD":
+        assert parsed.segments == ("git diff HEAD@", "1", "HEAD")
+        assert parsed.max_group_depth == 1
+    before = [tuple(parsed.tokenize_segment_at(i, posix=True).tokens) for i in range(len(parsed.segments))]
+    monkeypatch.setattr(shlex, "split", lambda *a, **kw: pytest.fail("reparsed a cached segment"))
+    assert summarize_action("run_bash", {"command": command}, parsed=parsed) == direct
+    assert [tuple(parsed.tokenize_segment_at(i, posix=True).tokens) for i in range(len(parsed.segments))] == before
+
+
 def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_reparsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3498,6 +3532,7 @@ def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_rep
         f"curl -H 'Authorization: Bearer {secret}' https://api.example.com/v1",
         f'rm --token "{secret} with spaces" dist',
         f"git push https://user:{secret}@files.example.invalid/repo.git",
+        f'git diff HEAD@{{1}} HEAD --token "{secret} with spaces"',
     ]
     orig_shlex = shlex.split
     for cmd in commands:
