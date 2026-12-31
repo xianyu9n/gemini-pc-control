@@ -47,7 +47,7 @@ if (scenario === 'add' || scenario === 'clear') {
     reply(url, _, now) {
       if (scenario === 'fallback') {
         if (isBoot(url)) return {status:503};
-        if (now === 0 && (url === '/api/leases' || url.startsWith('/api/undo'))) return {delay:600};
+        if (now === 0 && (url === '/api/state' || url === '/api/leases' || url.startsWith('/api/undo'))) return {delay:600};
       }
       if (scenario === 'resume' && url.endsWith('mode=resume')) return {delay:600};
       if (scenario === 'boot' && isBoot(url)) return {delay:600};
@@ -63,6 +63,7 @@ if (scenario === 'add' || scenario === 'clear') {
     h.setHidden(false);
     await h.advanceTime(160);
   }
+  h.getEventSource().emit('state', {...h.apiState.state.state, emergency_stop:true, gemini_decision_timeout_ms:3700});
   h.apiState.leases.leases = [];
   push(h, []);
   h.apiState.undo.entries = [{id:'fresh', path:'fresh.py'}];
@@ -74,6 +75,9 @@ if (scenario === 'add' || scenario === 'clear') {
   assert(h.el('audit-list').textContent.includes('prior_call'), 'boot history missing');
   assert(h.el('audit-list').textContent.includes('write_file'), 'snapshot erased SSE audit entry');
   assert(h.el('tok-calls').textContent === '11', 'stale token statistics');
+  assert(h.el('btn-estop').className === 'danger armed', 'old snapshot hid active emergency stop');
+  assert(h.el('decision-timeout').value === 3700, 'old snapshot reverted live settings');
+  assert(h.el('mcp-url').textContent === h.apiState.state.config.mcp_url, 'static boot configuration missing');
   if (scenario === 'fallback') {
     assert(h.calls.some(c => c.url === '/api/leases' && c.end === 600), 'missing delayed lease request');
     assert(undoCalls(h).length === 2 && undoCalls(h)[1].start >= 600, 'need one trailing undo read');
@@ -82,6 +86,26 @@ if (scenario === 'add' || scenario === 'clear') {
     assert(card === h.el('task-list').children[1] && card.children[1].style.display === 'block', 'log collapsed');
     assert(stats.taskTailFetches === 1, 'unexpected log refetch');
   }
+} else if (scenario === 'cross') {
+  const h = createHarness({
+    reply(url) { if (isBoot(url)) return {delay:600}; },
+  });
+  await h.advanceTime(10);
+  h.setHidden(true);
+  h.apiState.tasks.tasks = [h.apiState.tasks.tasks[0]];
+  h.apiState.system.cpu.percent = 81;
+  h.setHidden(false);
+  await h.advanceTime(180);
+  const container = h.el('task-list');
+  const card = container.firstChild;
+  assert(container.children.length === 1, 'expected fresh resume task');
+  card.children[0].children[3].click();
+  await h.advanceTime(700);
+  assert(container.children.length === 1 && container.firstChild === card, 'boot revived obsolete task');
+  assert(h.el('cpu-value').textContent.includes('81.0%'), 'boot reverted fresh telemetry');
+  assert(card.children[1].style.display === 'block' && stats.taskTailFetches === 1, 'fresh log lost');
+  assert(h.el('mcp-url').textContent === h.apiState.state.config.mcp_url, 'lost boot-only data');
+  assert(h.calls.length === 3, 'duplicate request after concurrent snapshots');
 } else if (scenario === 'overlap') {
   const entry = {event:'tool_call', tool:'same_call', ts:'2026-12-30T09:00:00Z'};
   const h = createHarness({
@@ -170,6 +194,6 @@ console.log(JSON.stringify({ok:true}));
 """
 
 
-@pytest.mark.parametrize("scenario", ["add", "clear", "expiry", "undo_late", "undo_busy", "fallback", "resume", "boot", "overlap"])
+@pytest.mark.parametrize("scenario", ["add", "clear", "expiry", "undo_late", "undo_busy", "fallback", "resume", "boot", "overlap", "cross"])
 def test_desktop_event_ordering(scenario: str) -> None:
     assert run_dom_scenario(_EVENTS, scenario)["ok"] is True

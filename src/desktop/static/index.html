@@ -418,15 +418,22 @@ td.right { text-align:right; }
     setTimeout(scheduleClock, 1000);
   }
 
+  var dashboardRevision = 0;
+  var stateRevision = 0;
+
   function applyDashboardSnapshot(data, revisions) {
     if (!data) return;
-    if (data.state) applyStatePayload(data.state);
+    // A resume can finish before boot. Only boot supplies these three fields.
+    if (data.state) applyStatePayload(data.state, revisions.state);
     if (data.tunnel) applyTunnel(data.tunnel);
-    if (data.reload) renderReload(data.reload);
-    else if (data.reload === null) applyReloadUnsupported(true);
-    if (data.system) renderSystem(data.system);
-    if (data.tasks) renderTasks(data.tasks);
     if (data.audit) renderAudit(data.audit);
+    if (revisions.dashboard === dashboardRevision) {
+      if (data.reload) renderReload(data.reload);
+      else if (data.reload === null) applyReloadUnsupported(true);
+      if (data.system) renderSystem(data.system);
+      if (data.tasks) renderTasks(data.tasks);
+      schedulePollersAfterSnapshot(data, data.mode);
+    }
     if (data.audit_stats && revisions.stats === tokenStatsRevision) applyTokenStats(data.audit_stats);
     if (data.leases && revisions.leases === leaseRevision) applyLeases(data.leases.leases || []);
     if (data.undo && revisions.undo === undoRevision) renderUndo(data.undo);
@@ -463,10 +470,12 @@ td.right { text-align:right; }
     var targetMode = mode === 'resume' ? 'resume' : 'boot';
     if (!force && document.hidden) return Promise.resolve();
     return runGuarded('dashboard_' + targetMode, function () {
-      var revisions = { leases: ++leaseRevision, undo: ++undoRevision, stats: ++tokenStatsRevision };
+      var revisions = {
+        dashboard: ++dashboardRevision, state: stateRevision,
+        leases: ++leaseRevision, undo: ++undoRevision, stats: ++tokenStatsRevision
+      };
       return fetchJson(API + '/dashboard?mode=' + targetMode).then(function (data) {
         applyDashboardSnapshot(data, revisions);
-        schedulePollersAfterSnapshot(data, targetMode);
       }).catch(function () {
         fallbackDashboard(targetMode);
       });
@@ -510,7 +519,7 @@ td.right { text-align:right; }
     setTimeout(scheduleClock, 1000);
   }
 
-  function applyStatePayload(data) {
+  function applyStatePayload(data, revision) {
     if (!data) return;
     state.config = data.config || {};
     text('mcp-url', state.config.mcp_url || '-');
@@ -519,19 +528,26 @@ td.right { text-align:right; }
     if (data.tool_labels) {
       Object.assign(TOOL_LABELS, data.tool_labels);
     }
-    applyState(data.state || {});
+    // A live state event may already have changed emergency stop or policy.
+    if (revision === stateRevision) applyState(data.state || {});
+    else if (data.tool_labels) renderToolGrid();
     setClass('pill-app', 'pill ok');
     text('pill-app', '运行中');
   }
 
   function refreshState() {
-    fetchJson(API + '/state').then(applyStatePayload).catch(function () {
+    var revision = ++stateRevision;
+    fetchJson(API + '/state').then(function (data) {
+      applyStatePayload(data, revision);
+    }).catch(function () {
+      if (revision !== stateRevision) return;
       setClass('pill-app', 'pill bad');
       text('pill-app', '服务未响应');
     });
   }
 
   function applyState(next) {
+    stateRevision++;
     state.state = next;
     state.tools = next.tool_switches || {};
     el('decision-enabled').checked = next.gemini_decision_enabled === true;
