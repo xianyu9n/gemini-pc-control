@@ -61,7 +61,9 @@ class TaskRecord:
     status: str = "running"
     exit_code: int | None = None
     finished_at: float | None = None
-    lines: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_RING_LINES), repr=False)
+    lines: deque[tuple[bytes, bool]] = field(
+        default_factory=lambda: deque(maxlen=MAX_RING_LINES), repr=False
+    )
     dropped_lines: int = 0
     reader_task: asyncio.Task | None = field(default=None, repr=False)
     waiter_task: asyncio.Task | None = field(default=None, repr=False)
@@ -75,10 +77,10 @@ class TaskRecord:
                 job.terminate(1)
             job.close()
 
-    def append_line(self, line: str) -> None:
+    def append_line(self, line: bytes, truncated: bool = False) -> None:
         if len(self.lines) == MAX_RING_LINES:
             self.dropped_lines += 1
-        self.lines.append(line)
+        self.lines.append((line, truncated))
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -98,7 +100,14 @@ class TaskRecord:
 
     def detail(self, tail_lines: int = 80) -> dict[str, Any]:
         payload = self.summary()
-        tail = "\n".join(list(self.lines)[-max(1, tail_lines):])
+        raw_tail = list(self.lines)[-max(1, tail_lines):]
+        decoded_lines: list[str] = []
+        for raw, is_truncated in raw_tail:
+            line_text = decode_console(raw, truncated=is_truncated).rstrip("\r")
+            if is_truncated:
+                line_text += "…[行过长已截断]"
+            decoded_lines.append(line_text)
+        tail = "\n".join(decoded_lines)
         tail, truncated = truncate_text(tail, MAX_TAIL_CHARS)
         payload["tail"] = tail
         payload["tail_truncated"] = truncated
@@ -191,6 +200,13 @@ class BackgroundTaskManager:
                             line_truncated = True
                     break
                 piece = chunk[start:nl]
+                if not buf and not line_truncated:
+                    if len(piece) <= MAX_LINE_BYTES:
+                        record.append_line(piece, False)
+                    else:
+                        record.append_line(piece[:MAX_LINE_BYTES], True)
+                    start = nl + 1
+                    continue
                 if not line_truncated:
                     space = MAX_LINE_BYTES - len(buf)
                     if len(piece) <= space:
@@ -199,18 +215,12 @@ class BackgroundTaskManager:
                         if space > 0:
                             buf.extend(piece[:space])
                         line_truncated = True
-                line_text = decode_console(bytes(buf)).rstrip("\r")
-                if line_truncated:
-                    line_text += "…[行过长已截断]"
-                record.append_line(line_text)
+                record.append_line(bytes(buf), line_truncated)
                 buf.clear()
                 line_truncated = False
                 start = nl + 1
         if buf:
-            line_text = decode_console(bytes(buf)).rstrip("\r")
-            if line_truncated:
-                line_text += "…[行过长已截断]"
-            record.append_line(line_text)
+            record.append_line(bytes(buf), line_truncated)
 
     async def _wait(self, record: TaskRecord) -> None:
         code = await record.process.wait()
