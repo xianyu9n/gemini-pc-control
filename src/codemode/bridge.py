@@ -69,7 +69,15 @@ from ..mcp_server.tools_fs import (
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .checks import run_check
-from .patches import PatchSpan, _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
+from .patches import (
+    MAX_DIFF_WINDOW_LINES,
+    PatchSpan,
+    _count_span_lines,
+    _format_range_unified,
+    _with_diff_notice,
+    replace_hunks_with_spans,
+    unified_diff_from_spans,
+)
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
 from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
@@ -86,11 +94,14 @@ DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
 MAX_DRY_RUN_DIFF_CHARS = MAX_GIT_DIFF_CHARS
+MAX_DRY_RUN_DIFFS_TOTAL_CHARS = 512 * 1024
 _SMALL_DRY_RUN_DIFF_CHARS = 64 * 1024
 _SMALL_DRY_RUN_DIFF_LINES = 198  # Avoid SequenceMatcher's 200-line autojunk threshold.
-_MAX_DRY_RUN_SPAN_LINES = 2_000
+_MAX_DRY_RUN_SPAN_LINES = MAX_DIFF_WINDOW_LINES
 _TRUNCATED_DRY_RUN_WINDOW_LINES = 400
 _DRY_RUN_DIFF_TRUNCATED_SUFFIX = "\n... [dry-run diff 已截断]"
+_PATCH_DIFF_TRUNCATED_SUFFIX = "\n... [diff 已截断]"
+_DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX = "\n... [dry-run diffs 总量已达上限，已截断]"
 MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
 MAX_GIT_STATUS_BYTES = 512 * 1024
 MAX_GIT_CONFIG_BYTES = 256 * 1024
@@ -104,62 +115,6 @@ def _decode_grep_bytes(raw: bytes) -> str:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("gbk", errors="ignore")
-
-
-def _truncate_dry_run_diff(diff_text: str) -> str:
-    if len(diff_text) > MAX_DRY_RUN_DIFF_CHARS:
-        return diff_text[:MAX_DRY_RUN_DIFF_CHARS] + _DRY_RUN_DIFF_TRUNCATED_SUFFIX
-    return diff_text
-
-
-def _common_prefix_len(left: str, right: str) -> int:
-    limit = min(len(left), len(right))
-    prefix = 0
-    chunk = 65_536
-    while prefix < limit:
-        step = min(chunk, limit - prefix)
-        if left[prefix : prefix + step] == right[prefix : prefix + step]:
-            prefix += step
-        elif chunk > 1:
-            chunk //= 2
-        else:
-            break
-    return prefix
-
-
-def _common_suffix_len(left: str, right: str, prefix: int) -> int:
-    left_len = len(left)
-    right_len = len(right)
-    limit = min(left_len - prefix, right_len - prefix)
-    suffix = 0
-    chunk = 65_536
-    while suffix < limit:
-        step = min(chunk, limit - suffix)
-        if left[left_len - suffix - step : left_len - suffix] == right[right_len - suffix - step : right_len - suffix]:
-            suffix += step
-        elif chunk > 1:
-            chunk //= 2
-        else:
-            break
-    return suffix
-
-
-def _count_span_lines(text: str, start: int, end: int) -> int:
-    if end <= start:
-        return 0
-    return text.count("\n", start, end) + (0 if text[end - 1] == "\n" else 1)
-
-
-def _advance_lines(text: str, start: int, end: int, max_lines: int) -> tuple[int, int]:
-    pos = start
-    lines = 0
-    while pos < end and lines < max_lines:
-        nl = text.find("\n", pos, end)
-        lines += 1
-        if nl < 0:
-            return end, lines
-        pos = nl + 1
-    return pos, lines
 
 
 def _format_new_file_dry_run_diff(new_text: str, *, fromfile: str, tofile: str) -> str:
@@ -185,78 +140,8 @@ def _format_new_file_dry_run_diff(new_text: str, *, fromfile: str, tofile: str) 
         pos = line_end
     result = "".join(out)
     if truncated:
-        return result + _DRY_RUN_DIFF_TRUNCATED_SUFFIX
+        return _with_diff_notice(result, _DRY_RUN_DIFF_TRUNCATED_SUFFIX, MAX_DRY_RUN_DIFF_CHARS)
     return result
-
-
-def _format_windowed_dry_run_diff(
-    old_text: str,
-    new_text: str,
-    *,
-    start: int,
-    old_end: int,
-    new_end: int,
-    old_changed_lines: int,
-    new_changed_lines: int,
-    fromfile: str,
-    tofile: str,
-    context: int = 3,
-) -> str:
-    ctx_start = start
-    for _ in range(context):
-        if ctx_start == 0:
-            break
-        ctx_start = old_text.rfind("\n", 0, ctx_start - 1) + 1
-
-    base_line = old_text.count("\n", 0, ctx_start)
-    old_win_end, preview_old_lines = _advance_lines(old_text, start, old_end, _TRUNCATED_DRY_RUN_WINDOW_LINES)
-    new_win_end, preview_new_lines = _advance_lines(new_text, start, new_end, _TRUNCATED_DRY_RUN_WINDOW_LINES)
-
-    old_lines = old_text[ctx_start:old_win_end].splitlines(keepends=True)
-    new_lines = new_text[ctx_start:new_win_end].splitlines(keepends=True)
-
-    out: list[str] = []
-    started = False
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=True)
-    for group in matcher.get_grouped_opcodes(context):
-        # Unequal tails abutting a cut are ambiguous: a shifted line can be
-        # just outside the other window. Only show edits with known right context.
-        tag, _, i2, _, j2 = group[-1]
-        if tag != "equal" and (
-            (old_win_end < old_end and i2 == len(old_lines))
-            or (new_win_end < new_end and j2 == len(new_lines))
-        ):
-            group.pop()
-            if not group or all(op[0] == "equal" for op in group):
-                continue
-            _, i1, i2, j1, j2 = group[-1]
-            group[-1] = ("equal", i1, min(i2, i1 + context), j1, min(j2, j1 + context))
-        if not started:
-            out.append(f"--- {fromfile}\n")
-            out.append(f"+++ {tofile}\n")
-            started = True
-        first, last = group[0], group[-1]
-        file1_range = _format_range_unified(base_line + first[1], base_line + last[2])
-        file2_range = _format_range_unified(base_line + first[3], base_line + last[4])
-        out.append(f"@@ -{file1_range} +{file2_range} @@\n")
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                out.extend(" " + line for line in old_lines[i1:i2])
-            if tag in {"replace", "delete"}:
-                out.extend("-" + line for line in old_lines[i1:i2])
-            if tag in {"replace", "insert"}:
-                out.extend("+" + line for line in new_lines[j1:j2])
-
-    diff_body = "".join(out)
-    if len(diff_body) > MAX_DRY_RUN_DIFF_CHARS:
-        diff_body = diff_body[:MAX_DRY_RUN_DIFF_CHARS]
-    if diff_body and not diff_body.endswith("\n"):
-        diff_body += "\n"
-    summary = (
-        f"... [dry-run diff 已截断: 变更范围 {old_changed_lines} -> {new_changed_lines} 行，"
-        f"仅展示前 {preview_old_lines}/{preview_new_lines} 行窗口]"
-    )
-    return diff_body + summary
 
 
 def _build_write_text_dry_run_diff(old_text: str, new_text: str, *, rel_path: str) -> str:
@@ -280,55 +165,17 @@ def _build_write_text_dry_run_diff(old_text: str, new_text: str, *, rel_path: st
                 tofile=tofile,
             )
         )
-        return _truncate_dry_run_diff(diff_text)
+        if len(diff_text) > MAX_DRY_RUN_DIFF_CHARS:
+            return _with_diff_notice(diff_text, _DRY_RUN_DIFF_TRUNCATED_SUFFIX, MAX_DRY_RUN_DIFF_CHARS)
+        return diff_text
 
     if not old_text:
         return _format_new_file_dry_run_diff(new_text, fromfile=fromfile, tofile=tofile)
 
-    prefix = _common_prefix_len(old_text, new_text)
-    suffix = _common_suffix_len(old_text, new_text, prefix)
-
-    start = prefix if (prefix == 0 or old_text[prefix - 1] == "\n") else old_text.rfind("\n", 0, prefix) + 1
-    old_len = len(old_text)
-    new_len = len(new_text)
-    old_end = old_len - suffix
-    new_end = new_len - suffix
-
-    if suffix > 0:
-        old_at_boundary = old_end == 0 or old_text[old_end - 1] == "\n"
-        new_at_boundary = new_end == 0 or new_text[new_end - 1] == "\n"
-        if not (old_at_boundary and new_at_boundary):
-            nl = old_text.find("\n", old_end)
-            if nl < 0:
-                old_end = old_len
-                new_end = new_len
-            else:
-                delta = (nl + 1) - old_end
-                old_end += delta
-                new_end += delta
-
-    old_changed_lines = _count_span_lines(old_text, start, old_end)
-    new_changed_lines = _count_span_lines(new_text, start, new_end)
-
-    if old_changed_lines <= _MAX_DRY_RUN_SPAN_LINES and new_changed_lines <= _MAX_DRY_RUN_SPAN_LINES:
-        diff_text = unified_diff_from_spans(
-            old_text,
-            [(start, old_end, new_text[start:new_end])],
-            fromfile=fromfile,
-            tofile=tofile,
-        )
-        return _truncate_dry_run_diff(diff_text)
-
-    return _format_windowed_dry_run_diff(
-        old_text,
-        new_text,
-        start=start,
-        old_end=old_end,
-        new_end=new_end,
-        old_changed_lines=old_changed_lines,
-        new_changed_lines=new_changed_lines,
-        fromfile=fromfile,
-        tofile=tofile,
+    return unified_diff_from_spans(
+        old_text, [(0, len(old_text), new_text)], fromfile=fromfile, tofile=tofile,
+        max_chars=MAX_DRY_RUN_DIFF_CHARS, max_span_lines=_MAX_DRY_RUN_SPAN_LINES,
+        window_lines=_TRUNCATED_DRY_RUN_WINDOW_LINES, truncated_suffix=_DRY_RUN_DIFF_TRUNCATED_SUFFIX,
     )
 
 
@@ -552,6 +399,7 @@ class WorkspaceBridge:
         max_write_files: int = DEFAULT_MAX_WRITE_FILES,
         max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
         max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
+        max_dry_run_diffs_total_chars: int = MAX_DRY_RUN_DIFFS_TOTAL_CHARS,
     ) -> None:
         self.deps = deps
         self.workspace_root = Path(workspace_root).resolve()
@@ -578,6 +426,20 @@ class WorkspaceBridge:
         self.undo_ids: list[str] = []
         self.denied_ops: list[dict[str, Any]] = []
         self.dry_run_diffs: list[dict[str, Any]] = []
+        self._max_dry_run_diffs_total_chars = max(0, int(max_dry_run_diffs_total_chars))
+        self._dry_run_diff_chars: int = 0
+
+    def _append_dry_run_diff(self, *, path: str, created: bool, diff: str) -> None:
+        remaining = self._max_dry_run_diffs_total_chars - self._dry_run_diff_chars
+        entry: dict[str, Any] = {"path": path, "created": created, "diff": diff}
+        if len(diff) > remaining:
+            if remaining >= len(_DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX):
+                entry["diff"] = _with_diff_notice(diff, _DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX, remaining)
+            else:
+                entry["diff"] = ""
+                entry["omitted"] = True
+        self._dry_run_diff_chars += len(entry["diff"])
+        self.dry_run_diffs.append(entry)
 
     @property
     def ops_count(self) -> dict[str, int]:
@@ -1546,7 +1408,7 @@ class WorkspaceBridge:
             if raw_old is not None and b"\x00" not in raw_old[:_NUL_CHECK_BYTES]:
                 old_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
             diff_text = _build_write_text_dry_run_diff(old_text, norm_new, rel_path=rel_path)
-            self.dry_run_diffs.append({"path": rel_path, "created": not existed, "diff": diff_text})
+            self._append_dry_run_diff(path=rel_path, created=not existed, diff=diff_text)
             return {
                 "path": rel_path,
                 "dry_run": True,
@@ -1626,8 +1488,12 @@ class WorkspaceBridge:
             spans,
             fromfile=f"a/{rel_path}",
             tofile=f"b/{rel_path}",
+            max_chars=MAX_DRY_RUN_DIFF_CHARS,
+            max_span_lines=_MAX_DRY_RUN_SPAN_LINES,
+            window_lines=_TRUNCATED_DRY_RUN_WINDOW_LINES,
+            truncated_suffix=_DRY_RUN_DIFF_TRUNCATED_SUFFIX if result["dry_run"] else _PATCH_DIFF_TRUNCATED_SUFFIX,
         )
         if result["dry_run"]:
-            self.dry_run_diffs.append({"path": rel_path, "created": False, "diff": diff_text})
+            self._append_dry_run_diff(path=rel_path, created=False, diff=diff_text)
         result["diff"] = diff_text
         return result

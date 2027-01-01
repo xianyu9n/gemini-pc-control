@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import difflib
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 MAX_HUNKS = 64
@@ -99,6 +99,92 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
     return updated_text
 
 
+def _count_span_lines(text: str, start: int, end: int) -> int:
+    if end <= start:
+        return 0
+    return text.count("\n", start, end) + (0 if text[end - 1] == "\n" else 1)
+
+
+def _advance_lines(text: str, start: int, end: int, max_lines: int) -> tuple[int, int]:
+    pos = start
+    lines = 0
+    while pos < end and lines < max_lines:
+        nl = text.find("\n", pos, end)
+        lines += 1
+        if nl < 0:
+            return end, lines
+        pos = nl + 1
+    return pos, lines
+
+
+def _common_prefix_len(left: str, right: str) -> int:
+    limit = min(len(left), len(right))
+    prefix = 0
+    chunk = 65_536
+    while prefix < limit:
+        step = min(chunk, limit - prefix)
+        if left[prefix : prefix + step] == right[prefix : prefix + step]:
+            prefix += step
+        elif chunk > 1:
+            chunk //= 2
+        else:
+            break
+    return prefix
+
+
+def _common_suffix_len(left: str, right: str, prefix: int) -> int:
+    left_len = len(left)
+    right_len = len(right)
+    limit = min(left_len - prefix, right_len - prefix)
+    suffix = 0
+    chunk = 65_536
+    while suffix < limit:
+        step = min(chunk, limit - suffix)
+        if left[left_len - suffix - step : left_len - suffix] == right[right_len - suffix - step : right_len - suffix]:
+            suffix += step
+        elif chunk > 1:
+            chunk //= 2
+        else:
+            break
+    return suffix
+
+
+def _changed_line_bounds(old_text: str, new_text: str) -> tuple[int, int, int]:
+    """Trim identical whole lines before choosing a preview or matching repetitive input."""
+    prefix = _common_prefix_len(old_text, new_text)
+    suffix = _common_suffix_len(old_text, new_text, prefix)
+
+    start = prefix if (prefix == 0 or old_text[prefix - 1] == "\n") else old_text.rfind("\n", 0, prefix) + 1
+    old_len = len(old_text)
+    new_len = len(new_text)
+    old_end = old_len - suffix
+    new_end = new_len - suffix
+
+    if suffix > 0:
+        old_at_boundary = old_end == 0 or old_text[old_end - 1] == "\n"
+        new_at_boundary = new_end == 0 or new_text[new_end - 1] == "\n"
+        if not (old_at_boundary and new_at_boundary):
+            nl = old_text.find("\n", old_end)
+            if nl < 0:
+                old_end = old_len
+                new_end = new_len
+            else:
+                delta = (nl + 1) - old_end
+                old_end += delta
+                new_end += delta
+
+    return start, old_end, new_end
+
+
+def _with_diff_notice(body: str, notice: str, limit: int | None) -> str:
+    """Keep the notice inside the same character budget as the diff."""
+    if limit is None:
+        return body + notice
+    if limit < len(notice):
+        return "…" if limit > 0 else ""
+    return body[: limit - len(notice)] + notice
+
+
 def _format_range_unified(start: int, stop: int) -> str:
     """Format a 0-based [start, stop) line range per the unified diff spec."""
     beginning = start + 1
@@ -157,47 +243,71 @@ def _common_line_affixes(old_lines: Sequence[str], new_lines: Sequence[str]) -> 
     return prefix, suffix
 
 
-def _emit_direct_replacement_hunk(
-    out: list[str],
-    *,
-    old_lines: Sequence[str],
-    new_lines: Sequence[str],
-    prefix: int,
-    suffix: int,
-    old_base_line: int,
-    new_base_line: int,
-    context: int,
-    fromfile: str,
-    tofile: str,
-    started: bool,
-) -> bool:
-    """Emit a single prefix/suffix-trimmed unified diff hunk without SequenceMatcher."""
-    old_stop = len(old_lines) - suffix
-    new_stop = len(new_lines) - suffix
-    if prefix == old_stop and prefix == new_stop:
-        return started
+def _overlaps_tail(lines: list[str], tail: tuple[str, int] | None) -> bool:
+    """Check whether a preview edge might just have shifted beyond the other cut."""
+    if not lines or tail is None:
+        return False
+    text, pos = tail
+    candidates = set(lines)
+    while pos < len(text):
+        nl = text.find("\n", pos)
+        end = len(text) if nl < 0 else nl + 1
+        if text[pos:end] in candidates:
+            return True
+        pos = end
+    return False
 
-    i1 = max(0, prefix - context)
-    j1 = i1
-    i2 = min(len(old_lines), old_stop + context)
-    j2 = min(len(new_lines), new_stop + context)
 
-    if not started:
-        out.append(f"--- {fromfile}\n")
-        out.append(f"+++ {tofile}\n")
-        started = True
-    file1_range = _format_range_unified(old_base_line + i1, old_base_line + i2)
-    file2_range = _format_range_unified(new_base_line + j1, new_base_line + j2)
-    out.append(f"@@ -{file1_range} +{file2_range} @@\n")
-    if i1 < prefix:
-        out.extend(" " + line for line in old_lines[i1:prefix])
-    if prefix < old_stop:
-        out.extend("-" + line for line in old_lines[prefix:old_stop])
-    if prefix < new_stop:
-        out.extend("+" + line for line in new_lines[prefix:new_stop])
-    if old_stop < i2:
-        out.extend(" " + line for line in old_lines[old_stop:i2])
-    return started
+def _hunk_lines(
+    old: list[str], new: list[str], *, old_base: int, new_base: int, context: int,
+    old_tail: tuple[str, int] | None, new_tail: tuple[str, int] | None,
+) -> Iterator[str]:
+    if max(len(old), len(new)) > MAX_DIFF_WINDOW_LINES + 2 * context:
+        # Unwindowed callers still get a linear-time replacement for very large edits.
+        prefix, suffix = _common_line_affixes(old, new)
+        old_stop, new_stop = len(old) - suffix, len(new) - suffix
+        yield (
+            f"@@ -{_format_range_unified(old_base, old_base + len(old))} "
+            f"+{_format_range_unified(new_base, new_base + len(new))} @@\n"
+        )
+        for idx, line in enumerate(old):
+            if idx < prefix:
+                yield " " + line
+            elif idx < old_stop:
+                yield "-" + line
+        for idx in range(prefix, new_stop):
+            yield "+" + new[idx]
+        for idx in range(old_stop, len(old)):
+            yield " " + old[idx]
+        return
+
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=True)
+    for group in matcher.get_grouped_opcodes(context):
+        tag, a, b, c, d = group[-1]
+        if tag != "equal" and (
+            (b == len(old) and _overlaps_tail(new[c:d], old_tail))
+            or (d == len(new) and _overlaps_tail(old[a:b], new_tail))
+        ):
+            # Suppress only the uncertain terminal edit, keeping earlier anchored ones.
+            group.pop()
+            if not any(op[0] != "equal" for op in group):
+                continue
+            _, a, b, c, d = group[-1]
+            group[-1] = ("equal", a, min(b, a + context), c, min(d, c + context))
+        first, last = group[0], group[-1]
+        old_range = _format_range_unified(old_base + first[1], old_base + last[2])
+        new_range = _format_range_unified(new_base + first[3], new_base + last[4])
+        yield f"@@ -{old_range} +{new_range} @@\n"
+        for tag, a, b, c, d in group:
+            if tag == "equal":
+                for idx in range(a, b):
+                    yield " " + old[idx]
+            if tag in {"replace", "delete"}:
+                for idx in range(a, b):
+                    yield "-" + old[idx]
+            if tag in {"replace", "insert"}:
+                for idx in range(c, d):
+                    yield "+" + new[idx]
 
 
 def unified_diff_from_spans(
@@ -207,9 +317,13 @@ def unified_diff_from_spans(
     fromfile: str,
     tofile: str,
     context: int = 3,
+    max_chars: int | None = None,
+    max_span_lines: int | None = None,
+    window_lines: int | None = None,
+    truncated_suffix: str = "\n... [diff 已截断]",
 ) -> str:
     """Generate a unified diff strictly from merged context windows around resolved spans."""
-    if not spans:
+    if not spans or (max_chars is not None and max_chars <= 0):
         return ""
     context = max(0, context)
     sorted_spans = sorted(spans)
@@ -225,80 +339,71 @@ def unified_diff_from_spans(
             merged_windows.append((win_start, win_end, [span]))
 
     out: list[str] = []
-    started = False
-    old_base_line = 0
-    prev_win_start = 0
-    line_delta = 0
-
+    chars = 0
+    old_base = prev_start = line_delta = 0
+    total_old = total_new = shown_old = shown_new = 0
     for win_start, win_end, win_spans in merged_windows:
         old_window = text[win_start:win_end]
         parts: list[str] = []
         cursor = win_start
         for start, end, replacement in win_spans:
-            parts.append(text[cursor:start])
-            parts.append(replacement)
+            parts.extend((text[cursor:start], replacement))
             cursor = end
         parts.append(text[cursor:win_end])
         new_window = "".join(parts)
-
         if old_window == new_window:
             continue
 
-        old_base_line += text.count("\n", prev_win_start, win_start)
-        prev_win_start = win_start
-        new_base_line = old_base_line + line_delta
+        start, old_end, new_end = _changed_line_bounds(old_window, new_window)
+        old_count = _count_span_lines(old_window, start, old_end)
+        new_count = _count_span_lines(new_window, start, new_end)
+        left = start
+        for _ in range(context):
+            if left == 0:
+                break
+            left = old_window.rfind("\n", 0, left - 1) + 1
 
-        old_lines = old_window.splitlines(keepends=True)
-        new_lines = new_window.splitlines(keepends=True)
-
-        # A large supplied hunk can include thousands of lines of identical context.
-        # Trim both ends before autojunk can discard those lines as anchors.
-        delta = len(new_lines) - len(old_lines)
-        prefix, suffix = _common_line_affixes(old_lines, new_lines)
-        old_core = len(old_lines) - prefix - suffix
-        new_core = len(new_lines) - prefix - suffix
-        use_fallback = max(old_core, new_core) > MAX_DIFF_WINDOW_LINES
-
-        if use_fallback:
-            started = _emit_direct_replacement_hunk(
-                out,
-                old_lines=old_lines,
-                new_lines=new_lines,
-                prefix=prefix,
-                suffix=suffix,
-                old_base_line=old_base_line,
-                new_base_line=new_base_line,
-                context=context,
-                fromfile=fromfile,
-                tofile=tofile,
-                started=started,
-            )
+        if max_span_lines is not None and max(old_count, new_count) > max_span_lines:
+            size = max(1, min(window_lines or 400, max_span_lines, MAX_DIFF_WINDOW_LINES))
+            old_cut, n_old = _advance_lines(old_window, start, old_end, size)
+            new_cut, n_new = _advance_lines(new_window, start, new_end, size)
+            total_old += old_count
+            total_new += new_count
+            shown_old += n_old
+            shown_new += n_new
         else:
-            left = max(0, prefix - context)
-            right = max(0, suffix - context)
-            if left or right:
-                old_lines = old_lines[left : len(old_lines) - right]
-                new_lines = new_lines[left : len(new_lines) - right]
-            old_offset = old_base_line + left
-            new_offset = new_base_line + left
-            matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=True)
-            for group in matcher.get_grouped_opcodes(context):
-                if not started:
-                    out.append(f"--- {fromfile}\n")
-                    out.append(f"+++ {tofile}\n")
-                    started = True
-                first, last = group[0], group[-1]
-                file1_range = _format_range_unified(old_offset + first[1], old_offset + last[2])
-                file2_range = _format_range_unified(new_offset + first[3], new_offset + last[4])
-                out.append(f"@@ -{file1_range} +{file2_range} @@\n")
-                for tag, i1, i2, j1, j2 in group:
-                    if tag == "equal":
-                        out.extend(" " + line for line in old_lines[i1:i2])
-                    if tag in {"replace", "delete"}:
-                        out.extend("-" + line for line in old_lines[i1:i2])
-                    if tag in {"replace", "insert"}:
-                        out.extend("+" + line for line in new_lines[j1:j2])
+            old_cut, _ = _advance_lines(old_window, old_end, len(old_window), context)
+            new_cut, _ = _advance_lines(new_window, new_end, len(new_window), context)
 
-        line_delta += delta
+        old_base += text.count("\n", prev_start, win_start + left)
+        prev_start = win_start + left
+        chunks = _hunk_lines(
+            old_window[left:old_cut].splitlines(keepends=True),
+            new_window[left:new_cut].splitlines(keepends=True),
+            old_base=old_base, new_base=old_base + line_delta, context=context,
+            old_tail=(old_window, old_cut) if old_cut < old_end else None,
+            new_tail=(new_window, new_cut) if new_cut < new_end else None,
+        )
+        for chunk in chunks:
+            if not out:
+                header = f"--- {fromfile}\n+++ {tofile}\n"
+                out.append(header)
+                chars = len(header)
+            if max_chars is not None and chars + len(chunk) > max_chars:
+                out.append(chunk[: max(0, max_chars - chars)])
+                return _with_diff_notice("".join(out), truncated_suffix, max_chars)
+            out.append(chunk)
+            chars += len(chunk)
+        # A later window starts after the entire edit, including lines outside its preview.
+        line_delta += new_count - old_count
 
-    return "".join(out)
+    body = "".join(out)
+    if total_old or total_new:
+        notice = (
+            f"... [diff 已截断: 变更范围 {total_old} -> {total_new} 行，"
+            f"仅展示前 {shown_old}/{shown_new} 行窗口]"
+        )
+        if body and not body.endswith("\n"):
+            notice = "\n" + notice
+        return _with_diff_notice(body, notice, max_chars)
+    return body
