@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -103,3 +104,138 @@ async def test_admin_feed_generation_boundary(settings: Settings, store: StateSt
     assert len(requests) == (2 if end == "denied" else 3)
     assert body == PREAMBLE + b"".join(f"event: audit\r\ndata: {i}\r\n\r\n".encode() for i in range(1, n + 1))
     assert sent[-1]["more_body"] is (end == "disconnect")
+
+
+class _ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], *, hold: bool = False) -> None:
+        self._chunks = chunks
+        self._hold = hold
+        self.closed = False
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            yield chunk
+        if self._hold:
+            await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+async def _collect_sse_frames(chunks: list[bytes]) -> list[bytes]:
+    worker = _worker(1)
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream; charset=utf-8"},
+            stream=_ChunkStream(chunks),
+        )
+
+    inbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    inbound.put_nowait({"type": "http.request", "body": b""})
+    frames: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            frames.append(message["body"])
+
+    scope = {"type": "http", "method": "GET", "path": "/api/events", "query_string": b"", "headers": []}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: worker.admin_port, client=client)
+        await asyncio.wait_for(proxy.follow_admin_events(lambda: worker, scope, inbound.get, send), 2)
+    return frames
+
+
+@pytest.mark.parametrize("delimiter", [b"\n\n", b"\r\n\r\n", b"\r\n\n", b"\n\r\n"])
+async def test_sse_split_delimiters_and_empty_chunks(delimiter: bytes) -> None:
+    frame1 = b"event: audit\ndata: first" + delimiter
+    frame2 = b"event: audit\ndata: second" + delimiter
+    # Test every single-split boundary inside the first delimiter plus interleaved empty chunks.
+    prefix = b"event: audit\ndata: first"
+    for split_at in range(1, len(delimiter)):
+        chunks = [
+            b"",
+            prefix + delimiter[:split_at],
+            b"",
+            delimiter[split_at:] + frame2[:6],
+            b"",
+            frame2[6:],
+            b"event: trailing\ndata: incomplete",
+        ]
+        frames = await _collect_sse_frames(chunks)
+        assert frames == [frame1, frame2]
+
+    # Also verify 1-byte chunking across the full stream.
+    raw = frame1 + frame2
+    byte_chunks = [raw[i : i + 1] for i in range(len(raw))]
+    assert await _collect_sse_frames(byte_chunks) == [frame1, frame2]
+
+
+async def test_sse_multi_frame_burst_single_chunk_and_tail_compaction() -> None:
+    expected = [f"event: audit\ndata: {i}\n\n".encode() for i in range(250)]
+    partial_head = b"event: audit\ndata: tail-"
+    partial_tail = b"complete\r\n\r\n"
+    burst = b"".join(expected) + partial_head
+    frames = await _collect_sse_frames([burst, b"", partial_tail])
+    assert frames == [*expected, partial_head + partial_tail]
+
+
+async def test_sse_preamble_suppression_across_worker_reload_bursts() -> None:
+    worker1 = _worker(1)
+    worker2 = _worker(2)
+    active = worker1
+    streams: list[_ChunkStream] = []
+
+    preamble_crlf = b"retry: 3000\r\n\r\nevent: hello\r\ndata: {}\r\n\r\n"
+    w1_frame = b"event: audit\r\ndata: gen1\r\n\r\n"
+    w2_frame = b"event: audit\r\ndata: gen2\r\n\r\n"
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        if len(streams) == 0:
+            stream = _ChunkStream([preamble_crlf + w1_frame + b"event: partial\r\ndata: cut"], hold=True)
+        else:
+            stream = _ChunkStream([preamble_crlf + w2_frame], hold=False)
+        streams.append(stream)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+    inbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    inbound.put_nowait({"type": "http.request", "body": b""})
+    frames: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal active
+        body = message.get("body", b"")
+        if message["type"] == "http.response.body" and body:
+            frames.append(body)
+            if body == w1_frame:
+                active = worker2
+                worker1.retired.set()
+
+    scope = {"type": "http", "method": "GET", "path": "/api/events", "query_string": b"", "headers": []}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), trust_env=False) as client:
+        proxy = AsyncReverseProxy(lambda: active.admin_port, client=client)
+        await asyncio.wait_for(proxy.follow_admin_events(lambda: active, scope, inbound.get, send), 2)
+
+    assert len(streams) == 2
+    assert all(s.closed for s in streams)
+    assert frames == [
+        b"retry: 3000\r\n\r\n",
+        b"event: hello\r\ndata: {}\r\n\r\n",
+        w1_frame,
+        w2_frame,
+    ]
+
+
+async def test_sse_large_chunked_frame_linear_scaling() -> None:
+    payload_512k = b"data: " + b"x" * (512 * 1024 - 10) + b"\r\n\r\n"
+    chunks = [payload_512k[i : i + 1024] for i in range(0, len(payload_512k), 1024)]
+
+    t0 = time.perf_counter()
+    frames = await _collect_sse_frames(chunks)
+    elapsed_sec = time.perf_counter() - t0
+
+    assert frames == [payload_512k]
+    # Quadratic rescanning takes ~2.8-3.0s for 512 KiB in 1 KiB chunks; linear scanning finishes in <50ms.
+    assert elapsed_sec < 0.5, f"512 KiB chunked SSE frame took {elapsed_sec:.3f}s (expected linear < 0.5s)"
+
