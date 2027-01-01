@@ -59,7 +59,13 @@ from ..mcp_server.tools_fs import (
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .checks import run_check
-from .patches import _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
+from .patches import (
+    _advance_lines,
+    _count_span_lines,
+    _format_range_unified,
+    replace_hunks_with_spans,
+    unified_diff_from_spans,
+)
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
 from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
@@ -76,11 +82,15 @@ DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024
 DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
 MAX_DRY_RUN_DIFF_CHARS = MAX_GIT_DIFF_CHARS
+MAX_DRY_RUN_DIFFS_TOTAL_CHARS = 512 * 1024
 _SMALL_DRY_RUN_DIFF_CHARS = 64 * 1024
 _SMALL_DRY_RUN_DIFF_LINES = 2_000
 _MAX_DRY_RUN_SPAN_LINES = 2_000
 _TRUNCATED_DRY_RUN_WINDOW_LINES = 400
 _DRY_RUN_DIFF_TRUNCATED_SUFFIX = "\n... [dry-run diff 已截断]"
+_PATCH_DIFF_TRUNCATED_SUFFIX = "\n... [diff 已截断]"
+_DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX = "\n... [dry-run diffs 总量已达上限，已截断]"
+_DRY_RUN_DIFF_BUDGET_OMITTED_NOTICE = "... [dry-run diffs 总量已达上限，已省略详细 diff]"
 MAX_GIT_DIFF_BYTES = MAX_GIT_DIFF_CHARS * 2
 MAX_GIT_STATUS_BYTES = 512 * 1024
 MAX_GIT_CONFIG_BYTES = 256 * 1024
@@ -125,24 +135,6 @@ def _common_suffix_len(left: str, right: str, prefix: int) -> int:
         else:
             break
     return suffix
-
-
-def _count_span_lines(text: str, start: int, end: int) -> int:
-    if end <= start:
-        return 0
-    return text.count("\n", start, end) + (0 if text[end - 1] == "\n" else 1)
-
-
-def _advance_lines(text: str, start: int, end: int, max_lines: int) -> tuple[int, int]:
-    pos = start
-    lines = 0
-    while pos < end and lines < max_lines:
-        nl = text.find("\n", pos, end)
-        lines += 1
-        if nl < 0:
-            return end, lines
-        pos = nl + 1
-    return pos, lines
 
 
 def _format_new_file_dry_run_diff(new_text: str, *, fromfile: str, tofile: str) -> str:
@@ -294,13 +286,14 @@ def _build_write_text_dry_run_diff(old_text: str, new_text: str, *, rel_path: st
     new_changed_lines = _count_span_lines(new_text, start, new_end)
 
     if old_changed_lines <= _MAX_DRY_RUN_SPAN_LINES and new_changed_lines <= _MAX_DRY_RUN_SPAN_LINES:
-        diff_text = unified_diff_from_spans(
+        return unified_diff_from_spans(
             old_text,
             [(start, old_end, new_text[start:new_end])],
             fromfile=fromfile,
             tofile=tofile,
+            max_chars=MAX_DRY_RUN_DIFF_CHARS,
+            truncated_suffix=_DRY_RUN_DIFF_TRUNCATED_SUFFIX,
         )
-        return _truncate_dry_run_diff(diff_text)
 
     return _format_windowed_dry_run_diff(
         old_text,
@@ -503,6 +496,7 @@ class WorkspaceBridge:
         max_write_files: int = DEFAULT_MAX_WRITE_FILES,
         max_write_bytes: int = DEFAULT_MAX_WRITE_BYTES,
         max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
+        max_dry_run_diffs_total_chars: int = MAX_DRY_RUN_DIFFS_TOTAL_CHARS,
     ) -> None:
         self.deps = deps
         self.workspace_root = Path(workspace_root).resolve()
@@ -529,6 +523,22 @@ class WorkspaceBridge:
         self.undo_ids: list[str] = []
         self.denied_ops: list[dict[str, Any]] = []
         self.dry_run_diffs: list[dict[str, Any]] = []
+        self._max_dry_run_diffs_total_chars = max(0, int(max_dry_run_diffs_total_chars))
+        self._dry_run_diff_chars: int = 0
+
+    def _append_dry_run_diff(self, *, path: str, created: bool, diff: str) -> None:
+        remaining = self._max_dry_run_diffs_total_chars - self._dry_run_diff_chars
+        if len(diff) <= remaining:
+            entry_diff = diff
+            self._dry_run_diff_chars += len(diff)
+        elif remaining > len(_DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX):
+            keep = remaining - len(_DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX)
+            entry_diff = diff[:keep] + _DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX
+            self._dry_run_diff_chars = self._max_dry_run_diffs_total_chars
+        else:
+            entry_diff = _DRY_RUN_DIFF_BUDGET_OMITTED_NOTICE
+            self._dry_run_diff_chars = self._max_dry_run_diffs_total_chars
+        self.dry_run_diffs.append({"path": path, "created": created, "diff": entry_diff})
 
     @property
     def ops_count(self) -> dict[str, int]:
@@ -1459,7 +1469,7 @@ class WorkspaceBridge:
             if raw_old is not None and b"\x00" not in raw_old[:_NUL_CHECK_BYTES]:
                 old_text = _decode_text(raw_old).replace("\r\n", "\n").replace("\r", "\n")
             diff_text = _build_write_text_dry_run_diff(old_text, norm_new, rel_path=rel_path)
-            self.dry_run_diffs.append({"path": rel_path, "created": not existed, "diff": diff_text})
+            self._append_dry_run_diff(path=rel_path, created=not existed, diff=diff_text)
             return {
                 "path": rel_path,
                 "dry_run": True,
@@ -1513,10 +1523,14 @@ class WorkspaceBridge:
             spans,
             fromfile=f"a/{rel_path}",
             tofile=f"b/{rel_path}",
+            max_chars=MAX_DRY_RUN_DIFF_CHARS,
+            max_span_lines=_MAX_DRY_RUN_SPAN_LINES,
+            window_lines=_TRUNCATED_DRY_RUN_WINDOW_LINES,
+            truncated_suffix=_DRY_RUN_DIFF_TRUNCATED_SUFFIX if effective_dry_run else _PATCH_DIFF_TRUNCATED_SUFFIX,
         )
 
         if effective_dry_run:
-            self.dry_run_diffs.append({"path": rel_path, "created": False, "diff": diff_text})
+            self._append_dry_run_diff(path=rel_path, created=False, diff=diff_text)
             return {
                 "path": rel_path,
                 "dry_run": True,

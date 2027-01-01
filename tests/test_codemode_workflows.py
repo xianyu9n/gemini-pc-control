@@ -1453,3 +1453,220 @@ async def test_write_text_dry_run_does_not_hold_write_lock(mcp: McpEnv, monkeypa
         )
     if bridge.journal is not None:
         bridge.journal.finish(rollback=True)
+
+
+def test_unified_diff_from_spans_bounds_large_spans_and_char_cap() -> None:
+    from src.codemode import bridge as bridge_mod
+
+    # 1. Span larger than _MAX_DRY_RUN_SPAN_LINES is windowed before SequenceMatcher.
+    old_3k = "".join(f"old_{i:04d} = {i}\n" for i in range(3_000))
+    new_3k = "".join(f"new_{i:04d} = {i}\n" for i in range(3_000))
+    windowed_diff = unified_diff_from_spans(
+        old_3k,
+        [(0, len(old_3k), new_3k)],
+        fromfile="a/large.py",
+        tofile="b/large.py",
+        max_chars=bridge_mod.MAX_DRY_RUN_DIFF_CHARS,
+        max_span_lines=bridge_mod._MAX_DRY_RUN_SPAN_LINES,
+        window_lines=bridge_mod._TRUNCATED_DRY_RUN_WINDOW_LINES,
+    )
+    assert windowed_diff.startswith("--- a/large.py\n+++ b/large.py\n")
+    assert "-old_0000 = 0\n" in windowed_diff
+    assert "+new_0000 = 0\n" in windowed_diff
+    assert "-old_2999 = 2999\n" not in windowed_diff
+    assert "已截断" in windowed_diff
+    assert "3000 -> 3000 行" in windowed_diff
+    assert "400/400 行窗口" in windowed_diff
+    assert len(windowed_diff) <= bridge_mod.MAX_DRY_RUN_DIFF_CHARS + 256
+
+    # 2. Large span where changes happen only after the preview window still emits a summary.
+    late_new_lines = [f"old_{i:04d} = {i}\n" for i in range(3_000)]
+    late_new_lines[2_999] = "changed_tail = 2999\n"
+    late_diff = unified_diff_from_spans(
+        old_3k,
+        [(0, len(old_3k), "".join(late_new_lines))],
+        fromfile="a/late.py",
+        tofile="b/late.py",
+        max_chars=bridge_mod.MAX_DRY_RUN_DIFF_CHARS,
+        max_span_lines=bridge_mod._MAX_DRY_RUN_SPAN_LINES,
+        window_lines=bridge_mod._TRUNCATED_DRY_RUN_WINDOW_LINES,
+    )
+    assert "已截断" in late_diff
+    assert "3000 -> 3000 行" in late_diff
+
+    # 3. Character cap stops formatting early even when line count is small.
+    long_old = "".join(f"L{i}_" + ("a" * 2_000) + "\n" for i in range(10))
+    long_new = "".join(f"L{i}_" + ("b" * 2_000) + "\n" for i in range(10))
+    capped_diff = unified_diff_from_spans(
+        long_old,
+        [(0, len(long_old), long_new)],
+        fromfile="a/wide.txt",
+        tofile="b/wide.txt",
+        max_chars=1_024,
+        max_span_lines=bridge_mod._MAX_DRY_RUN_SPAN_LINES,
+        window_lines=bridge_mod._TRUNCATED_DRY_RUN_WINDOW_LINES,
+        truncated_suffix=bridge_mod._PATCH_DIFF_TRUNCATED_SUFFIX,
+    )
+    assert capped_diff.endswith(bridge_mod._PATCH_DIFF_TRUNCATED_SUFFIX)
+    assert len(capped_diff) <= 1_024 + len(bridge_mod._PATCH_DIFF_TRUNCATED_SUFFIX)
+
+
+async def test_aggregate_dry_run_diffs_budget_across_apply_patch_and_write_text(mcp: McpEnv) -> None:
+    import json
+
+    from src.codemode import bridge as bridge_mod
+
+    for i in range(4):
+        (mcp.workspace / f"f{i}.txt").write_text(
+            "".join(f"f{i}_line_{j:02d} = {'x' * 40}\n" for j in range(15)),
+            encoding="utf-8",
+        )
+
+    bridge = WorkspaceBridge(
+        mcp.deps,
+        mcp.workspace,
+        access_mode="read_write",
+        dry_run=True,
+        max_dry_run_diffs_total_chars=1_200,
+    )
+
+    # Entry 0 via apply_patch: fits within budget? Or trims if > 1200. Let's make each diff ~700 chars.
+    res0 = await bridge.dispatch(
+        "ws.apply_patch",
+        {
+            "path": "f0.txt",
+            "old_text": "".join(f"f0_line_{j:02d} = {'x' * 40}\n" for j in range(5)),
+            "new_text": "".join(f"f0_line_{j:02d} = {'y' * 40}\n" for j in range(5)),
+            "dry_run": True,
+        },
+    )
+    res1 = await bridge.dispatch(
+        "ws.apply_patch",
+        {
+            "path": "f1.txt",
+            "old_text": "".join(f"f1_line_{j:02d} = {'x' * 40}\n" for j in range(10)),
+            "new_text": "".join(f"f1_line_{j:02d} = {'y' * 40}\n" for j in range(10)),
+            "dry_run": True,
+        },
+    )
+    res2 = await bridge.dispatch(
+        "ws.write_text",
+        {
+            "path": "f2.txt",
+            "content": "".join(f"f2_line_{j:02d} = {'z' * 40}\n" for j in range(15)),
+            "dry_run": True,
+        },
+    )
+    res3 = await bridge.dispatch(
+        "ws.write_text",
+        {
+            "path": "f3_new.txt",
+            "content": "brand new content\n",
+            "dry_run": True,
+        },
+    )
+    # Identical rewrite after budget exhaustion keeps empty diff.
+    same_content = (mcp.workspace / "f3.txt").read_text(encoding="utf-8")
+    await bridge.dispatch("ws.write_text", {"path": "f3.txt", "content": same_content, "dry_run": True})
+
+    assert len(bridge.dry_run_diffs) == 5
+    # First entry fits verbatim.
+    assert bridge.dry_run_diffs[0] == {"path": "f0.txt", "created": False, "diff": res0["diff"]}
+    # Second entry exceeds remaining budget and is trimmed.
+    assert bridge.dry_run_diffs[1]["path"] == "f1.txt"
+    assert bridge.dry_run_diffs[1]["diff"].endswith(bridge_mod._DRY_RUN_DIFF_BUDGET_EXCEEDED_SUFFIX)
+    assert len(bridge.dry_run_diffs[1]["diff"]) < len(res1["diff"])
+    # Subsequent entries from write_text get compact omitted notices with preserved metadata.
+    assert bridge.dry_run_diffs[2] == {
+        "path": "f2.txt",
+        "created": False,
+        "diff": bridge_mod._DRY_RUN_DIFF_BUDGET_OMITTED_NOTICE,
+    }
+    assert bridge.dry_run_diffs[3] == {
+        "path": "f3_new.txt",
+        "created": True,
+        "diff": bridge_mod._DRY_RUN_DIFF_BUDGET_OMITTED_NOTICE,
+    }
+    assert bridge.dry_run_diffs[4] == {"path": "f3.txt", "created": False, "diff": ""}
+    # Individual RPC return values remain intact.
+    assert res2["diff"].startswith("--- a/f2.txt\n+++ b/f2.txt\n")
+    assert res3["created"] is True
+    # Total serialized dry_run_diffs stays tightly bounded.
+    total_bytes = len(json.dumps(bridge.dry_run_diffs, ensure_ascii=False).encode("utf-8"))
+    assert total_bytes < 2_500
+
+
+async def test_apply_patch_near_quota_2mib_succeeds_through_isolated_runner(mcp: McpEnv) -> None:
+    import json
+
+    from src.codemode.runner import IsolatedRunner
+
+    old_text = "".join(f"line_{i:05d} = {'A' * 65}\n" for i in range(26_000))
+    new_text = "".join(f"line_{i:05d} = {'B' * 65}\n" for i in range(26_000))
+    target = mcp.workspace / "near_quota_26k.txt"
+    target.write_text(old_text, encoding="utf-8")
+
+    script = (
+        "text = ws.read_text('near_quota_26k.txt')\n"
+        "updated = text.replace('A' * 65, 'B' * 65)\n"
+        "res = ws.apply_patch('near_quota_26k.txt', old_text=text, new_text=updated)\n"
+        "emit('res', {\n"
+        "    'path': res['path'],\n"
+        "    'dry_run': res['dry_run'],\n"
+        "    'bytes': res.get('bytes'),\n"
+        "    'undo_id': res.get('undo_id'),\n"
+        "    'diff_len': len(res['diff']),\n"
+        "    'diff_tail': res['diff'][-200:],\n"
+        "})\n"
+    )
+    runner = IsolatedRunner()
+
+    def _recording_handler(bridge: WorkspaceBridge, frames: list[int]):
+        async def _handler(method: str, params: dict[str, Any]) -> Any:
+            outcome = await bridge.dispatch(method, params)
+            if method == "ws.apply_patch":
+                frame = json.dumps(
+                    {"jsonrpc": "2.0", "id": 1, "result": outcome},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                frames.append(len(frame.encode("utf-8")))
+            return outcome
+
+        return _handler
+
+    # 1. dry_run=True
+    bridge_dry = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=True)
+    dry_frames: list[int] = []
+    dry_run = await runner.run(
+        script,
+        workspace_root=mcp.workspace,
+        rpc_handler=_recording_handler(bridge_dry, dry_frames),
+    )
+    assert dry_run.ok, f"dry_run IsolatedRunner failed: {dry_run.error_type}: {dry_run.error_message}"
+    dry_res = dry_run.emitted["res"]
+    assert dry_res["path"] == target.name
+    assert dry_res["dry_run"] is True
+    assert "已截断" in dry_res["diff_tail"]
+    assert "26000 -> 26000 行" in dry_res["diff_tail"]
+    assert len(dry_frames) == 1 and dry_frames[0] < 300 * 1024
+    assert target.read_text(encoding="utf-8") == old_text
+
+    # 2. dry_run=False
+    bridge_real = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", dry_run=False)
+    real_frames: list[int] = []
+    real_run = await runner.run(
+        script,
+        workspace_root=mcp.workspace,
+        rpc_handler=_recording_handler(bridge_real, real_frames),
+    )
+    assert real_run.ok, f"real IsolatedRunner failed: {real_run.error_type}: {real_run.error_message}"
+    real_res = real_run.emitted["res"]
+    assert real_res["path"] == target.name
+    assert real_res["dry_run"] is False
+    assert real_res["bytes"] == len(new_text.encode("utf-8"))
+    assert real_res["undo_id"]
+    assert "已截断" in real_res["diff_tail"]
+    assert len(real_frames) == 1 and real_frames[0] < 300 * 1024
+    assert target.read_text(encoding="utf-8") == new_text
+

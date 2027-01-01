@@ -98,6 +98,38 @@ def replace_hunks(text: str, params: dict[str, Any]) -> str:
     return updated_text
 
 
+def _count_span_lines(text: str, start: int, end: int) -> int:
+    if end <= start:
+        return 0
+    return text.count("\n", start, end) + (0 if text[end - 1] == "\n" else 1)
+
+
+def _advance_lines(text: str, start: int, end: int, max_lines: int) -> tuple[int, int]:
+    pos = start
+    lines = 0
+    while pos < end and lines < max_lines:
+        nl = text.find("\n", pos, end)
+        lines += 1
+        if nl < 0:
+            return end, lines
+        pos = nl + 1
+    return pos, lines
+
+
+def _append_bounded(out: list[str], chunk: str, chars: int, max_chars: int | None) -> tuple[int, bool]:
+    if max_chars is None:
+        out.append(chunk)
+        return chars + len(chunk), False
+    if chars + len(chunk) > max_chars:
+        remaining = max_chars - chars
+        if remaining > 0:
+            out.append(chunk[:remaining])
+            chars += remaining
+        return chars, True
+    out.append(chunk)
+    return chars + len(chunk), False
+
+
 def _format_range_unified(start: int, stop: int) -> str:
     """Format a 0-based [start, stop) line range per the unified diff spec."""
     beginning = start + 1
@@ -148,6 +180,10 @@ def unified_diff_from_spans(
     fromfile: str,
     tofile: str,
     context: int = 3,
+    max_chars: int | None = None,
+    max_span_lines: int | None = None,
+    window_lines: int | None = None,
+    truncated_suffix: str = "\n... [diff 已截断]",
 ) -> str:
     """Generate a unified diff strictly from merged context windows around resolved spans."""
     if not spans:
@@ -166,12 +202,26 @@ def unified_diff_from_spans(
             merged_windows.append((win_start, win_end, [span]))
 
     out: list[str] = []
+    chars = 0
     started = False
     old_base_line = 0
     prev_win_start = 0
     line_delta = 0
+    char_truncated = False
+    windowed = False
+    windowed_old_lines = 0
+    windowed_new_lines = 0
+    preview_old_lines = 0
+    preview_new_lines = 0
+    effective_window_lines = (
+        max(1, window_lines if window_lines is not None else min(400, max_span_lines))
+        if max_span_lines is not None
+        else None
+    )
 
     for win_start, win_end, win_spans in merged_windows:
+        if char_truncated:
+            break
         old_window = text[win_start:win_end]
         parts: list[str] = []
         cursor = win_start
@@ -189,27 +239,80 @@ def unified_diff_from_spans(
         prev_win_start = win_start
         new_base_line = old_base_line + line_delta
 
-        old_lines = old_window.splitlines(keepends=True)
-        new_lines = new_window.splitlines(keepends=True)
+        old_line_count = _count_span_lines(old_window, 0, len(old_window))
+        new_line_count = _count_span_lines(new_window, 0, len(new_window))
+
+        if (
+            max_span_lines is not None
+            and effective_window_lines is not None
+            and (old_line_count > max_span_lines or new_line_count > max_span_lines)
+        ):
+            old_slice_end, prev_old = _advance_lines(old_window, 0, len(old_window), effective_window_lines)
+            new_slice_end, prev_new = _advance_lines(new_window, 0, len(new_window), effective_window_lines)
+            old_lines = old_window[:old_slice_end].splitlines(keepends=True)
+            new_lines = new_window[:new_slice_end].splitlines(keepends=True)
+            windowed = True
+            windowed_old_lines += old_line_count
+            windowed_new_lines += new_line_count
+            preview_old_lines += prev_old
+            preview_new_lines += prev_new
+        else:
+            old_lines = old_window.splitlines(keepends=True)
+            new_lines = new_window.splitlines(keepends=True)
 
         matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
         for group in matcher.get_grouped_opcodes(context):
             if not started:
-                out.append(f"--- {fromfile}\n")
-                out.append(f"+++ {tofile}\n")
+                for header in (f"--- {fromfile}\n", f"+++ {tofile}\n"):
+                    chars, char_truncated = _append_bounded(out, header, chars, max_chars)
+                    if char_truncated:
+                        break
                 started = True
+                if char_truncated:
+                    break
             first, last = group[0], group[-1]
             file1_range = _format_range_unified(old_base_line + first[1], old_base_line + last[2])
             file2_range = _format_range_unified(new_base_line + first[3], new_base_line + last[4])
-            out.append(f"@@ -{file1_range} +{file2_range} @@\n")
+            chars, char_truncated = _append_bounded(
+                out, f"@@ -{file1_range} +{file2_range} @@\n", chars, max_chars
+            )
+            if char_truncated:
+                break
             for tag, i1, i2, j1, j2 in group:
                 if tag == "equal":
-                    out.extend(" " + line for line in old_lines[i1:i2])
+                    for line in old_lines[i1:i2]:
+                        chars, char_truncated = _append_bounded(out, " " + line, chars, max_chars)
+                        if char_truncated:
+                            break
+                    if char_truncated:
+                        break
                 if tag in {"replace", "delete"}:
-                    out.extend("-" + line for line in old_lines[i1:i2])
+                    for line in old_lines[i1:i2]:
+                        chars, char_truncated = _append_bounded(out, "-" + line, chars, max_chars)
+                        if char_truncated:
+                            break
+                    if char_truncated:
+                        break
                 if tag in {"replace", "insert"}:
-                    out.extend("+" + line for line in new_lines[j1:j2])
+                    for line in new_lines[j1:j2]:
+                        chars, char_truncated = _append_bounded(out, "+" + line, chars, max_chars)
+                        if char_truncated:
+                            break
+                    if char_truncated:
+                        break
+            if char_truncated:
+                break
 
-        line_delta += len(new_lines) - len(old_lines)
+        line_delta += new_line_count - old_line_count
 
-    return "".join(out)
+    result = "".join(out)
+    if windowed:
+        if result and not result.endswith("\n"):
+            result += "\n"
+        return (
+            f"{result}... [diff 已截断: 变更范围 {windowed_old_lines} -> {windowed_new_lines} 行，"
+            f"仅展示前 {preview_old_lines}/{preview_new_lines} 行窗口]"
+        )
+    if char_truncated:
+        return result + truncated_suffix
+    return result
