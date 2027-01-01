@@ -533,6 +533,69 @@ def _uniq_critical_write_reason(
     return None
 
 
+def _extract_unquoted_redir_target(raw: str, *, is_pwsh: bool) -> tuple[bool, str]:
+    """Return (found_output_redir, inline_target) for an unquoted ``>`` redirection in *raw*."""
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if not in_single and ((not is_pwsh and ch == "\\") or (is_pwsh and ch == "`")):
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch == ">":
+            j = i + 1
+            if j < n and raw[j] in (">", "|"):
+                j += 1
+            if j < n and raw[j] == "&":
+                # fd duplication (e.g. 2>&1, >&2), not a file path target
+                i = j + 1
+                continue
+            return True, raw[j:]
+        i += 1
+    return False, ""
+
+
+def _redirection_critical_write_reason(
+    tokens: Sequence[str],
+    *,
+    raw_tokens: Sequence[str] | None,
+    is_pwsh: bool,
+    cwd: Path | None,
+) -> str | None:
+    """Return a critical reason when a shell output redirection targets an L3-protected file."""
+    n = len(tokens)
+    for idx in range(n):
+        raw = raw_tokens[idx] if raw_tokens is not None and idx < len(raw_tokens) else tokens[idx]
+        if ">" not in raw:
+            continue
+        found, inline_target = _extract_unquoted_redir_target(raw, is_pwsh=is_pwsh)
+        if not found:
+            continue
+        target = inline_target if inline_target else (tokens[idx + 1] if idx + 1 < n else "")
+        if not target:
+            continue
+        reason = _check_critical_write_target(target, sandbox=None, cwd=cwd)
+        if reason is not None:
+            return reason
+    return None
+
+
 def _is_git_readonly(args: list[str]) -> bool:
     """Allow only git invocations that never read repository .git/config.
 
@@ -671,7 +734,9 @@ def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
         return args in (["--version"], ["-V"])
     if cmd == "node":
         return args in (["-v"], ["--version"])
-    if cmd in {"npm", "pnpm", "yarn"}:
+    if cmd in {"npm", "pnpm"}:
+        # yarn is excluded: .yarnrc (yarn-path) and .yarnrc.yml (yarnPath/plugins)
+        # can execute untrusted workspace JS even for -v/--version/list/ls.
         return _is_node_pkg_readonly(args)
     if cmd in {"pip", "pip3"}:
         return _is_pip_readonly(args)
@@ -1483,7 +1548,10 @@ def _is_critical_segment(
                 return nested_reason
 
     if not unwrapped.tokens:
-        return None
+        return _redirection_critical_write_reason(tokens, raw_tokens=raw_tokens, is_pwsh=is_pwsh, cwd=cwd)
+    redir_reason = _redirection_critical_write_reason(tokens, raw_tokens=raw_tokens, is_pwsh=is_pwsh, cwd=cwd)
+    if redir_reason is not None:
+        return redir_reason
     cmd = _strip_exe(unwrapped.tokens[0])
     rest = unwrapped.tokens[1:]
     if cmd in _LOOPBACK_HTTP_CMDS and _is_safe_loopback_http(cmd, rest, is_pwsh=is_pwsh):
