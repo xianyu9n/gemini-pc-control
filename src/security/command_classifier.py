@@ -84,6 +84,12 @@ _TREE_FORBIDDEN_SHORT_FLAGS = "lo"
 _TREE_FORBIDDEN_LONG_FLAGS = ("--fromfile",)
 _DU_FORBIDDEN_SHORT_FLAGS = "LX"
 _DU_FORBIDDEN_LONG_FLAGS = ("--dereference", "--files0-from", "--exclude-from")
+_LS_FORBIDDEN_SHORT_FLAGS = "LH"
+_LS_FORBIDDEN_LONG_FLAGS = (
+    "--dereference",
+    "--dereference-command-line",
+    "--dereference-command-line-symlink-to-dir",
+)
 _WC_FORBIDDEN_LONG_FLAGS = ("--files0-from",)
 _DATE_FORBIDDEN_SHORT_FLAGS = "fs"
 _DATE_FORBIDDEN_LONG_FLAGS = ("--file", "--set")
@@ -750,6 +756,14 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
             args,
             short_chars=_DU_FORBIDDEN_SHORT_FLAGS,
             long_flags=_DU_FORBIDDEN_LONG_FLAGS,
+        ):
+            return False
+        return True
+    if cmd in {"ls", "ll", "dir"}:
+        if _has_forbidden_flags(
+            args,
+            short_chars=_LS_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_LS_FORBIDDEN_LONG_FLAGS,
         ):
             return False
         return True

@@ -2159,6 +2159,16 @@ def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
         ("git_bash", "du -L ."),
         ("git_bash", "du -sL ."),
         ("git_bash", "du --dereference ."),
+        ("git_bash", "ls -L ."),
+        ("git_bash", "ls -LR ."),
+        ("git_bash", "ls -H ."),
+        ("git_bash", "ls -alH ."),
+        ("git_bash", "ls --dereference ."),
+        ("git_bash", "ls --deref ."),
+        ("git_bash", "ls --dereference-command-line ."),
+        ("git_bash", "ls --dereference-command-line-symlink-to-dir ."),
+        ("git_bash", "ll -L ."),
+        ("git_bash", "dir --dereference -R ."),
     ):
         risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
         assert risk == "high_risk", (shell, cmd, risk)
@@ -2175,6 +2185,11 @@ def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
         ("git_bash", "find . -lname '*.txt'"),
         ("git_bash", "tree -L 2"),
         ("git_bash", "du -sh ."),
+        ("git_bash", "ls -l ."),
+        ("git_bash", "ls -la ."),
+        ("git_bash", "ls -R ."),
+        ("git_bash", "dir -la ."),
+        ("git_bash", "ls -- -L"),
     ):
         risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
         assert risk == "read_only", (shell, cmd, risk)
