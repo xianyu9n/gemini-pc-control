@@ -17,10 +17,13 @@ import difflib
 import fnmatch
 import hashlib
 import os
+import re
 import stat as stat_mod
 import time
 from collections import deque
-from pathlib import Path, PurePosixPath
+from collections.abc import Callable
+from functools import lru_cache
+from pathlib import Path, PurePosixPath  # noqa: F401
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..mcp_server.proc import (
@@ -425,64 +428,202 @@ def _normalize_glob_pattern(pattern: str) -> str:
 
 
 _GLOB_WILDCARD_CHARS = frozenset("*?[")
+_POSIX_SET_OPS_RE = re.compile(r"([&~|])")
 
 
-def _is_literal_relative_dir(dir_pat: str) -> bool:
-    if not dir_pat or dir_pat.startswith("/") or "//" in dir_pat:
-        return False
-    if any(ch in _GLOB_WILDCARD_CHARS for ch in dir_pat):
-        return False
-    return all(seg not in (".", "..") for seg in dir_pat.split("/"))
+def _match_always_true(_rel: str) -> bool:
+    return True
+
+
+def _compile_fnmatch_regex(pat: str, case_insensitive: bool) -> re.Pattern[str]:
+    flags = re.IGNORECASE if case_insensitive else 0
+    return re.compile(fnmatch.translate(pat), flags)
+
+
+def _translate_posix_segment(seg: str) -> str:
+    """Translate a single POSIX path segment (no '/') into a regex fragment."""
+    if seg and all(ch == "*" for ch in seg):
+        return "[^/]+"
+    star = object()
+    res: list[Any] = []
+    i, n = 0, len(seg)
+    while i < n:
+        c = seg[i]
+        i += 1
+        if c == "*":
+            if not res or res[-1] is not star:
+                res.append(star)
+        elif c == "?":
+            res.append("[^/]")
+        elif c == "[":
+            j = i
+            if j < n and seg[j] == "!":
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                res.append(r"\[")
+            else:
+                stuff = seg[i:j]
+                if "-" not in stuff:
+                    stuff = stuff.replace("\\", r"\\")
+                else:
+                    chunks: list[str] = []
+                    k = i + 2 if seg[i] == "!" else i + 1
+                    while True:
+                        k = seg.find("-", k, j)
+                        if k < 0:
+                            break
+                        chunks.append(seg[i:k])
+                        i = k + 1
+                        k = k + 3
+                    chunk = seg[i:j]
+                    if chunk:
+                        chunks.append(chunk)
+                    else:
+                        chunks[-1] += "-"
+                    for k in range(len(chunks) - 1, 0, -1):
+                        if chunks[k - 1][-1] > chunks[k][0]:
+                            chunks[k - 1] = chunks[k - 1][:-1] + chunks[k][1:]
+                            del chunks[k]
+                    stuff = "-".join(
+                        s.replace("\\", r"\\").replace("-", r"\-")
+                        for s in chunks
+                    )
+                stuff = _POSIX_SET_OPS_RE.sub(r"\\\1", stuff)
+                i = j + 1
+                if not stuff:
+                    res.append("(?!)")
+                elif stuff == "!":
+                    res.append("[^/]")
+                elif stuff[0] == "!":
+                    inner = stuff[1:]
+                    if inner[0] in ("]", "-"):
+                        res.append(f"(?!/)[^{inner}]")
+                    else:
+                        res.append(f"[^/{inner}]")
+                else:
+                    if stuff[0] in ("^", "["):
+                        stuff = "\\" + stuff
+                    char_cls = f"[{stuff}]"
+                    if re.compile(char_cls).match("/") is not None:
+                        res.append(f"(?!/){char_cls}")
+                    else:
+                        res.append(char_cls)
+        else:
+            res.append(re.escape(c))
+
+    out: list[str] = []
+    idx, total = 0, len(res)
+    while idx < total and res[idx] is not star:
+        out.append(res[idx])
+        idx += 1
+    while idx < total:
+        idx += 1
+        if idx == total:
+            out.append("[^/]*")
+            break
+        fixed_parts: list[str] = []
+        while idx < total and res[idx] is not star:
+            fixed_parts.append(res[idx])
+            idx += 1
+        fixed = "".join(fixed_parts)
+        if idx == total:
+            out.append("[^/]*")
+            out.append(fixed)
+        else:
+            out.append(f"(?>[^/]*?{fixed})")
+    return "".join(out)
+
+
+def _format_fnmatch_branch(pat: str, case_insensitive: bool) -> str:
+    expr = fnmatch.translate(pat)
+    return f"(?i:{expr})" if case_insensitive else expr
+
+
+def _build_posix_segment_branch(pat: str) -> str | None:
+    segments = [seg for seg in pat.split("/") if seg and seg != "."]
+    if not segments:
+        return None
+    body = "/".join(_translate_posix_segment(seg) for seg in segments)
+    return rf"(?s:(?:^|.*/){body})\Z"
+
+
+@lru_cache(maxsize=256)
+def _compile_glob_matcher(pat: str, case_insensitive: bool) -> Callable[[str], bool]:
+    if not pat:
+        return _match_always_true
+    if pat.startswith("/"):
+        fn_match = _compile_fnmatch_regex(pat[1:], case_insensitive).match
+
+        def _match_anchored(rel: str) -> bool:
+            return fn_match(rel) is not None
+
+        return _match_anchored
+    if "/" not in pat:
+        fn_match = _compile_fnmatch_regex(pat, case_insensitive).match
+        if pat.startswith("*"):
+            def _match_leading_star(rel: str) -> bool:
+                return fn_match(rel) is not None
+
+            return _match_leading_star
+        if "*" in pat:
+            def _match_single_star(rel: str) -> bool:
+                slash = rel.rfind("/")
+                name = rel[slash + 1 :] if slash != -1 else rel
+                return fn_match(name) is not None or fn_match(rel) is not None
+
+            return _match_single_star
+
+        def _match_single_name(rel: str) -> bool:
+            slash = rel.rfind("/")
+            return fn_match(rel[slash + 1 :] if slash != -1 else rel) is not None
+
+        return _match_single_name
+    if pat.startswith("**/"):
+        rest = pat[3:]
+        if "/" not in rest:
+            rest_match = _compile_fnmatch_regex(rest, case_insensitive).match
+            if rest.startswith("*"):
+                def _match_globstar_leading_star(rel: str) -> bool:
+                    return rest_match(rel) is not None
+
+                return _match_globstar_leading_star
+            if "*" in rest:
+                full_match = _compile_fnmatch_regex(pat, case_insensitive).match
+
+                def _match_globstar_single_star(rel: str) -> bool:
+                    slash = rel.rfind("/")
+                    name = rel[slash + 1 :] if slash != -1 else rel
+                    return rest_match(name) is not None or full_match(rel) is not None
+
+                return _match_globstar_single_star
+
+            def _match_globstar_single_name(rel: str) -> bool:
+                slash = rel.rfind("/")
+                return rest_match(rel[slash + 1 :] if slash != -1 else rel) is not None
+
+            return _match_globstar_single_name
+
+    branches = [_format_fnmatch_branch(pat, case_insensitive)]
+    if pat.startswith("**/"):
+        branches.append(_format_fnmatch_branch(pat[3:], case_insensitive))
+    posix_branch = _build_posix_segment_branch(pat)
+    if posix_branch is not None:
+        branches.append(posix_branch)
+    combined_match = re.compile("|".join(branches)).match
+
+    def _match_multi(rel: str) -> bool:
+        return combined_match(rel) is not None
+
+    return _match_multi
 
 
 def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> bool:
     pat = pattern if normalized else _normalize_glob_pattern(pattern)
-    if not pat:
-        return True
-    if pat.startswith("/"):
-        return fnmatch.fnmatch(rel_posix, pat[1:])
-    if "/" not in pat:
-        if pat.startswith("*"):
-            return fnmatch.fnmatch(rel_posix, pat)
-        slash = rel_posix.rfind("/")
-        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-        if fnmatch.fnmatch(name, pat):
-            return True
-        return fnmatch.fnmatch(rel_posix, pat) if "*" in pat else False
-    if pat.startswith("**/"):
-        rest = pat[3:]
-        if "/" not in rest:
-            if rest.startswith("*"):
-                return fnmatch.fnmatch(rel_posix, rest)
-            slash = rel_posix.rfind("/")
-            name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-            if fnmatch.fnmatch(name, rest):
-                return True
-            return fnmatch.fnmatch(rel_posix, pat) if "*" in rest else False
-    if fnmatch.fnmatch(rel_posix, pat):
-        return True
-    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-        return True
-    last_slash = pat.rfind("/")
-    last_pat = pat[last_slash + 1 :]
-    if last_pat and last_pat != "**":
-        slash = rel_posix.rfind("/")
-        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-        if not fnmatch.fnmatch(name, last_pat):
-            return False
-        dir_pat = pat[:last_slash]
-        if _is_literal_relative_dir(dir_pat):
-            parent = rel_posix[:slash] if slash != -1 else ""
-            if os.name == "nt":
-                parent, dir_pat = parent.lower(), dir_pat.lower()
-            return parent == dir_pat or parent.endswith(f"/{dir_pat}")
-    # Also support PurePosixPath.match for multi-segment relative patterns like "sub/*.py"
-    try:
-        if PurePosixPath(rel_posix).match(pat):
-            return True
-    except ValueError:
-        pass
-    return False
+    return _compile_glob_matcher(pat, os.name == "nt")(rel_posix)
 
 
 class WorkspaceBridge:
@@ -837,6 +978,7 @@ class WorkspaceBridge:
         start = self._glob_start(root, pattern)
         if start is None:
             return matches
+        matcher = _compile_glob_matcher(pattern, os.name == "nt")
         prefix = "" if start == root else start.relative_to(root).as_posix() + "/"
         queue = deque([(start, prefix, ws_root_prefix + prefix)])
         preferred = os.path.normcase(pattern) if "/" in pattern and not pattern.startswith("/") else ""
@@ -871,7 +1013,7 @@ class WorkspaceBridge:
                     else:
                         scanned += 1
                         rel = f"{root_prefix}{item.name}"
-                        if not _matches_glob(rel, pattern, normalized=True):
+                        if not matcher(rel):
                             continue
                         st = item.stat(follow_symlinks=False)
                         if (
@@ -932,6 +1074,7 @@ class WorkspaceBridge:
         max_results = max(1, min(int(params.get("max_results", 200)), 500))
         raw_glob = params.get("file_glob")
         file_glob = (_normalize_glob_pattern(str(raw_glob)) or None) if raw_glob else None
+        glob_matcher = _compile_glob_matcher(file_glob, os.name == "nt") if file_glob else None
 
         needle = ""
         regex: SafeRegexPattern | None = None
@@ -964,9 +1107,9 @@ class WorkspaceBridge:
                 return
             if ws_rel is None:
                 ws_rel = _normalize_rel(file_path, self.workspace_root)
-            if not glob_checked and file_glob:
-                name = file_path.name if file_glob.startswith("/") else ws_rel
-                if not _matches_glob(name, file_glob, normalized=True):
+            if not glob_checked and glob_matcher is not None:
+                name = file_path.name if file_glob and file_glob.startswith("/") else ws_rel
+                if not glob_matcher(name):
                     return
             if st is None:
                 try:
@@ -1189,7 +1332,7 @@ class WorkspaceBridge:
                             continue
                         queue.append((Path(item.path), f"{ws_rel}/"))
                     else:
-                        if file_glob and not _matches_glob(ws_rel[match_offset:], file_glob, normalized=True):
+                        if glob_matcher is not None and not glob_matcher(ws_rel[match_offset:]):
                             continue
                         st = item.stat(follow_symlinks=False)
                         if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):
