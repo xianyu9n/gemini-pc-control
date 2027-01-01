@@ -29,17 +29,19 @@ class WorkspaceSDK:
         *,
         max_depth: int = 3,
         max_entries: int = 200,
+        include_metadata: bool = True,
     ) -> dict[str, Any]:
-        """List directory entries relative to *path* inside the workspace."""
+        """Return entries with metadata, or grouped names with include_metadata=False."""
         result = self._rpc(
             "ws.list_dir",
             {
                 "path": path,
                 "max_depth": max_depth,
                 "max_entries": max_entries,
+                "include_metadata": include_metadata,
             },
         )
-        return dict(result) if isinstance(result, dict) else {"entries": []}
+        return dict(result) if isinstance(result, dict) else ({"entries": []} if include_metadata else {"dirs": {}})
 
     def glob(
         self,

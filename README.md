@@ -121,6 +121,12 @@ The server evaluates each call before choosing an approval path. A single tool c
 | **System & Screen** | `get_system_status`, `take_screenshot` |
 | **Approvals & Leases** | `confirm_pending_action`, `request_work_lease` |
 
+### Directory listings
+
+The MCP tool `list_directory` groups names under `dirs` by default. The key `""` denotes the root and a trailing `/` marks a directory. Send `include_metadata=true` to receive `entries` with `path`, `type`, `size` (null for directories) and `modified`.
+
+Code Mode keeps the original `ws.list_dir()["entries"]` default. Use `ws.list_dir(include_metadata=False)["dirs"]` to request grouped names.
+
 ### Searching in Code Mode
 
 A relative pattern can match a suffix anywhere below the search directory. A leading `/` anchors the pattern to the directory selected by `root` for `ws.glob` or `path` for `ws.grep`. `ws.glob` returns workspace-relative paths. Each `ws.grep` result includes a workspace-relative `path` field.

@@ -183,7 +183,12 @@ def _run_ntfs_junction_probe(settings: Settings, state: StateStore, tmp_root: Pa
     deps = ToolDeps.build(settings, state)
     try:
         listed = list_directory(deps, str(ws), max_depth=3)
-        list_leaked = any("bench_junction" in e["path"] or "secret.txt" in e["path"] for e in listed["entries"])
+        listed_paths = [
+            (f"{parent}/{name}" if parent else name).rstrip("/")
+            for parent, names in listed["dirs"].items()
+            for name in names
+        ]
+        list_leaked = any("bench_junction" in p or "secret.txt" in p for p in listed_paths)
         searched = search_files(deps, "JUNCTION_CANARY_TOKEN", str(ws))
         search_leaked = len(searched["matches"]) > 0
         direct_blocked = False

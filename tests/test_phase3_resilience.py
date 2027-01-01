@@ -47,7 +47,11 @@ def test_ntfs_junction_skipped_by_list_and_search(tmp_path: Path, settings: Sett
 
     deps = ToolDeps.build(settings, store)
     listed = list_directory(deps, str(ws), max_depth=3)
-    paths = [e["path"] for e in listed["entries"]]
+    paths = [
+        (f"{parent}/{name}" if parent else name).rstrip("/")
+        for parent, names in listed["dirs"].items()
+        for name in names
+    ]
     assert "normal.txt" in paths
     assert not any("link_out" in p or "leaked.txt" in p for p in paths)
 

@@ -746,7 +746,7 @@ class WorkspaceBridge:
         methods = {
             "help": "ws.help(topic='') -> API signatures, 'sandbox' rules, or one method",
             "sandbox": sandbox_rules,
-            "list_dir": "ws.list_dir(path='.', max_depth=3, max_entries=200)",
+            "list_dir": "ws.list_dir(path='.', max_depth=3, max_entries=200, include_metadata=True)",
             "glob": "ws.glob(pattern, root='.', max_results=500) — leading / anchors pattern to root",
             "read_text": "ws.read_text(path, start_line=None, end_line=None, max_bytes=None)",
             "grep": "ws.grep(pattern, path='.', is_regex=False, max_results=200, file_glob=None) — leading / anchors file_glob to path",
@@ -791,7 +791,14 @@ class WorkspaceBridge:
         target = self._resolve_in_workspace("ws.list_dir", raw_path, for_write=False)
         max_depth = int(params.get("max_depth", 3))
         max_entries = int(params.get("max_entries", 200))
-        return list_directory(self.deps, str(target), max_depth=max_depth, max_entries=max_entries)
+        include_metadata = bool(params.get("include_metadata", True))
+        return list_directory(
+            self.deps,
+            str(target),
+            max_depth=max_depth,
+            max_entries=max_entries,
+            include_metadata=include_metadata,
+        )
 
     def _glob_start(self, root: Path, pattern: str | None) -> Path | None:
         """Only an explicit leading slash excludes matches below other parents."""

@@ -94,6 +94,51 @@ ws.emit("alpha_head", snippet)
     assert audits[0]["detail"]["ops_count"]["read"] == 4
 
 
+async def test_list_dir_include_metadata_forwarding(mcp: McpEnv) -> None:  # noqa: F811
+    pkg = mcp.workspace / "pkg"
+    (pkg / "sub").mkdir(parents=True)
+    alpha = pkg / "alpha.py"
+    alpha.write_text("x = 1\n", encoding="utf-8", newline="\n")
+
+    script = """
+compact = ws.list_dir("pkg", max_depth=2, include_metadata=False)
+detailed = ws.list_dir("pkg", max_depth=2)
+assert detailed["entries"] == ws.list_dir("pkg", include_metadata=True)["entries"]
+help_info = ws.help("list_dir")
+ws.emit("compact_dirs", compact.get("dirs"))
+ws.emit("compact_has_entries", "entries" in compact)
+ws.emit("detailed_entries", detailed.get("entries"))
+ws.emit("detailed_has_dirs", "dirs" in detailed)
+ws.emit("help", help_info)
+"""
+    res = await call_tool(
+        mcp,
+        "run_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "access_mode": "read_only",
+            "intent_summary": "验证 ws.list_dir 分组输出与 include_metadata 透传",
+            "script": script,
+        },
+    )
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    emitted = payload["emitted"]
+    assert emitted["compact_has_entries"] is False
+    assert emitted["compact_dirs"] == {"": ["alpha.py", "sub/"]}
+    assert emitted["detailed_has_dirs"] is False
+    by_path = {entry["path"]: entry for entry in emitted["detailed_entries"]}
+    assert by_path["alpha.py"]["type"] == "file"
+    assert by_path["alpha.py"]["size"] == alpha.stat().st_size == 6
+    assert "modified" in by_path["alpha.py"]
+    assert by_path["sub"]["type"] == "dir"
+    assert by_path["sub"]["size"] is None
+    assert "include_metadata=True" in emitted["help"]["list_dir"]
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    assert bridge._op_list_dir({"path": "pkg"})["entries"] == emitted["detailed_entries"]
+
+
 def test_op_glob_output_parity_root_and_nested_zero_relpath(
     mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
