@@ -78,10 +78,9 @@ def build_admin_routes(
     async def dashboard_snapshot(request: Request) -> JSONResponse:
         mode_raw = (request.query_params.get("mode") or "boot").strip().lower()
         mode = "resume" if mode_raw == "resume" else "boot"
-        default_include_system = "1" if mode == "resume" else "auto"
         include_system = _parse_include_system_query(
             request.query_params.get("include_system"),
-            default=default_include_system,
+            default="auto",
         )
         try:
             audit_limit = int(request.query_params.get("audit_limit", "60"))

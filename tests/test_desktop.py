@@ -783,7 +783,63 @@ async def test_dashboard_auto_returns_before_busy_host_loader_finishes(desktop: 
     assert hot.json()["system"] == forced.json()["system"]
 
 
-async def test_dashboard_snapshot_single_process_boot_and_resume(desktop: DesktopEnv) -> None:
+async def test_dashboard_resume_returns_before_blocked_system_probe_finishes(
+    desktop: DesktopEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from src.desktop import ui_routes
+    from src.mcp_server import tools_system
+
+    cache = tools_system.SystemStatusCache(ttl_seconds=60)
+    monkeypatch.setattr(desktop.deps, "system_status_cache", cache)
+    started, release, timed_out = threading.Event(), threading.Event(), threading.Event()
+    orig_collect = tools_system._collect_telemetry
+    orig_get_system_status = ui_routes.get_system_status
+    direct_calls = 0
+
+    def blocked_collect(target_cache: tools_system.SystemStatusCache) -> dict[str, Any]:
+        started.set()
+        if not release.wait(5):
+            timed_out.set()
+        return orig_collect(target_cache)
+
+    def tracked_get_system_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal direct_calls
+        direct_calls += 1
+        return orig_get_system_status(*args, **kwargs)
+
+    monkeypatch.setattr(tools_system, "_collect_telemetry", blocked_collect)
+    monkeypatch.setattr(ui_routes, "get_system_status", tracked_get_system_status)
+
+    probe = asyncio.create_task(desktop.admin.get("/api/system?include_policy=0"))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        resume_resp = await asyncio.wait_for(desktop.admin.get("/api/dashboard?mode=resume"), timeout=1.0)
+        assert resume_resp.status_code == 200
+        resume = resume_resp.json()
+        assert resume["mode"] == "resume"
+        assert resume["system"] is None
+        assert resume["system_pending"] is True
+        assert isinstance(resume["tasks"]["tasks"], list)
+        assert isinstance(resume["leases"]["leases"], list)
+        assert isinstance(resume["undo"]["entries"], list)
+        assert "session" in resume["audit_stats"]
+        assert direct_calls == 1, "resume must not invoke get_system_status on cold cache"
+        assert not timed_out.is_set() and not probe.done(), "resume waited for the blocked host probe"
+    finally:
+        release.set()
+        probe_resp = await probe
+    assert probe_resp.status_code == 200
+
+
+async def test_dashboard_snapshot_single_process_boot_and_resume(
+    desktop: DesktopEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.desktop import ui_routes
+
     if desktop.deps.system_status_cache is not None:
         desktop.deps.system_status_cache.clear(include_static=False)
 
@@ -832,23 +888,66 @@ async def test_dashboard_snapshot_single_process_boot_and_resume(desktop: Deskto
     assert forced["system"] is not None
     assert forced["system_pending"] is False
 
-    # Resume mode omits boot-only state/tunnel/audit and includes system.
-    resume_resp = await desktop.admin.get("/api/dashboard?mode=resume")
-    assert resume_resp.status_code == 200
-    assert resume_resp.headers["cache-control"] == "no-store"
-    resume = resume_resp.json()
-    assert resume["mode"] == "resume"
-    assert "state" not in resume
-    assert "tunnel" not in resume
-    assert "audit" not in resume
-    assert resume["reload"] is None
-    assert resume["system"] is not None
-    assert "policy" not in resume["system"]
-    assert resume["system_pending"] is False
-    assert isinstance(resume["tasks"]["tasks"], list)
-    assert isinstance(resume["leases"]["leases"], list)
-    assert isinstance(resume["undo"]["entries"], list)
-    assert "session" in resume["audit_stats"]
+    # Cold cache resume: omits boot-only fields and defers system without invoking get_system_status.
+    if desktop.deps.system_status_cache is not None:
+        desktop.deps.system_status_cache.clear(include_static=False)
+    orig_get_system_status = ui_routes.get_system_status
+    system_calls = 0
+
+    def tracked_get_system_status(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal system_calls
+        system_calls += 1
+        return orig_get_system_status(*args, **kwargs)
+
+    monkeypatch.setattr(ui_routes, "get_system_status", tracked_get_system_status)
+
+    resume_cold_resp = await desktop.admin.get("/api/dashboard?mode=resume")
+    assert resume_cold_resp.status_code == 200
+    assert resume_cold_resp.headers["cache-control"] == "no-store"
+    resume_cold = resume_cold_resp.json()
+    assert resume_cold["mode"] == "resume"
+    assert "state" not in resume_cold
+    assert "tunnel" not in resume_cold
+    assert "audit" not in resume_cold
+    assert resume_cold["reload"] is None
+    assert resume_cold["system"] is None
+    assert resume_cold["system_pending"] is True
+    assert system_calls == 0
+    assert isinstance(resume_cold["tasks"]["tasks"], list)
+    assert isinstance(resume_cold["leases"]["leases"], list)
+    assert isinstance(resume_cold["undo"]["entries"], list)
+    assert "session" in resume_cold["audit_stats"]
+
+    # Explicit include_system=1 on cold resume collects telemetry inline.
+    resume_forced_resp = await desktop.admin.get("/api/dashboard?mode=resume&include_system=1")
+    assert resume_forced_resp.status_code == 200
+    resume_forced = resume_forced_resp.json()
+    assert resume_forced["mode"] == "resume"
+    assert resume_forced["system"] is not None
+    assert "policy" not in resume_forced["system"]
+    assert resume_forced["system_pending"] is False
+    assert system_calls == 1
+
+    # Warm cache resume returns cached system inline with system_pending=False.
+    resume_warm_resp = await desktop.admin.get("/api/dashboard?mode=resume")
+    assert resume_warm_resp.status_code == 200
+    resume_warm = resume_warm_resp.json()
+    assert resume_warm["mode"] == "resume"
+    assert "state" not in resume_warm
+    assert "tunnel" not in resume_warm
+    assert "audit" not in resume_warm
+    assert resume_warm["reload"] is None
+    assert resume_warm["system"] is not None
+    assert "policy" not in resume_warm["system"]
+    assert resume_warm["system_pending"] is False
+    assert system_calls == 1
+
+    # Explicit include_system=0 on warm resume omits system without marking pending.
+    resume_nosys_resp = await desktop.admin.get("/api/dashboard?mode=resume&include_system=0")
+    assert resume_nosys_resp.status_code == 200
+    resume_nosys = resume_nosys_resp.json()
+    assert resume_nosys["system"] is None
+    assert resume_nosys["system_pending"] is False
 
 
 async def test_panel_uses_batched_dashboard_snapshot(desktop: DesktopEnv) -> None:

@@ -651,17 +651,43 @@ async def test_supervisor_dashboard_snapshot_enrichment_and_auth(settings: Setti
         assert isinstance(boot_data["audit"]["entries"], list)
         assert "session" in boot_data["audit_stats"]
 
-        resume_resp = await adm_client.get("/api/dashboard?mode=resume")
-        assert resume_resp.status_code == 200
-        assert resume_resp.headers["cache-control"] == "no-store"
-        resume_data = resume_resp.json()
-        assert resume_data["mode"] == "resume"
-        assert "state" not in resume_data
-        assert "tunnel" not in resume_data
-        assert "audit" not in resume_data
-        assert resume_data["reload"]["mode"] == "supervisor"
-        assert resume_data["system"] is not None
-        assert resume_data["system_pending"] is False
+        # Cold cache resume: supervisor enriches reload without blocking on telemetry.
+        resume_cold_resp = await adm_client.get("/api/dashboard?mode=resume")
+        assert resume_cold_resp.status_code == 200
+        assert resume_cold_resp.headers["cache-control"] == "no-store"
+        resume_cold = resume_cold_resp.json()
+        assert resume_cold["mode"] == "resume"
+        assert "state" not in resume_cold
+        assert "tunnel" not in resume_cold
+        assert "audit" not in resume_cold
+        assert resume_cold["reload"]["mode"] == "supervisor"
+        assert resume_cold["system"] is None
+        assert resume_cold["system_pending"] is True
+
+        # Explicit include_system=1 on cold resume collects telemetry inline and warms the worker cache.
+        resume_forced_resp = await adm_client.get("/api/dashboard?mode=resume&include_system=1")
+        assert resume_forced_resp.status_code == 200
+        assert resume_forced_resp.headers["cache-control"] == "no-store"
+        resume_forced = resume_forced_resp.json()
+        assert resume_forced["mode"] == "resume"
+        assert resume_forced["reload"]["mode"] == "supervisor"
+        assert resume_forced["system"] is not None
+        assert "policy" not in resume_forced["system"]
+        assert resume_forced["system_pending"] is False
+
+        # Warm cache resume returns cached telemetry inline with system_pending=False.
+        resume_warm_resp = await adm_client.get("/api/dashboard?mode=resume")
+        assert resume_warm_resp.status_code == 200
+        assert resume_warm_resp.headers["cache-control"] == "no-store"
+        resume_warm = resume_warm_resp.json()
+        assert resume_warm["mode"] == "resume"
+        assert "state" not in resume_warm
+        assert "tunnel" not in resume_warm
+        assert "audit" not in resume_warm
+        assert resume_warm["reload"]["mode"] == "supervisor"
+        assert resume_warm["system"] is not None
+        assert "policy" not in resume_warm["system"]
+        assert resume_warm["system_pending"] is False
     finally:
         await adm_client.aclose()
         await tunnel.stop()
