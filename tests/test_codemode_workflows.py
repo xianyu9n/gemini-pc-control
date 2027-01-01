@@ -197,7 +197,8 @@ async def test_atomic_refuses_no_snapshot_and_preserves_concurrent_edit(mcp: Mcp
     assert path.read_text() == "external"
 
 
-async def test_cancelled_atomic_run_restores_files(mcp: McpEnv, monkeypatch) -> None:
+@pytest.mark.parametrize("atomic", [True, False])
+async def test_cancelled_run_reports_published_or_rolled_back_writes(mcp: McpEnv, monkeypatch, atomic: bool) -> None:
     async def cancelled(self, script, *, workspace_root, rpc_handler):
         await rpc_handler("ws.write_text", {"path": "partial.txt", "content": "first"})
         raise asyncio.CancelledError()
@@ -207,9 +208,12 @@ async def test_cancelled_atomic_run_restores_files(mcp: McpEnv, monkeypatch) -> 
     with pytest.raises(asyncio.CancelledError):
         await tools_codemode.run_workspace_script(
             mcp.deps, str(mcp.workspace), "read_write", "cancel", "pass",
-            lease_id=_lease(mcp).lease_id, atomic=True,
+            lease_id=_lease(mcp).lease_id, atomic=atomic,
         )
-    assert not (mcp.workspace / "partial.txt").exists()
+    assert (mcp.workspace / "partial.txt").exists() is not atomic
+    assert len(mcp.deps.undo.list_entries(8)) == (0 if atomic else 1)
+    event = mcp.deps.audit.tail(1)[0]
+    assert (event["event"], event["tool"], event["ok"]) == ("tool_call", "run_workspace_script", False)
 
 
 async def test_scratch_across_guest_runs_and_expiry(mcp: McpEnv, monkeypatch) -> None:

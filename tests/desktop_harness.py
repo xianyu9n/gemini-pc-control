@@ -303,6 +303,7 @@ function createHarness(options = {}) {
       config: { mcp_url: 'http://127.0.0.1:18765/mcp', tunnel_provider: 'none', app_version: 'test' },
       tunnel: { status: 'offline', provider: 'none' },
       tools: [],
+      undo_tools: ['write_file', 'edit_file', 'run_workspace_script'],
     },
     tunnel: { tunnel: { status: 'offline', provider: 'none' } },
     system: {

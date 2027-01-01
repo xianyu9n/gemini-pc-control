@@ -316,6 +316,7 @@ td.right { text-align:right; }
     run_workspace_script: '工作区脚本', run_readonly_workspace_script: '只读脚本',
     run_linux_sandbox: 'Linux 沙箱'
   };
+  var undoToolsMap = null;
   var API = '/api';
 
   function el(id) { return document.getElementById(id); }
@@ -527,6 +528,13 @@ td.right { text-align:right; }
     text('footer-version', (data.config && data.config.version) ? ('Gemini PC Control v' + data.config.version) : 'Gemini PC Control');
     if (data.tool_labels) {
       Object.assign(TOOL_LABELS, data.tool_labels);
+    }
+    if (Array.isArray(data.undo_tools)) {
+      var nextUndoTools = Object.create(null);
+      data.undo_tools.forEach(function (name) {
+        if (typeof name === 'string' && name) nextUndoTools[name] = true;
+      });
+      undoToolsMap = nextUndoTools;
     }
     // A live state event may already have changed emergency stop or policy.
     if (revision === stateRevision) applyState(data.state || {});
@@ -1607,6 +1615,15 @@ td.right { text-align:right; }
     });
   }
 
+  function shouldRefreshUndoForAudit(entry) {
+    if (!entry) return false;
+    if (entry.event === 'undo_restore') return true;
+    // Non-atomic writes can publish undo entries before cancellation or failure.
+    if (entry.event !== 'tool_call') return false;
+    if (undoToolsMap === null) return true;
+    return typeof entry.tool === 'string' && Boolean(undoToolsMap[entry.tool]);
+  }
+
   function scheduleUndoRefresh() {
     undoDirty = true;
     // The first event sets the deadline. Further events cannot postpone it.
@@ -1666,7 +1683,7 @@ td.right { text-align:right; }
         container.insertBefore(auditItem(entry), container.firstChild);
         while (container.children.length > 60) container.removeChild(container.lastChild);
         if (entry && entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();
-        if (entry && (entry.event === 'tool_call' || entry.event === 'undo_restore') && !document.hidden) scheduleUndoRefresh();
+        if (!document.hidden && shouldRefreshUndoForAudit(entry)) scheduleUndoRefresh();
       } catch (err) {}
     });
     source.addEventListener('approval', function (event) {

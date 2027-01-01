@@ -7,12 +7,14 @@ import re
 from pathlib import Path
 
 from src.config import TOOL_NAMES, RuntimeState, Settings, StateStore
+from src.main_server import build_state_payload
 from src.mcp_server.registry import (
     ALWAYS_ON_TOOL_NAMES,
     CONTROLLABLE_TOOL_NAMES,
     TOOL_LABELS,
     TOOL_SPEC_BY_NAME,
     TOOL_SPECS,
+    UNDO_TOOL_NAMES,
     tools_for_capability,
 )
 from src.mcp_server.server import build_service
@@ -188,3 +190,17 @@ def test_desktop_ui_tool_labels_cover_all_controllable_tools() -> None:
     assert ui_keys == set(TOOL_LABELS)
 
 
+def test_build_state_payload_exports_undo_tools_aligned_with_registry(tmp_path: Path) -> None:
+    """build_state_payload must export undo_tools derived directly from TOOL_SPECS.supports_undo."""
+    expected = tuple(spec.name for spec in TOOL_SPECS if spec.supports_undo)
+    assert UNDO_TOOL_NAMES == expected
+    assert UNDO_TOOL_NAMES == ("write_file", "edit_file", "run_workspace_script")
+
+    settings = Settings.from_env(
+        {"DEFAULT_WORKSPACES": str(tmp_path)},
+        data_dir=tmp_path / "data",
+        log_dir=tmp_path / "logs",
+    )
+    store = StateStore.create(tmp_path / "data" / "state.json", [str(tmp_path)])
+    payload = build_state_payload(settings, store)
+    assert payload["undo_tools"] == list(UNDO_TOOL_NAMES)

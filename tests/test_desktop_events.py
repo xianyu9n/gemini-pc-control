@@ -187,6 +187,54 @@ if (scenario === 'add' || scenario === 'clear') {
     assert(requests[i].start >= requests[i-1].end, 'overlapping undo requests');
     assert(requests[i].start - requests[i-1].start >= 250, 'refresh burst');
   }
+} else if (scenario === 'undo_filter') {
+  const h = createHarness({
+    configure(api) { api.undo.entries = []; },
+  });
+  await h.advanceTime(10);
+  const es = h.getEventSource();
+  for (const tool of ['read_file', 'search_files', 'list_directory', 'run_readonly_workspace_script']) {
+    es.emit('audit', {event:'tool_call', tool, ok:true});
+    es.emit('audit', {event:'tool_call', tool, ok:false});
+  }
+  await h.advanceTime(1000);
+  assert(undoCalls(h).length === 0, 'read-only calls triggered /api/undo: ' + undoCalls(h).length);
+  assert(h.el('audit-list').textContent.includes('read_file'), 'audit log missing read_file');
+  assert(h.calls.some(c => c.url.startsWith('/api/audit/stats')), 'token stats refresh skipped');
+
+  const cases = [
+    {event:'tool_call', tool:'write_file', ok:true, file:'from-write.py'},
+    {event:'tool_call', tool:'edit_file', ok:true, file:'from-edit.py'},
+    {event:'tool_call', tool:'run_workspace_script', ok:true, file:'from-script.py'},
+    {event:'tool_call', tool:'run_workspace_script', ok:false, error:'cancelled', file:'partial.txt'},
+    {event:'undo_restore', ok:true, file:'from-restore.py'},
+  ];
+  for (let i = 0; i < cases.length; i++) {
+    const tc = cases[i];
+    h.apiState.undo.entries = [{id:'f' + i, path:tc.file, restored:tc.event === 'undo_restore'}];
+    es.emit('audit', tc);
+    await h.advanceTime(300);
+    assert(undoCalls(h).length === i + 1, 'missing undo refresh for ' + (tc.tool || tc.event));
+    assert(h.el('undo-list').textContent.includes(tc.file), 'undo list not updated for ' + (tc.tool || tc.event));
+  }
+} else if (scenario === 'undo_boot_fallback') {
+  const h = createHarness({
+    configure(api) { api.undo.entries = []; },
+    reply(url) { if (isBoot(url)) return {delay:600}; },
+  });
+  await h.advanceTime(10);
+  const es = h.getEventSource();
+  // A write can be cancelled after its undo entry was already published.
+  h.apiState.undo.entries = [{id:'early', path:'early-write.py', restored:false}];
+  es.emit('audit', {event:'tool_call', tool:'run_workspace_script', ok:false, error:'cancelled'});
+  await h.advanceTime(650);
+  assert(undoCalls(h).length === 1, 'early write before boot missed undo refresh');
+  assert(h.el('undo-list').textContent.includes('early-write.py'), 'early undo entry not rendered');
+
+  // After boot resolves with undo_tools, read-only tools must not trigger /api/undo
+  es.emit('audit', {event:'tool_call', tool:'read_file', ok:true});
+  await h.advanceTime(500);
+  assert(undoCalls(h).length === 1, 'read_file triggered /api/undo after boot loaded undo_tools');
 } else {
   throw new Error(scenario);
 }
@@ -194,6 +242,22 @@ console.log(JSON.stringify({ok:true}));
 """
 
 
-@pytest.mark.parametrize("scenario", ["add", "clear", "expiry", "undo_late", "undo_busy", "fallback", "resume", "boot", "overlap", "cross"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "add",
+        "clear",
+        "expiry",
+        "undo_late",
+        "undo_busy",
+        "undo_filter",
+        "undo_boot_fallback",
+        "fallback",
+        "resume",
+        "boot",
+        "overlap",
+        "cross",
+    ],
+)
 def test_desktop_event_ordering(scenario: str) -> None:
     assert run_dom_scenario(_EVENTS, scenario)["ok"] is True

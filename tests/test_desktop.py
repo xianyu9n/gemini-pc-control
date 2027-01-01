@@ -668,10 +668,7 @@ async def test_panel_polling_guards_and_adaptive_schedule(desktop: DesktopEnv) -
 
     # SSE audit and approval listeners must gate refreshes on !document.hidden and consume pushed lease payloads.
     assert "entry.event === 'tool_call' && !document.hidden) scheduleTokenStatsRefresh();" in html
-    assert (
-        "(entry.event === 'tool_call' || entry.event === 'undo_restore') && !document.hidden) scheduleUndoRefresh();"
-        in html
-    )
+    assert "!document.hidden && shouldRefreshUndoForAudit(entry)) scheduleUndoRefresh();" in html
     assert "applyLeases(payload.leases);" in html
     assert "API + '/undo?limit=8'" in html
 
@@ -855,6 +852,7 @@ async def test_dashboard_snapshot_single_process_boot_and_resume(
     assert cold["tunnel"] == desktop.tunnel.snapshot()
     assert cold["state"]["config"]["mcp_url"] == desktop.settings.mcp_url
     assert cold["state"]["tools"] == list(TOOL_NAMES)
+    assert cold["state"]["undo_tools"] == ["write_file", "edit_file", "run_workspace_script"]
     assert isinstance(cold["tasks"]["tasks"], list)
     assert isinstance(cold["leases"]["leases"], list)
     assert isinstance(cold["undo"]["entries"], list)
