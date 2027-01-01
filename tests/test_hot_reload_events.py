@@ -238,4 +238,3 @@ async def test_sse_large_chunked_frame_linear_scaling() -> None:
     assert frames == [payload_512k]
     # Quadratic rescanning takes ~2.8-3.0s for 512 KiB in 1 KiB chunks; linear scanning finishes in <50ms.
     assert elapsed_sec < 0.5, f"512 KiB chunked SSE frame took {elapsed_sec:.3f}s (expected linear < 0.5s)"
-
