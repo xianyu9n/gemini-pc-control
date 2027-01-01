@@ -42,14 +42,20 @@ from ..mcp_server.tools_fs import (
     MAX_SEARCH_SECONDS,
     MAX_SEARCH_TOTAL_BYTES,
     SKIP_DIRS,
+    SafeBytesRegexPattern,
     SafeRegexPattern,
     _atomic_write_text,
+    _compile_bytes_literal_prefilter,
+    _compile_bytes_regex_prefilter,
     _count_chunk_line_breaks,
     _decode_text,
     _default_newline,
     _detect_newline,
     _encode_normalized_text,
+    _has_bare_cr,
+    _has_bare_cr_bytes,
     _is_reparse_or_symlink,
+    _is_valid_utf8,
     _next_line_break_end,
     _read_bytes_with_stat,
     _validate_staged_write,
@@ -87,6 +93,13 @@ MAX_GIT_CONFIG_BYTES = 256 * 1024
 MAX_GIT_STDERR_BYTES = 64 * 1024
 _NUL_CHECK_BYTES = 1_000_000
 _UTF8_BOM = b"\xef\xbb\xbf"
+
+
+def _decode_grep_bytes(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", errors="ignore")
 
 
 def _truncate_dry_run_diff(diff_text: str) -> str:
@@ -936,16 +949,24 @@ class WorkspaceBridge:
         needle = ""
         regex: SafeRegexPattern | None = None
         prefilter_regex: SafeRegexPattern | None = None
+        bytes_prefilter: SafeBytesRegexPattern | None = None
         has_dollar_anchor = False
+        has_caret_anchor = False
+        has_u0130_sensitive_query = False
         if is_regex:
             regex = compile_safe_regex(pattern)
             if not _REGEX_PREFILTER_BYPASS_RE.search(pattern):
                 prefilter_regex = compile_safe_regex(pattern, multiline=True)
+                bytes_prefilter = _compile_bytes_regex_prefilter(pattern)
             has_dollar_anchor = "$" in pattern
+            has_caret_anchor = "^" in pattern
         else:
             needle = pattern.lower()
-
-        has_line_break_query = not is_regex and ("\n" in needle or "\r" in needle)
+            has_line_break_query = "\n" in needle or "\r" in needle
+            if has_line_break_query:
+                return []
+            bytes_prefilter = _compile_bytes_literal_prefilter(needle)
+            has_u0130_sensitive_query = "i" in needle or "\u0307" in needle
 
         matches: list[dict[str, Any]] = []
         deadline = time.monotonic() + MAX_SEARCH_SECONDS
@@ -987,35 +1008,54 @@ class WorkspaceBridge:
                         remaining_est = max(0, st.st_size - len(head))
                         if scanned_bytes + remaining_est > MAX_SEARCH_TOTAL_BYTES:
                             return
-                        tail = handle.read(MAX_SEARCH_FILE_BYTES - len(head))
-                        scanned_bytes += len(tail)
-                        raw = head + tail
-                        del tail
+                        if remaining_est > 0:
+                            tail = handle.read(remaining_est)
+                            scanned_bytes += len(tail)
+                            raw = head + tail
+                            del tail
+                        else:
+                            raw = head
                     else:
                         raw = head
                     del head
             except OSError:
                 return
             scanned_files += 1
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                text = raw.decode("gbk", errors="ignore")
-            finally:
+            if not raw:
                 del raw
+                return
+
+            text: str | None = None
+            if bytes_prefilter is not None and bytes_prefilter.search(raw) is None:
+                bypass_bytes_prefilter = (
+                    (has_u0130_sensitive_query and b"\xc4" in raw and b"\xc4\xb0" in raw)
+                    if regex is None
+                    else (
+                        (has_dollar_anchor and b"\r" in raw)
+                        or (has_caret_anchor and _has_bare_cr_bytes(raw))
+                    )
+                )
+                if not bypass_bytes_prefilter:
+                    if _is_valid_utf8(raw):
+                        del raw
+                        return
+                    text = raw.decode("gbk", errors="ignore")
+                    del raw
+
+            if text is None:
+                try:
+                    text = _decode_grep_bytes(raw)
+                finally:
+                    del raw
             if not text:
                 return
 
-            has_bare_cr = "\r" in text and text.count("\r") != text.count("\r\n")
-
             if regex is None:
-                if has_line_break_query:
-                    return
                 lower_text = text.lower()
                 pos = lower_text.find(needle)
                 if pos == -1:
                     return
-                if len(lower_text) == len(text) and not has_bare_cr:
+                if len(lower_text) == len(text) and not _has_bare_cr(text):
                     text_len = len(text)
                     line_no = 1
                     scan_pos = 0
@@ -1050,7 +1090,7 @@ class WorkspaceBridge:
             elif (
                 prefilter_regex is not None
                 and not (has_dollar_anchor and "\r" in text)
-                and not has_bare_cr
+                and not _has_bare_cr(text)
             ):
                 text_len = len(text)
                 line_no = 1

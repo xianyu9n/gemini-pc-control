@@ -1712,6 +1712,175 @@ async def test_bridge_grep_single_pass_parity_with_splitlines(mcp: McpEnv) -> No
         assert got == exp, f"Mismatch for pattern={pattern!r} is_regex={is_regex} max_results={max_results}"
 
 
+async def test_bridge_grep_bytes_prefilter_parity_gbk_u0130_crlf_bare_cr_and_newlines(
+    mcp: McpEnv,  # noqa: F811
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.mcp_server.tools_fs import compile_safe_regex
+
+    root = mcp.workspace / "grep_bytes_prefilter_parity"
+    root.mkdir(parents=True, exist_ok=True)
+
+    utf8_chunk_boundary = (
+        (b"a" * (bridge_mod._READ_CHUNK_BYTES - 1))
+        + "中".encode("utf-8")
+        + "\n普通文本行\n".encode("utf-8")
+    )
+    files: dict[str, bytes] = {
+        "01_utf8_chunk_boundary.txt": utf8_chunk_boundary,
+        "02_utf8_crlf.txt": b"header\r\nfoo\r\nstart_tok mid end_tok\r\nonly_hit\r\n",
+        "03_gbk.txt": "标题: 你好世界\nASCII_GBK_TOKEN line\n中文关键词 匹配\n".encode("gbk"),
+        "04_gbk_bare_cr.txt": "首行\r中文次行 end_tok\r末行".encode("gbk"),
+        "05_u0130.txt": "prefix \u0130stanbul\nsecond \u0130 token\n".encode("utf-8"),
+        "06_bare_cr.txt": b"cr_one\rcr_two end_tok\rcr_three",
+        "07_invalid_no_nul.bin": b"\xff\xfe\xfd\x80\x81ASCII_GBK_TOKEN\xff\xfe",
+    }
+    for name, raw in files.items():
+        (root / name).write_bytes(raw)
+
+    def oracle(pattern: str, *, is_regex: bool) -> list[dict[str, object]]:
+        line_pat = compile_safe_regex(pattern) if is_regex else None
+        needle = pattern.lower()
+        expected: list[dict[str, object]] = []
+        for name in sorted(files, key=str.lower):
+            raw = files[name]
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("gbk", errors="ignore")
+            for lineno, line in enumerate(text.splitlines(), 1):
+                hit = (
+                    line_pat.search(line) is not None
+                    if line_pat is not None
+                    else needle in line.lower()
+                )
+                if hit:
+                    expected.append(
+                        {"path": f"grep_bytes_prefilter_parity/{name}", "line": lineno, "text": line[:300]}
+                    )
+        return expected
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+    cases: list[tuple[str, bool]] = [
+        ("definitely_missing_token", False),
+        (r"definitely_missing_\d+", True),
+        ("普通文本行", False),
+        ("ascii_gbk_token", False),
+        ("中文关键词", False),
+        (r"中文关键.", True),
+        ("中文次行", False),
+        (r"^中文次行", True),
+        ("i\u0307stanbul", False),
+        ("\u0307", False),
+        ("i\u0307", False),
+        ("istanbul", False),
+        (r"end_tok$", True),
+        (r"^foo$", True),
+        (r"only_hit$", True),
+        (r"$", True),
+        (r"^cr_two", True),
+        (r"cr_one$", True),
+        ("cr_two", False),
+        ("header\nfoo", False),
+        ("header\r\nfoo", False),
+        ("cr_one\rcr_two", False),
+    ]
+
+    for pattern, is_regex in cases:
+        got = await bridge.dispatch(
+            "ws.grep",
+            {"pattern": pattern, "path": "grep_bytes_prefilter_parity", "is_regex": is_regex},
+        )
+        exp = oracle(pattern, is_regex=is_regex)
+        assert got == exp, f"Mismatch for pattern={pattern!r} is_regex={is_regex}"
+
+
+async def test_bridge_grep_bytes_prefilter_skips_decode_and_lower_on_non_matching_files(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from src.codemode import bridge as bridge_mod
+
+    root = mcp.workspace / "grep_bytes_prefilter_fastpath"
+    root.mkdir(parents=True, exist_ok=True)
+
+    (root / "01_ascii_miss.txt").write_bytes(b"pure ascii content without match\r\n" * 100)
+    (root / "02_utf8_large_miss.txt").write_text("混合 UTF-8 文本 αβγ\n" * 4000, encoding="utf-8")
+    (root / "03_utf8_hit.txt").write_text("普通行\nONLY_HERE_TARGET_TOKEN 中文\n", encoding="utf-8")
+
+    decode_calls = 0
+    lower_calls = 0
+    open_calls = 0
+    real_decode = bridge_mod._decode_grep_bytes
+    real_open = Path.open
+
+    class TrackedStr(str):
+        def lower(self) -> str:
+            nonlocal lower_calls
+            lower_calls += 1
+            return super().lower()
+
+    def spy_decode(raw: bytes) -> str:
+        nonlocal decode_calls
+        decode_calls += 1
+        return TrackedStr(real_decode(raw))
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        nonlocal open_calls
+        if "b" in mode and self.parent == root:
+            open_calls += 1
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(bridge_mod, "_decode_grep_bytes", spy_decode)
+    monkeypatch.setattr(Path, "open", spy_open)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_only")
+
+    # Non-matching literal query skips string decode and text.lower() on all UTF-8 files.
+    hits_lit_miss = await bridge.dispatch(
+        "ws.grep", {"pattern": "NO_SUCH_LITERAL_TOKEN", "path": "grep_bytes_prefilter_fastpath", "is_regex": False}
+    )
+    assert hits_lit_miss == []
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Non-matching regex query skips string decode on all UTF-8 files.
+    hits_re_miss = await bridge.dispatch(
+        "ws.grep", {"pattern": r"NO_SUCH_REGEX_\d+", "path": "grep_bytes_prefilter_fastpath", "is_regex": True}
+    )
+    assert hits_re_miss == []
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Line-break literal queries return immediately without opening or decoding any files.
+    open_calls = 0
+    for nl_query in ("line_a\nline_b", "line_a\rline_b"):
+        hits_nl = await bridge.dispatch(
+            "ws.grep", {"pattern": nl_query, "path": "grep_bytes_prefilter_fastpath", "is_regex": False}
+        )
+        assert hits_nl == []
+    assert open_calls == 0
+    assert decode_calls == 0
+    assert lower_calls == 0
+
+    # Matching literal query decodes and lowercases only the single matching file.
+    hits_lit = await bridge.dispatch(
+        "ws.grep", {"pattern": "only_here_target_token", "path": "grep_bytes_prefilter_fastpath", "is_regex": False}
+    )
+    assert [(h["path"], h["line"]) for h in hits_lit] == [("grep_bytes_prefilter_fastpath/03_utf8_hit.txt", 2)]
+    assert decode_calls == 1
+    assert lower_calls == 1
+
+    # Matching regex query decodes only the single matching file without calling text.lower().
+    decode_calls = 0
+    lower_calls = 0
+    hits_re = await bridge.dispatch(
+        "ws.grep", {"pattern": r"ONLY_HERE_TARGET_\w+", "path": "grep_bytes_prefilter_fastpath", "is_regex": True}
+    )
+    assert [(h["path"], h["line"]) for h in hits_re] == [("grep_bytes_prefilter_fastpath/03_utf8_hit.txt", 2)]
+    assert decode_calls == 1
+    assert lower_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # 7. Head-bounded git stream helper, large diff/status truncation, and cleanup
 # ---------------------------------------------------------------------------
