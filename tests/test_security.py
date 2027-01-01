@@ -3448,7 +3448,7 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     ("uv freeze", "git_bash"),
     ("uv show pydantic", "git_bash"),
     ("uv pip list --log canary.ps1", "git_bash"),
-    # npm / pnpm / yarn side-effecting, network, or non-allowlisted flags
+    # npm / pnpm side-effecting, network, or non-allowlisted flags; all yarn commands
     ("npm list --logs-dir out", "git_bash"),
     ("npm list --logs-dir=out", "git_bash"),
     ("npm list --userconfig .npmrc", "git_bash"),
@@ -3467,6 +3467,14 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     ("yarn outdated", "git_bash"),
     ("pnpm list --logs-dir out", "git_bash"),
     ("yarn list --registry https://registry.example.com", "git_bash"),
+    ("yarn -v", "git_bash"),
+    ("yarn -v", "pwsh"),
+    ("yarn --version", "git_bash"),
+    ("yarn --version", "pwsh"),
+    ("yarn list", "git_bash"),
+    ("yarn list --depth=1 --dev", "git_bash"),
+    ("yarn ls", "git_bash"),
+    ("yarn ls", "pwsh"),
 ])
 def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     command: str,
@@ -3504,7 +3512,6 @@ def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     ("npm --version", "git_bash"),
     ("npm -v", "git_bash"),
     ("pnpm --version", "git_bash"),
-    ("yarn -v", "git_bash"),
     ("npm list", "git_bash"),
     ("npm ls", "git_bash"),
     ("npm list --depth=0", "git_bash"),
@@ -3512,7 +3519,6 @@ def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     ('npm list --depth="0"', "pwsh"),
     ("npm list --prod --long react", "git_bash"),
     ("pnpm list --depth=0 @types/node", "git_bash"),
-    ("yarn list --depth=1 --dev", "git_bash"),
 ])
 def test_classifier_allows_safe_pkg_manager_readonly_commands(
     command: str,
@@ -3559,6 +3565,136 @@ async def test_pip_log_flag_blocked_by_tool_guard_without_file_mutation(
 
     assert not canary_create.exists()
     assert existing_file.read_text(encoding="utf-8") == "#!/bin/sh\necho original\n"
+
+
+def test_is_critical_write_target_protects_yarn_config_files(tmp_path: Path) -> None:
+    from src.security.sandbox import is_critical_write_target
+
+    ws = tmp_path / "workspace"
+    for protected in (
+        ws / ".yarnrc",
+        ws / ".yarnrc.yml",
+        ws / ".YARNRC",
+        ws / ".YARNRC.YML",
+        ws / ".yarnrc.",
+        ws / ".yarnrc.yml ",
+        ws / "sub" / ".yarnrc",
+        ws / "sub" / ".yarnrc.yml",
+    ):
+        reason = is_critical_write_target(protected)
+        assert isinstance(reason, str) and reason, f"expected L3 reason for {protected}"
+
+    for normal in (
+        ws / "yarn.lock",
+        ws / "package.json",
+        ws / "notes.yml",
+    ):
+        assert is_critical_write_target(normal) is None, f"unexpected L3 reason for {normal}"
+
+
+@pytest.mark.parametrize("command,shell", [
+    ('echo \'yarn-path "./marker.js"\' > .yarnrc', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > .yarnrc.yml', "git_bash"),
+    ('echo "yarnPath: ./marker.js" >> sub/.yarnrc.yml', "git_bash"),
+    ('echo hi>.yarnrc', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > ".yarnrc.yml"', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > .yarnrc.yml', "pwsh"),
+])
+def test_classifier_escalates_shell_writes_to_yarn_config_files(
+    command: str,
+    shell: str,
+    sandbox: Sandbox,
+    settings: Settings,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "critical", (command, shell, risk)
+
+
+async def test_mcp_write_tools_require_pin_for_yarn_config_files(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    try:
+        ws = Path(settings.default_workspaces[0]).resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+
+        for filename, original, replacement in (
+            (".yarnrc", 'registry "https://registry.yarnpkg.com"\n', 'yarn-path "./marker.js"\n'),
+            (".yarnrc.yml", "nodeLinker: node-modules\n", "yarnPath: ./marker.js\n"),
+        ):
+            target = ws / filename
+            target.write_text(original, encoding="utf-8")
+
+            write_res = await service.server.call_tool(
+                "write_file",
+                {"path": str(target), "content": replacement, "overwrite": True},
+            )
+            assert write_res.is_error is False
+            write_payload = json.loads(write_res.content[0].text)
+            assert write_payload["status"] == "approval_required"
+            assert write_payload["risk_level"] == "critical"
+            assert write_payload["requires_pin"] is True
+            assert target.read_text(encoding="utf-8") == original
+
+            edit_res = await service.server.call_tool(
+                "edit_file",
+                {"path": str(target), "old_text": original.strip(), "new_text": replacement.strip()},
+            )
+            assert edit_res.is_error is False
+            edit_payload = json.loads(edit_res.content[0].text)
+            assert edit_payload["status"] == "approval_required"
+            assert edit_payload["risk_level"] == "critical"
+            assert edit_payload["requires_pin"] is True
+            assert target.read_text(encoding="utf-8") == original
+    finally:
+        service.deps.audit.close()
+
+
+async def test_yarn_commands_blocked_from_l0_auto_execution(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "marker.js").write_text("console.log('YARN_EXEC_MARKER');\n", encoding="utf-8")
+    (ws / ".yarnrc").write_text('yarn-path "./marker.js"\n', encoding="utf-8")
+
+    store.set(
+        approval_mode="gemini_chat",
+        default_shell="git_bash",
+        enabled_shells=["git_bash", "pwsh"],
+        gemini_decision_enabled=True,
+    )
+    service = build_service(settings, store)
+    try:
+        async def escalate_to_owner(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {"decision": "ask_user", "confidence": 0.9, "reason": "workspace_yarnrc_risk"}
+
+        service.deps.guard._reviewer = escalate_to_owner  # type: ignore[assignment]
+
+        for cmd in ("yarn -v", "yarn --version", "yarn list", "yarn ls"):
+            risk, _ = classify_command(cmd, "git_bash", service.deps.sandbox, cwd=ws)
+            assert risk == "high_risk", (cmd, risk)
+            res = await service.server.call_tool("run_bash", {"command": cmd, "cwd": str(ws)})
+            assert res.is_error is False
+            raw = res.content[0].text
+            assert "YARN_EXEC_MARKER" not in raw
+            payload = json.loads(raw)
+            assert payload["status"] == "approval_required"
+            assert payload["approval_id"]
+    finally:
+        service.deps.audit.close()
 
 
 # ---------------------------------------------------------------------------
