@@ -59,7 +59,7 @@ from ..mcp_server.tools_fs import (
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .checks import run_check
-from .patches import _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
+from .patches import PatchSpan, _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
 from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
@@ -200,7 +200,7 @@ def _format_windowed_dry_run_diff(
 
     out: list[str] = []
     started = False
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=True)
     for group in matcher.get_grouped_opcodes(context):
         # Unequal tails abutting a cut are ambiguous: a shifted line can be
         # just outside the other window. Only show edits with known right context.
@@ -694,12 +694,16 @@ class WorkspaceBridge:
             if method == "ws.write_text":
                 return self._op_write_text(params)
             return self._op_apply_patch(params)
+        if method == "ws.apply_patch":
+            with WRITE_LOCK:
+                if self.journal and (self.aborted or self.journal.closed):
+                    raise PermissionError("transaction already aborted or closed")
+                result, current_text, spans = self._apply_patch_commit(params)
+            return self._finalize_apply_patch(result, current_text, spans)
         with WRITE_LOCK:
             if self.journal and (self.aborted or self.journal.closed):
                 raise PermissionError("transaction already aborted or closed")
-            if method == "ws.write_text":
-                return self._op_write_text(params)
-            return self._op_apply_patch(params)
+            return self._op_write_text(params)
 
     def _persist(
         self,
@@ -1477,7 +1481,10 @@ class WorkspaceBridge:
             "undo_id": undo_id,
         }
 
-    def _op_apply_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _apply_patch_commit(
+        self,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, list[PatchSpan]]:
         raw_path = str(params.get("path") or "")
         call_dry_run = bool(params.get("dry_run", False))
         effective_dry_run = self.dry_run or call_dry_run
@@ -1508,27 +1515,50 @@ class WorkspaceBridge:
             effective_dry_run=effective_dry_run,
         )
 
+        if effective_dry_run:
+            return {"path": rel_path, "dry_run": True}, current_text, spans
+
+        undo_id = self._persist(target, raw_old, updated_text, newline, preimage_stat=preimage_stat)
+        self._record_modification(rel_path, undo_id)
+        return (
+            {
+                "path": rel_path,
+                "dry_run": False,
+                "bytes": target.stat().st_size,
+                "undo_id": undo_id,
+            },
+            current_text,
+            spans,
+        )
+
+    def _finalize_apply_patch(
+        self,
+        result: dict[str, Any],
+        current_text: str,
+        spans: list[PatchSpan],
+    ) -> dict[str, Any]:
+        rel_path = result["path"]
         diff_text = unified_diff_from_spans(
             current_text,
             spans,
             fromfile=f"a/{rel_path}",
             tofile=f"b/{rel_path}",
         )
-
-        if effective_dry_run:
+        if result["dry_run"]:
             self.dry_run_diffs.append({"path": rel_path, "created": False, "diff": diff_text})
             return {
                 "path": rel_path,
                 "dry_run": True,
                 "diff": diff_text,
             }
-
-        undo_id = self._persist(target, raw_old, updated_text, newline, preimage_stat=preimage_stat)
-        self._record_modification(rel_path, undo_id)
         return {
             "path": rel_path,
             "dry_run": False,
-            "bytes": target.stat().st_size,
+            "bytes": result["bytes"],
             "diff": diff_text,
-            "undo_id": undo_id,
+            "undo_id": result["undo_id"],
         }
+
+    def _op_apply_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+        result, current_text, spans = self._apply_patch_commit(params)
+        return self._finalize_apply_patch(result, current_text, spans)
