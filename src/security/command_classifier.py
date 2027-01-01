@@ -327,6 +327,8 @@ def _args_safe_for_readonly(
             return False
         if "%" in arg:
             return False
+        if shell == "pwsh" and "::" in arg:
+            return False
         if not after_double_dash and arg == "--":
             after_double_dash = True
             continue
@@ -338,10 +340,12 @@ def _args_safe_for_readonly(
         if candidates is None:
             return False
         for candidate in candidates:
+            if shell == "pwsh" and "::" in candidate:
+                return False
             translated = translate_msys_path(candidate)
             if not translated:
                 continue
-            if _looks_like_path(translated):
+            if _looks_like_path(translated) or (shell == "pwsh" and ":" in translated):
                 check_target = translated
                 if cwd is not None and not Path(translated).is_absolute() and not translated.startswith("~"):
                     check_target = str(cwd / translated)
