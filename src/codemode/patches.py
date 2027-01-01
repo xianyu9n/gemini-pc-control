@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 MAX_HUNKS = 64
+MAX_DIFF_WINDOW_LINES = 2_000
 _HSPACE_RE = re.compile(r"[ \t]+")
 PatchSpan = tuple[int, int, str]
 
@@ -141,6 +142,64 @@ def _span_window(text: str, span: PatchSpan, context: int) -> tuple[int, int]:
     return win_start, win_end
 
 
+def _common_line_affixes(old_lines: Sequence[str], new_lines: Sequence[str]) -> tuple[int, int]:
+    """Return (prefix_len, suffix_len) of identical leading/trailing lines in O(N) time."""
+    n_old = len(old_lines)
+    n_new = len(new_lines)
+    limit = min(n_old, n_new)
+    prefix = 0
+    while prefix < limit and old_lines[prefix] == new_lines[prefix]:
+        prefix += 1
+    remaining = limit - prefix
+    suffix = 0
+    while suffix < remaining and old_lines[n_old - 1 - suffix] == new_lines[n_new - 1 - suffix]:
+        suffix += 1
+    return prefix, suffix
+
+
+def _emit_direct_replacement_hunk(
+    out: list[str],
+    *,
+    old_lines: Sequence[str],
+    new_lines: Sequence[str],
+    prefix: int,
+    suffix: int,
+    old_base_line: int,
+    new_base_line: int,
+    context: int,
+    fromfile: str,
+    tofile: str,
+    started: bool,
+) -> bool:
+    """Emit a single prefix/suffix-trimmed unified diff hunk without SequenceMatcher."""
+    old_stop = len(old_lines) - suffix
+    new_stop = len(new_lines) - suffix
+    if prefix == old_stop and prefix == new_stop:
+        return started
+
+    i1 = max(0, prefix - context)
+    j1 = i1
+    i2 = min(len(old_lines), old_stop + context)
+    j2 = min(len(new_lines), new_stop + context)
+
+    if not started:
+        out.append(f"--- {fromfile}\n")
+        out.append(f"+++ {tofile}\n")
+        started = True
+    file1_range = _format_range_unified(old_base_line + i1, old_base_line + i2)
+    file2_range = _format_range_unified(new_base_line + j1, new_base_line + j2)
+    out.append(f"@@ -{file1_range} +{file2_range} @@\n")
+    if i1 < prefix:
+        out.extend(" " + line for line in old_lines[i1:prefix])
+    if prefix < old_stop:
+        out.extend("-" + line for line in old_lines[prefix:old_stop])
+    if prefix < new_stop:
+        out.extend("+" + line for line in new_lines[prefix:new_stop])
+    if old_stop < i2:
+        out.extend(" " + line for line in old_lines[old_stop:i2])
+    return started
+
+
 def unified_diff_from_spans(
     text: str,
     spans: Sequence[PatchSpan],
@@ -192,24 +251,54 @@ def unified_diff_from_spans(
         old_lines = old_window.splitlines(keepends=True)
         new_lines = new_window.splitlines(keepends=True)
 
-        matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-        for group in matcher.get_grouped_opcodes(context):
-            if not started:
-                out.append(f"--- {fromfile}\n")
-                out.append(f"+++ {tofile}\n")
-                started = True
-            first, last = group[0], group[-1]
-            file1_range = _format_range_unified(old_base_line + first[1], old_base_line + last[2])
-            file2_range = _format_range_unified(new_base_line + first[3], new_base_line + last[4])
-            out.append(f"@@ -{file1_range} +{file2_range} @@\n")
-            for tag, i1, i2, j1, j2 in group:
-                if tag == "equal":
-                    out.extend(" " + line for line in old_lines[i1:i2])
-                if tag in {"replace", "delete"}:
-                    out.extend("-" + line for line in old_lines[i1:i2])
-                if tag in {"replace", "insert"}:
-                    out.extend("+" + line for line in new_lines[j1:j2])
+        # A large supplied hunk can include thousands of lines of identical context.
+        # Trim both ends before autojunk can discard those lines as anchors.
+        delta = len(new_lines) - len(old_lines)
+        prefix, suffix = _common_line_affixes(old_lines, new_lines)
+        old_core = len(old_lines) - prefix - suffix
+        new_core = len(new_lines) - prefix - suffix
+        use_fallback = max(old_core, new_core) > MAX_DIFF_WINDOW_LINES
 
-        line_delta += len(new_lines) - len(old_lines)
+        if use_fallback:
+            started = _emit_direct_replacement_hunk(
+                out,
+                old_lines=old_lines,
+                new_lines=new_lines,
+                prefix=prefix,
+                suffix=suffix,
+                old_base_line=old_base_line,
+                new_base_line=new_base_line,
+                context=context,
+                fromfile=fromfile,
+                tofile=tofile,
+                started=started,
+            )
+        else:
+            left = max(0, prefix - context)
+            right = max(0, suffix - context)
+            if left or right:
+                old_lines = old_lines[left : len(old_lines) - right]
+                new_lines = new_lines[left : len(new_lines) - right]
+            old_offset = old_base_line + left
+            new_offset = new_base_line + left
+            matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=True)
+            for group in matcher.get_grouped_opcodes(context):
+                if not started:
+                    out.append(f"--- {fromfile}\n")
+                    out.append(f"+++ {tofile}\n")
+                    started = True
+                first, last = group[0], group[-1]
+                file1_range = _format_range_unified(old_offset + first[1], old_offset + last[2])
+                file2_range = _format_range_unified(new_offset + first[3], new_offset + last[4])
+                out.append(f"@@ -{file1_range} +{file2_range} @@\n")
+                for tag, i1, i2, j1, j2 in group:
+                    if tag == "equal":
+                        out.extend(" " + line for line in old_lines[i1:i2])
+                    if tag in {"replace", "delete"}:
+                        out.extend("-" + line for line in old_lines[i1:i2])
+                    if tag in {"replace", "insert"}:
+                        out.extend("+" + line for line in new_lines[j1:j2])
+
+        line_delta += delta
 
     return "".join(out)

@@ -1666,3 +1666,187 @@ async def test_write_text_dry_run_does_not_hold_write_lock(mcp: McpEnv, monkeypa
         )
     if bridge.journal is not None:
         bridge.journal.finish(rollback=True)
+
+
+@pytest.mark.parametrize("count", [199, 399, 1_999, 3_000, 20_000])
+def test_whole_span_edit_preserves_repetitive_context(count: int) -> None:
+    from src.codemode.bridge import _build_write_text_dry_run_diff
+
+    tail = "same\n" * count
+    old, new = "old\n" + tail, "new\n" + tail
+    expected = "--- a/x\n+++ b/x\n@@ -1,4 +1,4 @@\n-old\n+new\n" + " same\n" * 3
+    assert unified_diff_from_spans(old, [(0, len(old), new)], fromfile="a/x", tofile="b/x") == expected
+    assert _build_write_text_dry_run_diff(old, new, rel_path="x") == expected
+
+
+def test_repetitive_json_2002_lines_diff_fast_with_autojunk(monkeypatch) -> None:
+    import difflib
+    import json
+    import time
+
+    from src.codemode import bridge as bridge_mod
+    from src.codemode import patches as patches_mod
+
+    old_items = [{"id": i, "name": f"item_{i}", "enabled": True} for i in range(400)]
+    new_items = [{"id": i, "name": f"item_{i}", "enabled": (i % 2 == 0)} for i in range(400)]
+    old_text = json.dumps(old_items, indent=2) + "\n"
+    new_text = json.dumps(new_items, indent=2) + "\n"
+    assert old_text.count("\n") == 2002
+
+    autojunk_flags: list[bool] = []
+    real_matcher = difflib.SequenceMatcher
+
+    def spy_matcher(isjunk=None, a="", b="", autojunk=True):
+        autojunk_flags.append(autojunk)
+        return real_matcher(isjunk, a, b, autojunk=autojunk)
+
+    monkeypatch.setattr(patches_mod.difflib, "SequenceMatcher", spy_matcher)
+    monkeypatch.setattr(bridge_mod.difflib, "SequenceMatcher", spy_matcher)
+
+    t0 = time.perf_counter()
+    span_diff = unified_diff_from_spans(
+        old_text,
+        [(0, len(old_text), new_text)],
+        fromfile="a/items.json",
+        tofile="b/items.json",
+    )
+    span_elapsed = time.perf_counter() - t0
+    assert span_elapsed < 1.0, f"2,002-line JSON unified_diff_from_spans took {span_elapsed:.3f}s"
+    assert span_diff.startswith("--- a/items.json\n+++ b/items.json\n@@ ")
+    assert '-    "enabled": true\n' in span_diff
+    assert '+    "enabled": false\n' in span_diff
+
+    t0 = time.perf_counter()
+    dry_diff = bridge_mod._build_write_text_dry_run_diff(old_text, new_text, rel_path="items.json")
+    dry_elapsed = time.perf_counter() - t0
+    assert dry_elapsed < 1.0, f"2,002-line JSON _build_write_text_dry_run_diff took {dry_elapsed:.3f}s"
+    assert dry_diff.startswith("--- a/items.json\n+++ b/items.json\n@@ ")
+
+    t0 = time.perf_counter()
+    win_diff = bridge_mod._format_windowed_dry_run_diff(
+        old_text,
+        new_text,
+        start=0,
+        old_end=len(old_text),
+        new_end=len(new_text),
+        old_changed_lines=2002,
+        new_changed_lines=2002,
+        fromfile="a/items.json",
+        tofile="b/items.json",
+    )
+    win_elapsed = time.perf_counter() - t0
+    assert win_elapsed < 0.2, f"400-line JSON _format_windowed_dry_run_diff took {win_elapsed:.3f}s"
+    assert "已截断" in win_diff
+
+    assert len(autojunk_flags) >= 3
+    assert all(autojunk_flags), f"autojunk must stay enabled, observed: {autojunk_flags}"
+
+
+async def test_apply_patch_real_write_releases_write_lock_before_diff(
+    mcp: McpEnv,
+    monkeypatch,
+) -> None:
+    from src.codemode import bridge as bridge_mod
+    from src.codemode.transaction import WRITE_LOCK
+
+    target = mcp.workspace / "patch_lock_check.txt"
+    original = "line1\nline2\nline3\n"
+    target.write_text(original, encoding="utf-8")
+
+    lock_was_free: list[bool] = []
+    persisted_before_diff: list[bool] = []
+    real_diff = bridge_mod.unified_diff_from_spans
+
+    def try_lock() -> bool:
+        if not WRITE_LOCK.acquire(blocking=False):
+            return False
+        WRITE_LOCK.release()
+        return True
+
+    def spy_diff(text, spans, **options):
+        from concurrent.futures import ThreadPoolExecutor
+
+        # An RLock can always be reacquired from the writing thread.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            lock_was_free.append(pool.submit(try_lock).result(timeout=5))
+        persisted_before_diff.append(target.read_text(encoding="utf-8") == "line1\nLINE2\nline3\n")
+        return real_diff(text, spans, **options)
+
+    monkeypatch.setattr(bridge_mod, "unified_diff_from_spans", spy_diff)
+
+    bridge = WorkspaceBridge(mcp.deps, mcp.workspace, access_mode="read_write", atomic=True)
+    res = await bridge.dispatch(
+        "ws.apply_patch",
+        {"path": target.name, "old_text": "line2", "new_text": "LINE2"},
+    )
+    assert res["dry_run"] is False
+    assert res["path"] == target.name
+    assert res["bytes"] == target.stat().st_size
+    assert "-line2\n+LINE2\n" in res["diff"]
+    assert lock_was_free == [True]
+    assert persisted_before_diff == [True]
+    assert target.read_text(encoding="utf-8") == "line1\nLINE2\nline3\n"
+
+    # Aborted atomic transaction must still reject real apply_patch writes.
+    bridge.aborted = True
+    with pytest.raises(PermissionError, match="transaction already aborted or closed"):
+        await bridge.dispatch(
+            "ws.apply_patch",
+            {"path": target.name, "old_text": "LINE2", "new_text": "LINE2_AGAIN"},
+        )
+    if bridge.journal is not None:
+        bridge.journal.finish(rollback=False)
+
+
+def test_unified_diff_from_spans_oversized_window_uses_linear_fallback(monkeypatch) -> None:
+    import time
+
+    from src.codemode import patches as patches_mod
+
+    header = [f"hdr_{i}\n" for i in range(10)]
+    old_body = [f"old_row_{i:04d}\n" for i in range(2_500)]
+    new_body = [f"new_row_{i:04d}\n" for i in range(2_600)]
+    footer = [f"ftr_{i}\n" for i in range(10)]
+    old_text = "".join(header + old_body + footer)
+
+    start = sum(len(line) for line in header)
+    end = start + sum(len(line) for line in old_body)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("SequenceMatcher should not be called for oversized windows")
+
+    monkeypatch.setattr(patches_mod.difflib, "SequenceMatcher", fail_if_called)
+
+    t0 = time.perf_counter()
+    diff = unified_diff_from_spans(
+        old_text,
+        [(start, end, "".join(new_body))],
+        fromfile="a/oversized.txt",
+        tofile="b/oversized.txt",
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"oversized fallback took {elapsed:.3f}s"
+    assert diff.startswith("--- a/oversized.txt\n+++ b/oversized.txt\n@@ -8,2506 +8,2606 @@\n")
+    diff_lines = diff.splitlines(keepends=True)
+    assert diff_lines[3:6] == [" hdr_7\n", " hdr_8\n", " hdr_9\n"]
+    assert diff_lines[6] == "-old_row_0000\n"
+    assert diff_lines[6 + 2_500 - 1] == "-old_row_2499\n"
+    assert diff_lines[6 + 2_500] == "+new_row_0000\n"
+    assert diff_lines[6 + 2_500 + 2_600 - 1] == "+new_row_2599\n"
+    assert diff_lines[-3:] == [" ftr_0\n", " ftr_1\n", " ftr_2\n"]
+
+    # Also verify line_delta tracking across an oversized window followed by a small hunk.
+    monkeypatch.undo()
+    tail_pos = old_text.index("ftr_9\n")
+    multi_diff = unified_diff_from_spans(
+        old_text,
+        [
+            (start, end, "".join(new_body)),
+            (tail_pos, tail_pos + len("ftr_9\n"), "ftr_9_edited\n"),
+        ],
+        fromfile="a/oversized.txt",
+        tofile="b/oversized.txt",
+    )
+    assert multi_diff.count("@@ ") == 2
+    assert "@@ -2517,4 +2617,4 @@\n" in multi_diff
+    assert "-ftr_9\n+ftr_9_edited\n" in multi_diff

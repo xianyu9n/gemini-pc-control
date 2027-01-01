@@ -69,7 +69,7 @@ from ..mcp_server.tools_fs import (
 )
 from ..security.sandbox import SecurityError, is_critical_write_target, is_within
 from .checks import run_check
-from .patches import _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
+from .patches import PatchSpan, _format_range_unified, replace_hunks_with_spans, unified_diff_from_spans
 from .scratch import DEFAULT_TTL, ScratchSession
 from .transaction import WRITE_LOCK, WriteJournal
 from .validator import ALLOWED_MODULES, ALLOWED_PATHLIB_NAMES
@@ -87,7 +87,7 @@ DEFAULT_GIT_TIMEOUT_SEC = 10.0
 MAX_GIT_DIFF_CHARS = 256 * 1024
 MAX_DRY_RUN_DIFF_CHARS = MAX_GIT_DIFF_CHARS
 _SMALL_DRY_RUN_DIFF_CHARS = 64 * 1024
-_SMALL_DRY_RUN_DIFF_LINES = 2_000
+_SMALL_DRY_RUN_DIFF_LINES = 198  # Avoid SequenceMatcher's 200-line autojunk threshold.
 _MAX_DRY_RUN_SPAN_LINES = 2_000
 _TRUNCATED_DRY_RUN_WINDOW_LINES = 400
 _DRY_RUN_DIFF_TRUNCATED_SUFFIX = "\n... [dry-run diff 已截断]"
@@ -217,7 +217,7 @@ def _format_windowed_dry_run_diff(
 
     out: list[str] = []
     started = False
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=True)
     for group in matcher.get_grouped_opcodes(context):
         # Unequal tails abutting a cut are ambiguous: a shifted line can be
         # just outside the other window. Only show edits with known right context.
@@ -733,27 +733,24 @@ class WorkspaceBridge:
             return await self._op_git_status()
         if method == "ws.git_diff":
             return await self._op_git_diff(params)
-        if method == "ws.write_text":
-            return await asyncio.to_thread(self._write, method, params)
-        if method == "ws.apply_patch":
+        if method in ("ws.write_text", "ws.apply_patch"):
             return await asyncio.to_thread(self._write, method, params)
         raise ValueError(f"Unsupported workspace RPC method: {method}")
 
     def _write(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        effective_dry_run = self.dry_run or bool(params.get("dry_run", False))
-        if effective_dry_run:
-            with WRITE_LOCK:
-                if self.journal and (self.aborted or self.journal.closed):
-                    raise PermissionError("transaction already aborted or closed")
-            if method == "ws.write_text":
-                return self._op_write_text(params)
-            return self._op_apply_patch(params)
+        dry_run = self.dry_run or bool(params.get("dry_run", False))
         with WRITE_LOCK:
             if self.journal and (self.aborted or self.journal.closed):
                 raise PermissionError("transaction already aborted or closed")
+            if not dry_run:
+                if method == "ws.write_text":
+                    return self._op_write_text(params)
+                patch = self._op_apply_patch(params)
+        if dry_run:
             if method == "ws.write_text":
                 return self._op_write_text(params)
-            return self._op_apply_patch(params)
+            patch = self._op_apply_patch(params)
+        return self._finalize_apply_patch(*patch)
 
     def _persist(
         self,
@@ -1567,7 +1564,10 @@ class WorkspaceBridge:
             "undo_id": undo_id,
         }
 
-    def _op_apply_patch(self, params: dict[str, Any]) -> dict[str, Any]:
+    def _op_apply_patch(
+        self,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, list[PatchSpan]]:
         raw_path = str(params.get("path") or "")
         call_dry_run = bool(params.get("dry_run", False))
         effective_dry_run = self.dry_run or call_dry_run
@@ -1598,27 +1598,36 @@ class WorkspaceBridge:
             effective_dry_run=effective_dry_run,
         )
 
+        if effective_dry_run:
+            return {"path": rel_path, "dry_run": True}, current_text, spans
+
+        undo_id = self._persist(target, raw_old, updated_text, newline, preimage_stat=preimage_stat)
+        self._record_modification(rel_path, undo_id)
+        return (
+            {
+                "path": rel_path,
+                "dry_run": False,
+                "bytes": target.stat().st_size,
+                "undo_id": undo_id,
+            },
+            current_text,
+            spans,
+        )
+
+    def _finalize_apply_patch(
+        self,
+        result: dict[str, Any],
+        current_text: str,
+        spans: list[PatchSpan],
+    ) -> dict[str, Any]:
+        rel_path = result["path"]
         diff_text = unified_diff_from_spans(
             current_text,
             spans,
             fromfile=f"a/{rel_path}",
             tofile=f"b/{rel_path}",
         )
-
-        if effective_dry_run:
+        if result["dry_run"]:
             self.dry_run_diffs.append({"path": rel_path, "created": False, "diff": diff_text})
-            return {
-                "path": rel_path,
-                "dry_run": True,
-                "diff": diff_text,
-            }
-
-        undo_id = self._persist(target, raw_old, updated_text, newline, preimage_stat=preimage_stat)
-        self._record_modification(rel_path, undo_id)
-        return {
-            "path": rel_path,
-            "dry_run": False,
-            "bytes": target.stat().st_size,
-            "diff": diff_text,
-            "undo_id": undo_id,
-        }
+        result["diff"] = diff_text
+        return result
