@@ -40,7 +40,7 @@ from starlette.routing import BaseRoute, Route
 from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from .config import TOOL_NAMES, Settings, StateStore, load_settings, resource_path
-from .mcp_server.registry import TOOL_LABELS
+from .mcp_server.registry import TOOL_LABELS, UNDO_TOOL_NAMES
 from .oauth.middleware import BearerAuthGate
 
 logger = logging.getLogger("src.server")
@@ -703,6 +703,7 @@ def build_state_payload(settings: Settings, store: StateStore) -> dict[str, Any]
         "tunnel": store.tunnel_status,
         "tools": list(TOOL_NAMES),
         "tool_labels": dict(TOOL_LABELS),
+        "undo_tools": list(UNDO_TOOL_NAMES),
         "shells": shells,
         "approval_timeout_seconds": settings.approval_timeout_seconds,
         "config": {

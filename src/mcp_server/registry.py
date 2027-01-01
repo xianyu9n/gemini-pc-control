@@ -109,6 +109,7 @@ TOOL_SPEC_BY_NAME: Mapping[str, ToolSpec] = MappingProxyType({spec.name: spec fo
 CONTROLLABLE_TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS if spec.controllable)
 ALWAYS_ON_TOOL_NAMES: frozenset[str] = frozenset(spec.name for spec in TOOL_SPECS if not spec.controllable)
 TOOL_LABELS: Mapping[str, str] = MappingProxyType({spec.name: spec.label for spec in TOOL_SPECS if spec.controllable})
+UNDO_TOOL_NAMES: tuple[str, ...] = tuple(spec.name for spec in TOOL_SPECS if spec.supports_undo)
 
 
 def tools_for_capability(capability: str) -> frozenset[str]:

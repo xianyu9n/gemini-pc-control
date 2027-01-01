@@ -136,7 +136,7 @@ _SCENARIOS = r"""
       ring: { totals: {}, comparison: {}, by_tool: [] },
       recent: [],
     };
-    h.getEventSource().emit('audit', { event: 'tool_call', tool: 'read_file', ok: true, ts: '2026-12-30T10:02:00Z' });
+    h.getEventSource().emit('audit', { event: 'tool_call', tool: 'write_file', ok: true, ts: '2026-12-30T10:02:00Z' });
     await h.advanceTime(15000);
 
     assert(h.document.getElementById('disk-body').children.length === 0, 'disk-body empty');
@@ -165,7 +165,7 @@ _SCENARIOS = r"""
       recent: [{ ts: '2026-12-30T10:03:00Z', tool: 'read_file', category: 'regular', ok: true, est_request_tokens: 10, est_response_tokens: 20, est_total_tokens: 30, request_bytes: 40, response_bytes: 80, duration_ms: 5 }],
     };
     h.getEventSource().emit('approval', { type: 'lease_updated' });
-    h.getEventSource().emit('audit', { event: 'tool_call', tool: 'read_file', ok: true, ts: '2026-12-30T10:03:00Z' });
+    h.getEventSource().emit('audit', { event: 'tool_call', tool: 'write_file', ok: true, ts: '2026-12-30T10:03:00Z' });
     await h.advanceTime(15000);
 
     for (const id of ['task-list', 'lease-list', 'undo-list', 'tok-trend']) {
