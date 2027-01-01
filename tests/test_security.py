@@ -4181,3 +4181,65 @@ def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_rep
         assert secret not in summary.summary, (cmd, summary)
         assert "with spaces" not in summary.summary, (cmd, summary)
         assert extra_calls == 0, (cmd, extra_calls)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem Environment::",
+        "Get-ChildItem Registry::HKEY_CURRENT_USER",
+        "Get-ChildItem Certificate::",
+        "Get-ChildItem FileSystem::C:",
+        "Get-ChildItem -Path:Environment::",
+        "Get-ChildItem -LiteralPath:FileSystem::C:",
+        'Get-ChildItem "Environment::"',
+        "Get-ChildItem 'FileSystem::C:'",
+        'Get-ChildItem -Path:"Environment::"',
+        "Get-ChildItem -- Environment::",
+        "Get-ChildItem CustomDrive:",
+        "Get-ChildItem -Path:CustomDrive:",
+        "Get-Content app.py:hidden_stream",
+        "Get-Content -Path:app.py:hidden_stream",
+    ],
+)
+def test_classifier_rejects_pwsh_provider_qualified_and_colon_paths(
+    command: str,
+    settings: Settings,
+    sandbox: Sandbox,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    risk_with_cwd, _ = classify_command(command, "pwsh", sandbox, cwd=ws)
+    assert risk_with_cwd != "read_only", (command, risk_with_cwd)
+
+    risk_no_cwd, _ = classify_command(command, "pwsh", sandbox)
+    assert risk_no_cwd != "read_only", (command, risk_no_cwd)
+
+
+def test_classifier_preserves_normal_pwsh_readonly_commands_and_named_params(
+    settings: Settings,
+    sandbox: Sandbox,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    target = ws / "app.py"
+    target.write_text("print('ok')\n", encoding="utf-8")
+
+    for cmd in (
+        "Get-ChildItem",
+        "Get-ChildItem -Recurse",
+        "Get-ChildItem -Depth 2",
+        "Get-Content app.py",
+        "Get-ChildItem -Path:app.py",
+        "Get-Content -Tail:10 app.py",
+        f'Get-Content "{target}"',
+    ):
+        risk, _ = classify_command(cmd, "pwsh", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)
+
