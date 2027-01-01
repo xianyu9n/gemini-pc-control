@@ -54,6 +54,157 @@ _REDIR_ATTACHED_RE = re.compile(
 _FALLBACK_SEGMENT_SPLIT = re.compile(r"[;\r\n(){}]+|(?<![<>])&(?![>])|(?<!>)\|")
 _PARAM_EXPANSION_BREAK_CHARS = frozenset({";", "&", "|", "\r", "\n", "(", ")", "{", "`"})
 
+PWSH_UNICODE_SINGLE_QUOTES = frozenset({"\u2018", "\u2019", "\u201a", "\u201b"})
+PWSH_UNICODE_DOUBLE_QUOTES = frozenset({"\u201c", "\u201d", "\u201e"})
+PWSH_UNICODE_DASHES = frozenset({"\u2013", "\u2014", "\u2015"})
+_PWSH_UNICODE_DELIM_RE = re.compile(r"[\u2013-\u2015\u2018-\u201e]")
+_PWSH_UNICODE_QUOTE_RE = re.compile(r"[\u2018-\u201e]")
+
+
+def has_pwsh_unicode_quotes(text: str) -> bool:
+    """Return True if ``text`` contains any PowerShell Unicode smart-quote delimiter."""
+    return bool(_PWSH_UNICODE_QUOTE_RE.search(text))
+
+
+def normalize_pwsh_leading_dash(token: str) -> str:
+    """Normalize leading PowerShell Unicode dashes (U+2013-U+2015) on a flag token."""
+    stripped = token.strip()
+    if not stripped or stripped[0] not in PWSH_UNICODE_DASHES:
+        return stripped
+    idx = 0
+    n = len(stripped)
+    while idx < n and (stripped[idx] in PWSH_UNICODE_DASHES or stripped[idx] == "-"):
+        idx += 1
+    return ("-" * idx) + stripped[idx:]
+
+
+def _pwsh_quote_kind(ch: str) -> str | None:
+    if ch == "'" or ch in PWSH_UNICODE_SINGLE_QUOTES:
+        return "'"
+    if ch == '"' or ch in PWSH_UNICODE_DOUBLE_QUOTES:
+        return '"'
+    return None
+
+
+def normalize_pwsh_delimiters(text: str, *, is_pwsh: bool = True) -> str:
+    """Normalize PowerShell Unicode quote and unquoted dash delimiters to ASCII.
+
+    Maps PowerShell Unicode single quotes (U+2018-U+201B) to ``'``, Unicode
+    double quotes (U+201C-U+201E) to ``"``, and leading parameter dashes
+    (U+2013-U+2015) to ``-``. Keep filenames and parameter values intact.
+    All substitutions preserve character offsets.
+    """
+    if not is_pwsh or not text or _PWSH_UNICODE_DELIM_RE.search(text) is None:
+        return text
+
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    here_quote: str | None = None
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        if here_quote is not None:
+            if ch in ("\r", "\n"):
+                out.append(ch)
+                i += 1
+                while i < n and text[i] in ("\r", "\n"):
+                    out.append(text[i])
+                    i += 1
+                if i + 1 < n and _pwsh_quote_kind(text[i]) == here_quote and text[i + 1] == "@":
+                    out.append(here_quote)
+                    out.append("@")
+                    i += 2
+                    here_quote = None
+                continue
+            q_kind = _pwsh_quote_kind(ch)
+            out.append(q_kind if q_kind is not None else ch)
+            i += 1
+            continue
+
+        if not in_single and not in_double:
+            if ch == "@" and i + 2 < n:
+                q_kind = _pwsh_quote_kind(text[i + 1])
+                if q_kind is not None:
+                    j = i + 2
+                    while j < n and text[j] in (" ", "\t"):
+                        j += 1
+                    if j < n and text[j] in ("\r", "\n"):
+                        here_quote = q_kind
+                        out.append("@")
+                        out.append(q_kind)
+                        out.append(text[i + 2 : j + 1])
+                        i = j + 1
+                        continue
+            if ch == "`" and i + 1 < n:
+                nxt = text[i + 1]
+                nxt_q = _pwsh_quote_kind(nxt)
+                out.append(ch)
+                out.append(nxt_q if nxt_q is not None else nxt)
+                i += 2
+                continue
+            q_kind = _pwsh_quote_kind(ch)
+            if q_kind == "'":
+                in_single = True
+                out.append("'")
+                i += 1
+                continue
+            if q_kind == '"':
+                in_double = True
+                out.append('"')
+                i += 1
+                continue
+            if (ch in PWSH_UNICODE_DASHES or ch == "-") and (
+                i == 0 or text[i - 1].isspace() or text[i - 1] in ";&|(){}"
+            ):
+                while i < n and (text[i] in PWSH_UNICODE_DASHES or text[i] == "-"):
+                    out.append("-")
+                    i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+
+        if in_single:
+            q_kind = _pwsh_quote_kind(ch)
+            if q_kind == "'":
+                if i + 1 < n and _pwsh_quote_kind(text[i + 1]) == "'":
+                    out.append("''")
+                    i += 2
+                    continue
+                in_single = False
+                out.append("'")
+                i += 1
+                continue
+            out.append(q_kind if q_kind is not None else ch)
+            i += 1
+            continue
+
+        # in_double
+        if ch == "`" and i + 1 < n:
+            nxt = text[i + 1]
+            nxt_q = _pwsh_quote_kind(nxt)
+            out.append(ch)
+            out.append(nxt_q if nxt_q is not None else nxt)
+            i += 2
+            continue
+        q_kind = _pwsh_quote_kind(ch)
+        if q_kind == '"':
+            if i + 1 < n and _pwsh_quote_kind(text[i + 1]) == '"':
+                out.append('""')
+                i += 2
+                continue
+            in_double = False
+            out.append('"')
+            i += 1
+            continue
+        out.append(q_kind if q_kind is not None else ch)
+        i += 1
+
+    return "".join(out)
+
 
 @dataclass(frozen=True)
 class TokenizeResult:
@@ -90,7 +241,7 @@ class ParsedCommand:
         cache = self._posix_cache if posix else self._non_posix_cache
         res = cache.get(index)
         if res is None:
-            res = tokenize_segment(self.segments[index], posix=posix)
+            res = tokenize_segment(self.segments[index], posix=posix, is_pwsh=self.is_pwsh)
             cache[index] = res
         return res
 
@@ -228,8 +379,10 @@ _WRAPPER_SPECS: dict[str, _WrapperSpec] = {
 }
 
 
-def strip_unescaped_quotes(token: str) -> str:
+def strip_unescaped_quotes(token: str, *, is_pwsh: bool = False) -> str:
     """Strip outer and mid-word single/double quotes while preserving backslashes."""
+    if is_pwsh:
+        token = normalize_pwsh_delimiters(token, is_pwsh=True)
     out: list[str] = []
     in_single = False
     in_double = False
@@ -338,8 +491,16 @@ def _split_posix_raw_tokens(text: str) -> list[str]:
     return raw_tokens
 
 
-def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
+def tokenize_segment(
+    segment: str,
+    *,
+    posix: bool = True,
+    is_pwsh: bool | None = None,
+) -> TokenizeResult:
     """Tokenize a single shell segment, normalizing mid-word quotes and reporting malformed syntax."""
+    resolved_pwsh = (not posix) if is_pwsh is None else is_pwsh
+    if resolved_pwsh:
+        segment = normalize_pwsh_delimiters(segment, is_pwsh=True)
     text = _strip_outer_grouping(segment)
     if not text:
         return TokenizeResult(tokens=[], malformed=False)
@@ -351,7 +512,7 @@ def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
             raw_tuple = tuple(raw_tokens) if len(raw_tokens) == len(tokens) else ()
             return TokenizeResult(tokens=tokens, malformed=False, raw_tokens=raw_tuple)
         except ValueError as exc:
-            fallback = [strip_unescaped_quotes(tok) for tok in text.split()]
+            fallback = [strip_unescaped_quotes(tok, is_pwsh=resolved_pwsh) for tok in text.split()]
             fallback = [tok for tok in fallback if tok]
             return TokenizeResult(tokens=fallback, malformed=True, reason=str(exc))
 
@@ -359,11 +520,11 @@ def tokenize_segment(segment: str, *, posix: bool = True) -> TokenizeResult:
     try:
         raw_tokens = shlex.split(pwsh_text, posix=False)
     except ValueError as exc:
-        fallback = [strip_unescaped_quotes(tok) for tok in text.split()]
+        fallback = [strip_unescaped_quotes(tok, is_pwsh=resolved_pwsh) for tok in text.split()]
         fallback = [tok for tok in fallback if tok]
         return TokenizeResult(tokens=fallback, malformed=True, reason=str(exc))
 
-    paired = [(raw, strip_unescaped_quotes(raw)) for raw in raw_tokens]
+    paired = [(raw, strip_unescaped_quotes(raw, is_pwsh=resolved_pwsh)) for raw in raw_tokens]
     paired = [(raw, norm) for raw, norm in paired if norm]
     return TokenizeResult(
         tokens=[norm for _, norm in paired],
@@ -396,6 +557,8 @@ def split_command_segments(command: str, *, is_pwsh: bool) -> tuple[list[str], i
 
     Returns ``(segments, max_group_depth)`` or ``None`` on unbalanced quotes / unclosed here-strings.
     """
+    if is_pwsh:
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     segments: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -548,6 +711,8 @@ def split_command_segments(command: str, *, is_pwsh: bool) -> tuple[list[str], i
 
 def _scan_balanced_paren(command: str, start: int, *, is_pwsh: bool) -> tuple[str, int]:
     """Extract inner command text for ``$(...)`` or ``@(...)`` starting after ``(``."""
+    if is_pwsh:
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     depth = 1
     in_single = False
     in_ansi_single = False
@@ -670,6 +835,8 @@ def extract_command_substitutions(command: str, *, is_pwsh: bool) -> list[str]:
     """Extract unescaped ``$(...)``, ``@(...)``, and backtick substitutions outside single quotes."""
     if "$(" not in command and "@(" not in command and (is_pwsh or "`" not in command):
         return []
+    if is_pwsh:
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     extracted: list[str] = []
     in_single = False
     in_ansi_single = False
@@ -807,14 +974,15 @@ def parse_command(
             max_group_depth=0,
             unbalanced=False,
         )
-    substitutions = tuple(extract_command_substitutions(text, is_pwsh=resolved_pwsh))
-    split_res = split_command_segments(text, is_pwsh=resolved_pwsh)
+    analysis_text = normalize_pwsh_delimiters(text, is_pwsh=resolved_pwsh)
+    substitutions = tuple(extract_command_substitutions(analysis_text, is_pwsh=resolved_pwsh))
+    split_res = split_command_segments(analysis_text, is_pwsh=resolved_pwsh)
     if split_res is None:
         return ParsedCommand(
             text=text,
             is_pwsh=resolved_pwsh,
             substitutions=substitutions,
-            segments=tuple(fallback_split_segments(text)),
+            segments=tuple(fallback_split_segments(analysis_text)),
             max_group_depth=0,
             unbalanced=True,
         )
@@ -932,7 +1100,7 @@ def _extract_pwsh_nested(tokens: list[str]) -> tuple[str | None, bool]:
     idx = 1
     n = len(tokens)
     while idx < n:
-        low = tokens[idx].lower()
+        low = normalize_pwsh_leading_dash(tokens[idx]).lower()
         if _is_pwsh_command_flag(low):
             if idx + 1 >= n:
                 return None, False

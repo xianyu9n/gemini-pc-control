@@ -26,6 +26,8 @@ from .sandbox import Sandbox, SecurityError, is_critical_write_target, translate
 from .shell_tokens import (
     ParsedCommand,
     UnwrapResult,
+    has_pwsh_unicode_quotes,
+    normalize_pwsh_delimiters,
     parse_command,
     split_command_segments,
     strip_exe_name,
@@ -177,6 +179,11 @@ def _has_unsafe_syntax(command: str, shell: str) -> bool:
     if any(ch in command for ch in ("\r", "\n", ";", "`", "$", "{", "}", "(", ")")):
         return True
     is_pwsh = shell == "pwsh"
+    if is_pwsh:
+        # Fail closed in read-only mode when PowerShell smart quotes are present.
+        if has_pwsh_unicode_quotes(command):
+            return True
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     in_single = False
     in_double = False
     i = 0
@@ -205,6 +212,8 @@ def _has_unsafe_syntax(command: str, shell: str) -> bool:
 
 def _split_pipeline_segments(command: str, *, is_pwsh: bool = False) -> list[str] | None:
     """Split by unquoted |, ||, && into segments."""
+    if is_pwsh:
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     segments: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -1628,6 +1637,8 @@ def _strip_single_quoted_literals(command: str, *, shell: str) -> str | None:
     if shell not in {"pwsh", "git_bash"}:
         return None
     is_pwsh = shell == "pwsh"
+    if is_pwsh:
+        command = normalize_pwsh_delimiters(command, is_pwsh=True)
     out: list[str] = []
     in_single = False
     in_double = False
@@ -1747,10 +1758,11 @@ def classify_command(
         ctx = parse_command(text, is_pwsh=is_pwsh)
 
     check_command(text, shell=shell, parsed=ctx)
+    analysis_text = normalize_pwsh_delimiters(text, is_pwsh=is_pwsh)
 
     # 1. Strict read-only check
     if not _has_unsafe_syntax(text, shell):
-        segments = _split_pipeline_segments(text, is_pwsh=is_pwsh)
+        segments = _split_pipeline_segments(analysis_text, is_pwsh=is_pwsh)
         if segments:
             reuse_parsed = (
                 not ctx.unbalanced
@@ -1784,10 +1796,10 @@ def classify_command(
                 return "read_only", "无副作用只读命令自动放行"
 
     # 2. Critical (PIN-protected) check across ALL unquoted separators (;, \n, \r, &, |, (), {})
-    raw_lowered = text.lower()
+    raw_lowered = analysis_text.lower()
     if any(marker in raw_lowered for marker in _CRITICAL_MARKERS):
-        marker_scan_text = _strip_single_quoted_literals(text, shell=shell)
-        lowered = (marker_scan_text if marker_scan_text is not None else text).lower()
+        marker_scan_text = _strip_single_quoted_literals(analysis_text, shell=shell)
+        lowered = (marker_scan_text if marker_scan_text is not None else analysis_text).lower()
         if any(marker in lowered for marker in _CRITICAL_MARKERS):
             return "critical", "检测到远程脚本/编码执行或高危管道/子壳"
 

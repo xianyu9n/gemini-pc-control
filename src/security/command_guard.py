@@ -26,6 +26,7 @@ from .shell_tokens import (
     UnwrapResult,
     extract_command_substitutions,
     fallback_split_segments,
+    normalize_pwsh_leading_dash,
     parse_command,
     split_command_segments,
     strip_exe_name,
@@ -91,9 +92,9 @@ def _resolve_relative_parts(rel_path: str) -> list[str]:
     return parts
 
 
-def _strip_pwsh_path_param_prefix(token: str) -> str:
+def _strip_pwsh_path_param_prefix(token: str, *, is_pwsh: bool = True) -> str:
     """Strip a leading PowerShell colon-delimited path parameter prefix (e.g. ``-Path:`` or ``-LP:``)."""
-    t = token.strip()
+    t = normalize_pwsh_leading_dash(token) if is_pwsh else token.strip()
     if not t.startswith("-") or t.startswith("--") or ":" not in t:
         return t
     prefix, value = t.split(":", 1)
@@ -106,8 +107,8 @@ def _strip_pwsh_path_param_prefix(token: str) -> str:
     return t
 
 
-def _is_root_target(token: str) -> bool:
-    t = _strip_pwsh_path_param_prefix(token).strip().strip('"').strip("'")
+def _is_root_target(token: str, *, is_pwsh: bool = True) -> bool:
+    t = _strip_pwsh_path_param_prefix(token, is_pwsh=is_pwsh).strip().strip('"').strip("'")
     if not t:
         return False
     norm = re.sub(r"/+", "/", t.replace("\\", "/"))
@@ -151,8 +152,9 @@ def _strip_pwsh_true_switch(token: str) -> str | None:
     return None
 
 
-def _is_recursive_flag(token: str) -> bool:
-    low = _strip_pwsh_true_switch(token)
+def _is_recursive_flag(token: str, *, is_pwsh: bool = True) -> bool:
+    normalized = normalize_pwsh_leading_dash(token) if is_pwsh else token
+    low = _strip_pwsh_true_switch(normalized)
     if low is None:
         return False
     if low in {"/s", "--recursive"}:
@@ -166,8 +168,9 @@ def _is_recursive_flag(token: str) -> bool:
     return False
 
 
-def _is_force_flag(token: str) -> bool:
-    low = _strip_pwsh_true_switch(token)
+def _is_force_flag(token: str, *, is_pwsh: bool = True) -> bool:
+    normalized = normalize_pwsh_leading_dash(token) if is_pwsh else token
+    low = _strip_pwsh_true_switch(normalized)
     if low is None:
         return False
     if low in {"/f", "/q", "--force"}:
@@ -188,7 +191,7 @@ def _extract_reg_hive(key_token: str) -> str:
     return key_path.split("/", 1)[0].lower()
 
 
-def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
+def _check_unwrapped_tokens(tokens: list[str], raw_segment: str, *, is_pwsh: bool = True) -> None:
     if not tokens:
         return
     cmd = _strip_exe_name(tokens[0])
@@ -221,8 +224,8 @@ def _check_unwrapped_tokens(tokens: list[str], raw_segment: str) -> None:
 
     # Destructive root deletion: rm / rd / rmdir / del / erase / Remove-Item / ri
     if cmd in _PWSH_REMOVE_CMDS:
-        has_recurse = any(_is_recursive_flag(a) for a in args)
-        has_root = any(_is_root_target(a) for a in args)
+        has_recurse = any(_is_recursive_flag(a, is_pwsh=is_pwsh) for a in args)
+        has_root = any(_is_root_target(a, is_pwsh=is_pwsh) for a in args)
         # Skip flag values only if a flag explicitly takes a path: check every arg token for root target
         if cmd == "rm":
             if has_recurse and has_root:
@@ -251,7 +254,7 @@ def _check_segment_tokens(
         unwrapped = unwrap_command_tokens(tokens, is_pwsh=is_pwsh, raw_tokens=raw_tokens)
     if unwrapped.unverifiable_encoded:
         raise SecurityError("已拦截高危命令: 无法解码 PowerShell 编码命令（-EncodedCommand）")
-    _check_unwrapped_tokens(unwrapped.tokens, raw_segment)
+    _check_unwrapped_tokens(unwrapped.tokens, raw_segment, is_pwsh=is_pwsh)
     if unwrapped.ambiguous:
         # Defense in depth: even when a wrapper receives an unrecognized flag,
         # inspect the remaining tokens after flag-like prefixes for destructive commands.
@@ -262,7 +265,7 @@ def _check_segment_tokens(
             fallback = unwrap_command_tokens(unwrapped.tokens[scan:], is_pwsh=is_pwsh)
             if fallback.unverifiable_encoded:
                 raise SecurityError("已拦截高危命令: 无法解码 PowerShell 编码命令（-EncodedCommand）")
-            _check_unwrapped_tokens(fallback.tokens, raw_segment)
+            _check_unwrapped_tokens(fallback.tokens, raw_segment, is_pwsh=is_pwsh)
             for nested in fallback.nested_commands:
                 _check_command_recursive(nested, shell=None, depth=depth + 1)
     for nested in unwrapped.nested_commands:

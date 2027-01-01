@@ -4620,3 +4620,256 @@ def test_classifier_preserves_normal_pwsh_readonly_commands_and_named_params(
     ):
         risk, _ = classify_command(cmd, "pwsh", sandbox, cwd=ws)
         assert risk == "read_only", (cmd, risk)
+
+
+# ---------------------------------------------------------------------------
+# PowerShell Unicode smart-quote and dash delimiter normalization (CWE-436)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("dash", ["\u2013", "\u2014", "\u2015"])
+def test_pwsh_unicode_dash_preserves_path_arguments(
+    dash: str, settings: Settings, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.security.action_summarizer import summarize_action
+    from src.security.command_classifier import classify_command
+    from src.security.shell_tokens import normalize_pwsh_delimiters, parse_command
+
+    filename = f"notes{dash}2026.txt"
+    arg = f"./docs/{filename}"
+    cwd = Path(settings.default_workspaces[0])
+    command = f"Get-Content {arg}"
+    parsed = parse_command(command, is_pwsh=True)
+    assert parsed.segments == (command,)
+    assert parsed.tokenize_segment_at(0, posix=False).tokens == ["Get-Content", arg]
+    assert filename in summarize_action("run_powershell", {"command": command}, parsed=parsed).summary
+    assert normalize_pwsh_delimiters(f"Get-Content {dash}Path:{arg}") == f"Get-Content -Path:{arg}"
+    checked = []
+    check = sandbox.check_read
+
+    def capture(path):
+        checked.append(Path(path))
+        return check(path)
+
+    monkeypatch.setattr(sandbox, "check_read", capture)
+    assert classify_command(command, "pwsh", sandbox, cwd=cwd, parsed=parsed)[0] == "read_only"
+    assert cwd / arg in checked
+
+
+def test_pwsh_unicode_delimiters_normalize_and_parse() -> None:
+    from src.security.shell_tokens import (
+        _scan_balanced_paren,
+        extract_command_substitutions,
+        normalize_pwsh_delimiters,
+        parse_command,
+        split_command_segments,
+        strip_unescaped_quotes,
+        tokenize_segment,
+    )
+
+    # All Unicode single quotes (U+2018-U+201B), double quotes (U+201C-U+201E), and dashes (U+2013-U+2015)
+    assert normalize_pwsh_delimiters("\u2018a\u2019 \u201ab\u201b \u201cc\u201d \u201ed\u201d", is_pwsh=True) == (
+        "'a' 'b' \"c\" \"d\""
+    )
+    assert normalize_pwsh_delimiters("Remove-Item \u2013Recurse \u2014Force \u2015Path:C:\\", is_pwsh=True) == (
+        "Remove-Item -Recurse -Force -Path:C:\\"
+    )
+    # Literal Unicode dashes stay intact while parameter prefixes normalize
+    assert normalize_pwsh_delimiters("Get-Content 'my\u2013file.txt'", is_pwsh=True) == "Get-Content 'my\u2013file.txt'"
+    assert normalize_pwsh_delimiters("Remove-Item \u2013Path:'C:\\my\u2013dir\\file.txt'", is_pwsh=True) == (
+        "Remove-Item -Path:'C:\\my\u2013dir\\file.txt'"
+    )
+    assert normalize_pwsh_delimiters("Get-Content \u201cmy\u2014file.txt\u201d", is_pwsh=True) == (
+        'Get-Content "my\u2014file.txt"'
+    )
+
+    # POSIX git_bash (is_pwsh=False) must NOT be altered
+    raw_smart = "Write-Output \u201c'\u201d | Set-Content probe.txt \u201c'\u201d"
+    assert normalize_pwsh_delimiters(raw_smart, is_pwsh=False) == raw_smart
+    assert normalize_pwsh_delimiters("echo \u2013foo", is_pwsh=False) == "echo \u2013foo"
+
+    # parse_command preserves raw text while splitting normalized PowerShell segments
+    parsed = parse_command(raw_smart, is_pwsh=True)
+    assert parsed.text == raw_smart
+    assert parsed.unbalanced is False
+    assert parsed.segments == ('Write-Output "\'"', 'Set-Content probe.txt "\'"')
+
+    # split_command_segments / tokenize_segment / strip_unescaped_quotes / _scan_balanced_paren
+    split_res = split_command_segments(raw_smart, is_pwsh=True)
+    assert split_res is not None
+    assert split_res[0] == ['Write-Output "\'"', 'Set-Content probe.txt "\'"']
+
+    tok_res = tokenize_segment("Remove-Item \u2013Recurse \u201cC:\\\u201d", posix=False)
+    assert tok_res.malformed is False
+    assert tok_res.tokens == ["Remove-Item", "-Recurse", "C:\\"]
+
+    assert strip_unescaped_quotes("\u201cFormat-Volume\u201d", is_pwsh=True) == "Format-Volume"
+    assert strip_unescaped_quotes("\u2018Format-Volume\u2019", is_pwsh=True) == "Format-Volume"
+    assert strip_unescaped_quotes("\u201cFormat-Volume\u201d", is_pwsh=False) == "\u201cFormat-Volume\u201d"
+
+    sub_cmd = "$(Write-Output \u201c)\u201d | Format-Volume)"
+    inner, next_idx = _scan_balanced_paren(sub_cmd, 2, is_pwsh=True)
+    assert inner == 'Write-Output ")" | Format-Volume'
+    assert next_idx == len(sub_cmd)
+    assert extract_command_substitutions("Write-Output \u201c$(Format-Volume)\u201d", is_pwsh=True) == ["Format-Volume"]
+
+
+def test_pwsh_unicode_smart_quote_and_dash_bypasses_blocked(
+    settings: Settings,
+    store: StateStore,
+    sandbox: Sandbox,
+) -> None:
+    from src.security.command_classifier import (
+        _has_unsafe_syntax,
+        _split_pipeline_segments,
+        _strip_single_quoted_literals,
+        classify_command,
+    )
+    from src.security.command_guard import (
+        _is_force_flag,
+        _is_recursive_flag,
+        _strip_pwsh_path_param_prefix,
+    )
+
+    workspace = Path(settings.default_workspaces[0])
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    # 1. Smart-quote L0 bypass must NOT classify as read_only
+    cmd_l0 = "Write-Output \u201c'\u201d | Set-Content probe.txt \u201c'\u201d"
+    risk_l0, _ = classify_command(cmd_l0, "pwsh", sandbox, cwd=workspace)
+    assert risk_l0 != "read_only"
+
+    # Even benign-looking PowerShell smart-quote commands fail closed out of read_only
+    assert _has_unsafe_syntax("Write-Output \u201chello\u201d", "pwsh") is True
+    assert _has_unsafe_syntax("Write-Output \u2018hello\u2019", "pwsh") is True
+    risk_smart_echo, _ = classify_command("Write-Output \u201chello\u201d", "pwsh", sandbox, cwd=workspace)
+    assert risk_smart_echo != "read_only"
+
+    # _split_pipeline_segments and _strip_single_quoted_literals handle PowerShell smart quotes
+    assert _split_pipeline_segments(cmd_l0, is_pwsh=True) == ['Write-Output "\'"', 'Set-Content probe.txt "\'"']
+    assert _strip_single_quoted_literals("Write-Output \u2018$(calc)\u2019", shell="pwsh") == "Write-Output ''"
+    assert _strip_single_quoted_literals("Write-Output \u201c$(calc)\u201d", shell="pwsh") == 'Write-Output "$(calc)"'
+
+    # 2. Smart-quote L3 bypass must classify as critical
+    cmd_l3 = "Write-Output \u201c'\u201d | Start-Process calc \u201c'\u201d"
+    risk_l3, _ = classify_command(cmd_l3, "pwsh", sandbox, cwd=workspace)
+    assert risk_l3 == "critical"
+
+    # Also test single smart quotes hiding double quotes and Unicode dash -EncodedCommand
+    cmd_l3_single = 'Write-Output \u2018"\u2019 | Start-Process calc \u2018"\u2019'
+    assert classify_command(cmd_l3_single, "pwsh", sandbox, cwd=workspace)[0] == "critical"
+    assert classify_command("pwsh \u2013enc ZQBjAGgAbwAgADEA", "pwsh", sandbox, cwd=workspace)[0] == "critical"
+
+    # 3. Smart-quote CommandGuard bypass must raise SecurityError
+    cmd_cg = "Write-Output \u201c'\u201d | Format-Volume \u201c'\u201d"
+    with pytest.raises(SecurityError):
+        check_command(cmd_cg, shell="pwsh")
+    with pytest.raises(SecurityError):
+        classify_command(cmd_cg, "pwsh", sandbox, cwd=workspace)
+
+    # 4. Unicode-dash CommandGuard bypasses must raise SecurityError
+    for dash in ("\u2013", "\u2014", "\u2015"):
+        cmd_dash = f"Remove-Item {dash}Recurse {dash}Force C:\\"
+        with pytest.raises(SecurityError):
+            check_command(cmd_dash, shell="pwsh")
+        with pytest.raises(SecurityError):
+            classify_command(cmd_dash, "pwsh", sandbox, cwd=workspace)
+        assert _is_recursive_flag(f"{dash}Recurse") is True
+        assert _is_force_flag(f"{dash}Force") is True
+        assert _strip_pwsh_path_param_prefix(f"{dash}Path:C:\\") == "C:\\"
+        assert _strip_pwsh_path_param_prefix(f"{dash}Path:C:\\my\u2013dir") == "C:\\my\u2013dir"
+
+    with pytest.raises(SecurityError):
+        check_command("Remove-Item \u2013Recurse \u2013Path:C:\\", shell="pwsh")
+
+    # 5. Benign ASCII PowerShell read-only commands remain read_only
+    assert classify_command("Write-Output 'hello'", "pwsh", sandbox, cwd=workspace)[0] == "read_only"
+    assert classify_command("Get-ChildItem", "pwsh", sandbox, cwd=workspace)[0] == "read_only"
+
+    # 6. POSIX git_bash keeps Unicode smart quotes and dashes as ordinary literals
+    assert _has_unsafe_syntax("echo \u201chello\u201d", "git_bash") is False
+    assert classify_command("echo \u201chello\u201d", "git_bash", sandbox, cwd=workspace)[0] == "read_only"
+    assert _is_recursive_flag("\u2013rf", is_pwsh=False) is False
+    check_command("rm \u2013rf /", shell="git_bash")
+
+
+async def test_pwsh_unicode_bypasses_never_auto_execute_in_tool_guard(
+    settings: Settings,
+    store: StateStore,
+    sandbox: Sandbox,
+    tmp_path: Path,
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from src.security.command_classifier import classify_command
+    from src.security.decision import ReviewResult
+    from src.security.gate import ToolGuard
+    from src.security.shell_tokens import parse_command
+
+    workspace = Path(settings.default_workspaces[0])
+    workspace.mkdir(parents=True, exist_ok=True)
+    store.set(gemini_decision_enabled=True)
+    audit = AuditLog(tmp_path / "pwsh_unicode_guard.jsonl")
+    approvals = ApprovalQueue(proposal_ttl_seconds=settings.proposal_ttl_seconds, state_store=store)
+
+    async def _require_user(_req: object) -> ReviewResult:
+        return ReviewResult(decision="require_user", reason="manual confirmation required", confidence=0.95)
+
+    guard = ToolGuard(settings, store, audit=audit, approvals=approvals, reviewer=_require_user)
+
+    executed: list[str] = []
+
+    async def _run(cmd: str) -> dict[str, object]:
+        executed.append(cmd)
+        return {"ok": True}
+
+    try:
+        # L0 bypass attempt must NOT auto-execute as read_only; must require confirmation
+        cmd_l0 = "Write-Output \u201c'\u201d | Set-Content probe.txt \u201c'\u201d"
+        parsed_l0 = parse_command(cmd_l0, is_pwsh=True)
+        res_l0 = await guard.run(
+            "run_powershell",
+            {"command": cmd_l0},
+            "high_risk",
+            lambda: _run(cmd_l0),
+            dynamic_risk_fn=lambda: classify_command(cmd_l0, "pwsh", sandbox, cwd=workspace, parsed=parsed_l0),
+            parsed_command=parsed_l0,
+        )
+        assert res_l0["status"] == "approval_required"
+        assert res_l0["risk_level"] == "high_risk"
+        assert res_l0["requires_pin"] is False
+
+        # L3 bypass attempt must require PIN confirmation (critical)
+        cmd_l3 = "Write-Output \u201c'\u201d | Start-Process calc \u201c'\u201d"
+        parsed_l3 = parse_command(cmd_l3, is_pwsh=True)
+        res_l3 = await guard.run(
+            "run_powershell",
+            {"command": cmd_l3},
+            "high_risk",
+            lambda: _run(cmd_l3),
+            dynamic_risk_fn=lambda: classify_command(cmd_l3, "pwsh", sandbox, cwd=workspace, parsed=parsed_l3),
+            parsed_command=parsed_l3,
+        )
+        assert res_l3["status"] == "approval_required"
+        assert res_l3["risk_level"] == "critical"
+        assert res_l3["requires_pin"] is True
+
+        # CommandGuard smart-quote and Unicode-dash bypasses must be blocked (ToolError wrapping SecurityError)
+        for blocked_cmd in (
+            "Write-Output \u201c'\u201d | Format-Volume \u201c'\u201d",
+            "Remove-Item \u2013Recurse \u2013Force C:\\",
+        ):
+            parsed_blocked = parse_command(blocked_cmd, is_pwsh=True)
+            with pytest.raises(ToolError):
+                await guard.run(
+                    "run_powershell",
+                    {"command": blocked_cmd},
+                    "high_risk",
+                    lambda c=blocked_cmd: _run(c),
+                    dynamic_risk_fn=lambda c=blocked_cmd, p=parsed_blocked: classify_command(
+                        c, "pwsh", sandbox, cwd=workspace, parsed=p
+                    ),
+                    parsed_command=parsed_blocked,
+                )
+
+        assert executed == []
+    finally:
+        audit.close()
