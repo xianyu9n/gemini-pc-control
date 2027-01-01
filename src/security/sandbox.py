@@ -56,6 +56,7 @@ CRITICAL_WRITE_SUFFIXES: frozenset[str] = frozenset({
 CRITICAL_WRITE_FILENAMES: frozenset[str] = frozenset({
     ".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile",
     ".gitattributes", ".gitmodules",
+    ".yarnrc", ".yarnrc.yml",
     "authorized_keys", "tasks.json",
 })
 

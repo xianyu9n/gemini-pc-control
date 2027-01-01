@@ -60,6 +60,7 @@ _SENSITIVE_PATH_TOKENS = (
 _FIND_FORBIDDEN_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
     "-fls", "-fprint", "-fprint0", "-fprintf", "-follow",
+    "-files0-from",
 })
 _FIND_CRITICAL_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
@@ -85,6 +86,12 @@ _TREE_FORBIDDEN_SHORT_FLAGS = "lo"
 _TREE_FORBIDDEN_LONG_FLAGS = ("--fromfile",)
 _DU_FORBIDDEN_SHORT_FLAGS = "LX"
 _DU_FORBIDDEN_LONG_FLAGS = ("--dereference", "--files0-from", "--exclude-from")
+_LS_FORBIDDEN_SHORT_FLAGS = "LH"
+_LS_FORBIDDEN_LONG_FLAGS = (
+    "--dereference",
+    "--dereference-command-line",
+    "--dereference-command-line-symlink-to-dir",
+)
 _WC_FORBIDDEN_LONG_FLAGS = ("--files0-from",)
 _DATE_FORBIDDEN_SHORT_FLAGS = "fs"
 _DATE_FORBIDDEN_LONG_FLAGS = ("--file", "--set")
@@ -329,6 +336,8 @@ def _args_safe_for_readonly(
             return False
         if "%" in arg:
             return False
+        if shell == "pwsh" and "::" in arg:
+            return False
         if not after_double_dash and arg == "--":
             after_double_dash = True
             continue
@@ -340,10 +349,12 @@ def _args_safe_for_readonly(
         if candidates is None:
             return False
         for candidate in candidates:
+            if shell == "pwsh" and "::" in candidate:
+                return False
             translated = translate_msys_path(candidate)
             if not translated:
                 continue
-            if _looks_like_path(translated):
+            if _looks_like_path(translated) or (shell == "pwsh" and ":" in translated):
                 check_target = translated
                 if cwd is not None and not Path(translated).is_absolute() and not translated.startswith("~"):
                     check_target = str(cwd / translated)
@@ -535,6 +546,69 @@ def _uniq_critical_write_reason(
     return None
 
 
+def _extract_unquoted_redir_target(raw: str, *, is_pwsh: bool) -> tuple[bool, str]:
+    """Return (found_output_redir, inline_target) for an unquoted ``>`` redirection in *raw*."""
+    in_single = False
+    in_double = False
+    escaped = False
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if not in_single and ((not is_pwsh and ch == "\\") or (is_pwsh and ch == "`")):
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_single and not in_double and ch == ">":
+            j = i + 1
+            if j < n and raw[j] in (">", "|"):
+                j += 1
+            if j < n and raw[j] == "&":
+                # fd duplication (e.g. 2>&1, >&2), not a file path target
+                i = j + 1
+                continue
+            return True, raw[j:]
+        i += 1
+    return False, ""
+
+
+def _redirection_critical_write_reason(
+    tokens: Sequence[str],
+    *,
+    raw_tokens: Sequence[str] | None,
+    is_pwsh: bool,
+    cwd: Path | None,
+) -> str | None:
+    """Return a critical reason when a shell output redirection targets an L3-protected file."""
+    n = len(tokens)
+    for idx in range(n):
+        raw = raw_tokens[idx] if raw_tokens is not None and idx < len(raw_tokens) else tokens[idx]
+        if ">" not in raw:
+            continue
+        found, inline_target = _extract_unquoted_redir_target(raw, is_pwsh=is_pwsh)
+        if not found:
+            continue
+        target = inline_target if inline_target else (tokens[idx + 1] if idx + 1 < n else "")
+        if not target:
+            continue
+        reason = _check_critical_write_target(target, sandbox=None, cwd=cwd)
+        if reason is not None:
+            return reason
+    return None
+
+
 def _is_git_readonly(args: list[str]) -> bool:
     """Allow only git invocations that never read repository .git/config.
 
@@ -673,7 +747,9 @@ def _is_dev_tool_readonly(cmd: str, args: list[str]) -> bool:
         return args in (["--version"], ["-V"])
     if cmd == "node":
         return args in (["-v"], ["--version"])
-    if cmd in {"npm", "pnpm", "yarn"}:
+    if cmd in {"npm", "pnpm"}:
+        # yarn is excluded: .yarnrc (yarn-path) and .yarnrc.yml (yarnPath/plugins)
+        # can execute untrusted workspace JS even for -v/--version/list/ls.
         return _is_node_pkg_readonly(args)
     if cmd in {"pip", "pip3"}:
         return _is_pip_readonly(args)
@@ -714,7 +790,11 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
         except (SecurityError, OSError, ValueError):
             return False
     if cmd == "find":
-        if any(a in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
+        if any(
+            a in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS
+            or a.lower().split("=", 1)[0] in _FIND_FORBIDDEN_FLAGS
+            for a in args
+        ):
             return False
         return True
     if cmd == "rg":
@@ -754,6 +834,14 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
             args,
             short_chars=_DU_FORBIDDEN_SHORT_FLAGS,
             long_flags=_DU_FORBIDDEN_LONG_FLAGS,
+        ):
+            return False
+        return True
+    if cmd in {"ls", "ll", "dir"}:
+        if _has_forbidden_flags(
+            args,
+            short_chars=_LS_FORBIDDEN_SHORT_FLAGS,
+            long_flags=_LS_FORBIDDEN_LONG_FLAGS,
         ):
             return False
         return True
@@ -1158,7 +1246,8 @@ def _is_safe_find_tmp_delete(rest: list[str], sandbox: Sandbox, *, cwd: Path | N
     has_delete = False
     for tok in rest:
         low = tok.lower()
-        if tok in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or low == "-follow":
+        flag_name = low.split("=", 1)[0]
+        if tok in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or flag_name in {"-follow", "-files0-from"}:
             return False
         if low == "-delete":
             has_delete = True
@@ -1472,7 +1561,10 @@ def _is_critical_segment(
                 return nested_reason
 
     if not unwrapped.tokens:
-        return None
+        return _redirection_critical_write_reason(tokens, raw_tokens=raw_tokens, is_pwsh=is_pwsh, cwd=cwd)
+    redir_reason = _redirection_critical_write_reason(tokens, raw_tokens=raw_tokens, is_pwsh=is_pwsh, cwd=cwd)
+    if redir_reason is not None:
+        return redir_reason
     cmd = _strip_exe(unwrapped.tokens[0])
     rest = unwrapped.tokens[1:]
     if cmd in _LOOPBACK_HTTP_CMDS and _is_safe_loopback_http(cmd, rest, is_pwsh=is_pwsh):

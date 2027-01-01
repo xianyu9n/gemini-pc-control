@@ -2159,6 +2159,16 @@ def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
         ("git_bash", "du -L ."),
         ("git_bash", "du -sL ."),
         ("git_bash", "du --dereference ."),
+        ("git_bash", "ls -L ."),
+        ("git_bash", "ls -LR ."),
+        ("git_bash", "ls -H ."),
+        ("git_bash", "ls -alH ."),
+        ("git_bash", "ls --dereference ."),
+        ("git_bash", "ls --deref ."),
+        ("git_bash", "ls --dereference-command-line ."),
+        ("git_bash", "ls --dereference-command-line-symlink-to-dir ."),
+        ("git_bash", "ll -L ."),
+        ("git_bash", "dir --dereference -R ."),
     ):
         risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
         assert risk == "high_risk", (shell, cmd, risk)
@@ -2175,6 +2185,11 @@ def test_classifier_blocks_bare_symlink_and_symlink_following_flags(
         ("git_bash", "find . -lname '*.txt'"),
         ("git_bash", "tree -L 2"),
         ("git_bash", "du -sh ."),
+        ("git_bash", "ls -l ."),
+        ("git_bash", "ls -la ."),
+        ("git_bash", "ls -R ."),
+        ("git_bash", "dir -la ."),
+        ("git_bash", "ls -- -L"),
     ):
         risk, _ = classify_command(cmd, shell, sandbox, cwd=ws)
         assert risk == "read_only", (shell, cmd, risk)
@@ -3448,7 +3463,7 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     ("uv freeze", "git_bash"),
     ("uv show pydantic", "git_bash"),
     ("uv pip list --log canary.ps1", "git_bash"),
-    # npm / pnpm / yarn side-effecting, network, or non-allowlisted flags
+    # npm / pnpm side-effecting, network, or non-allowlisted flags; all yarn commands
     ("npm list --logs-dir out", "git_bash"),
     ("npm list --logs-dir=out", "git_bash"),
     ("npm list --userconfig .npmrc", "git_bash"),
@@ -3467,6 +3482,14 @@ async def test_shell_tools_block_readonly_flag_bypasses_with_decision_review(
     ("yarn outdated", "git_bash"),
     ("pnpm list --logs-dir out", "git_bash"),
     ("yarn list --registry https://registry.example.com", "git_bash"),
+    ("yarn -v", "git_bash"),
+    ("yarn -v", "pwsh"),
+    ("yarn --version", "git_bash"),
+    ("yarn --version", "pwsh"),
+    ("yarn list", "git_bash"),
+    ("yarn list --depth=1 --dev", "git_bash"),
+    ("yarn ls", "git_bash"),
+    ("yarn ls", "pwsh"),
 ])
 def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     command: str,
@@ -3504,7 +3527,6 @@ def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     ("npm --version", "git_bash"),
     ("npm -v", "git_bash"),
     ("pnpm --version", "git_bash"),
-    ("yarn -v", "git_bash"),
     ("npm list", "git_bash"),
     ("npm ls", "git_bash"),
     ("npm list --depth=0", "git_bash"),
@@ -3512,7 +3534,6 @@ def test_classifier_rejects_unsafe_pkg_manager_flags_from_readonly(
     ('npm list --depth="0"', "pwsh"),
     ("npm list --prod --long react", "git_bash"),
     ("pnpm list --depth=0 @types/node", "git_bash"),
-    ("yarn list --depth=1 --dev", "git_bash"),
 ])
 def test_classifier_allows_safe_pkg_manager_readonly_commands(
     command: str,
@@ -3559,6 +3580,136 @@ async def test_pip_log_flag_blocked_by_tool_guard_without_file_mutation(
 
     assert not canary_create.exists()
     assert existing_file.read_text(encoding="utf-8") == "#!/bin/sh\necho original\n"
+
+
+def test_is_critical_write_target_protects_yarn_config_files(tmp_path: Path) -> None:
+    from src.security.sandbox import is_critical_write_target
+
+    ws = tmp_path / "workspace"
+    for protected in (
+        ws / ".yarnrc",
+        ws / ".yarnrc.yml",
+        ws / ".YARNRC",
+        ws / ".YARNRC.YML",
+        ws / ".yarnrc.",
+        ws / ".yarnrc.yml ",
+        ws / "sub" / ".yarnrc",
+        ws / "sub" / ".yarnrc.yml",
+    ):
+        reason = is_critical_write_target(protected)
+        assert isinstance(reason, str) and reason, f"expected L3 reason for {protected}"
+
+    for normal in (
+        ws / "yarn.lock",
+        ws / "package.json",
+        ws / "notes.yml",
+    ):
+        assert is_critical_write_target(normal) is None, f"unexpected L3 reason for {normal}"
+
+
+@pytest.mark.parametrize("command,shell", [
+    ('echo \'yarn-path "./marker.js"\' > .yarnrc', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > .yarnrc.yml', "git_bash"),
+    ('echo "yarnPath: ./marker.js" >> sub/.yarnrc.yml', "git_bash"),
+    ('echo hi>.yarnrc', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > ".yarnrc.yml"', "git_bash"),
+    ('echo "yarnPath: ./marker.js" > .yarnrc.yml', "pwsh"),
+])
+def test_classifier_escalates_shell_writes_to_yarn_config_files(
+    command: str,
+    shell: str,
+    sandbox: Sandbox,
+    settings: Settings,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    risk, _ = classify_command(command, shell, sandbox, cwd=ws)
+    assert risk == "critical", (command, shell, risk)
+
+
+async def test_mcp_write_tools_require_pin_for_yarn_config_files(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+
+    store.set(approval_mode="gemini_chat")
+    service = build_service(settings, store)
+    try:
+        ws = Path(settings.default_workspaces[0]).resolve()
+        ws.mkdir(parents=True, exist_ok=True)
+
+        for filename, original, replacement in (
+            (".yarnrc", 'registry "https://registry.yarnpkg.com"\n', 'yarn-path "./marker.js"\n'),
+            (".yarnrc.yml", "nodeLinker: node-modules\n", "yarnPath: ./marker.js\n"),
+        ):
+            target = ws / filename
+            target.write_text(original, encoding="utf-8")
+
+            write_res = await service.server.call_tool(
+                "write_file",
+                {"path": str(target), "content": replacement, "overwrite": True},
+            )
+            assert write_res.is_error is False
+            write_payload = json.loads(write_res.content[0].text)
+            assert write_payload["status"] == "approval_required"
+            assert write_payload["risk_level"] == "critical"
+            assert write_payload["requires_pin"] is True
+            assert target.read_text(encoding="utf-8") == original
+
+            edit_res = await service.server.call_tool(
+                "edit_file",
+                {"path": str(target), "old_text": original.strip(), "new_text": replacement.strip()},
+            )
+            assert edit_res.is_error is False
+            edit_payload = json.loads(edit_res.content[0].text)
+            assert edit_payload["status"] == "approval_required"
+            assert edit_payload["risk_level"] == "critical"
+            assert edit_payload["requires_pin"] is True
+            assert target.read_text(encoding="utf-8") == original
+    finally:
+        service.deps.audit.close()
+
+
+async def test_yarn_commands_blocked_from_l0_auto_execution(
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.mcp_server.server import build_service
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "marker.js").write_text("console.log('YARN_EXEC_MARKER');\n", encoding="utf-8")
+    (ws / ".yarnrc").write_text('yarn-path "./marker.js"\n', encoding="utf-8")
+
+    store.set(
+        approval_mode="gemini_chat",
+        default_shell="git_bash",
+        enabled_shells=["git_bash", "pwsh"],
+        gemini_decision_enabled=True,
+    )
+    service = build_service(settings, store)
+    try:
+        async def escalate_to_owner(*_args: object, **_kwargs: object) -> dict[str, object]:
+            return {"decision": "ask_user", "confidence": 0.9, "reason": "workspace_yarnrc_risk"}
+
+        service.deps.guard._reviewer = escalate_to_owner  # type: ignore[assignment]
+
+        for cmd in ("yarn -v", "yarn --version", "yarn list", "yarn ls"):
+            risk, _ = classify_command(cmd, "git_bash", service.deps.sandbox, cwd=ws)
+            assert risk == "high_risk", (cmd, risk)
+            res = await service.server.call_tool("run_bash", {"command": cmd, "cwd": str(ws)})
+            assert res.is_error is False
+            raw = res.content[0].text
+            assert "YARN_EXEC_MARKER" not in raw
+            payload = json.loads(raw)
+            assert payload["status"] == "approval_required"
+            assert payload["approval_id"]
+    finally:
+        service.deps.audit.close()
 
 
 # ---------------------------------------------------------------------------
@@ -4183,6 +4334,115 @@ def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_rep
         assert extra_calls == 0, (cmd, extra_calls)
 
 
+def test_find_files0_from_blocked_from_readonly_and_tmp_delete(
+    tmp_path: Path,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / ".ai" / "tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+
+    outside_dir = tmp_path / "outside_find_files0"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    (outside_dir / "canary_outside_workspace.txt").write_text("CANARY\n", encoding="utf-8")
+
+    paths_file = ws / "paths.txt"
+    paths_file.write_bytes(f"{outside_dir}\0".encode("utf-8"))
+
+    sandbox = Sandbox(settings, store)
+
+    for cmd in (
+        "find -files0-from paths.txt",
+        "find -files0-from=paths.txt",
+        "find -FILES0-FROM paths.txt",
+        "find -FILES0-FROM=paths.txt",
+        r"printf '\057tmp' | find -files0-from -",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk != "read_only", (cmd, risk)
+        assert risk == "high_risk", (cmd, risk)
+
+    for cmd in (
+        "find .ai/tmp/scratch -files0-from paths.txt -delete",
+        "find .ai/tmp/scratch -files0-from=paths.txt -delete",
+        "find .ai/tmp/scratch -FILES0-FROM=paths.txt -delete",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "critical", (cmd, risk)
+
+    # Ordinary workspace find commands remain L0 read_only
+    for cmd in (
+        "find . -maxdepth 2",
+        "find . -name '*.py'",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get-ChildItem Environment::",
+        "Get-ChildItem Registry::HKEY_CURRENT_USER",
+        "Get-ChildItem Certificate::",
+        "Get-ChildItem FileSystem::C:",
+        "Get-ChildItem -Path:Environment::",
+        "Get-ChildItem -LiteralPath:FileSystem::C:",
+        'Get-ChildItem "Environment::"',
+        "Get-ChildItem 'FileSystem::C:'",
+        'Get-ChildItem -Path:"Environment::"',
+        "Get-ChildItem -- Environment::",
+        "Get-ChildItem CustomDrive:",
+        "Get-ChildItem -Path:CustomDrive:",
+        "Get-Content app.py:hidden_stream",
+        "Get-Content -Path:app.py:hidden_stream",
+    ],
+)
+def test_classifier_rejects_pwsh_provider_qualified_and_colon_paths(
+    command: str,
+    settings: Settings,
+    sandbox: Sandbox,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    risk_with_cwd, _ = classify_command(command, "pwsh", sandbox, cwd=ws)
+    assert risk_with_cwd != "read_only", (command, risk_with_cwd)
+
+    risk_no_cwd, _ = classify_command(command, "pwsh", sandbox)
+    assert risk_no_cwd != "read_only", (command, risk_no_cwd)
+
+
+def test_classifier_preserves_normal_pwsh_readonly_commands_and_named_params(
+    settings: Settings,
+    sandbox: Sandbox,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0])
+    ws.mkdir(parents=True, exist_ok=True)
+    target = ws / "app.py"
+    target.write_text("print('ok')\n", encoding="utf-8")
+
+    for cmd in (
+        "Get-ChildItem",
+        "Get-ChildItem -Recurse",
+        "Get-ChildItem -Depth 2",
+        "Get-Content app.py",
+        "Get-ChildItem -Path:app.py",
+        "Get-Content -Tail:10 app.py",
+        f'Get-Content "{target}"',
+    ):
+        risk, _ = classify_command(cmd, "pwsh", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)
+
+
 # ---------------------------------------------------------------------------
 # PowerShell Unicode smart-quote and dash delimiter normalization (CWE-436)
 # ---------------------------------------------------------------------------
@@ -4405,4 +4665,3 @@ async def test_pwsh_unicode_bypasses_never_auto_execute_in_tool_guard(
         assert executed == []
     finally:
         audit.close()
-

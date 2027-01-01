@@ -301,9 +301,9 @@ def take_screenshot(
     image = PILImage.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
     if image.width > max_width:
         ratio = max_width / float(image.width)
-        image = image.resize((max_width, max(1, int(image.height * ratio))), PILImage.Resampling.LANCZOS)
+        image = image.resize((max_width, max(1, int(image.height * ratio))), PILImage.Resampling.BILINEAR)
     buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=quality, optimize=True)
+    image.save(buffer, format="JPEG", quality=quality, optimize=False)
     jpeg_bytes = buffer.getvalue()
     meta: dict[str, Any] = {
         "mime_type": "image/jpeg",

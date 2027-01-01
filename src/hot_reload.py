@@ -64,6 +64,8 @@ _HOP_BY_HOP_HEADERS = frozenset({
     b"proxy-connection",
 })
 
+_SSE_FRAME_DELIMITER = re.compile(rb"\r?\n\r?\n")
+
 
 @dataclass
 class WorkerHandle:
@@ -193,16 +195,29 @@ class AsyncReverseProxy:
                 # Forward one complete SSE frame at a time. Do not join fragments
                 # across workers or re-emit the route's retry/hello preamble.
                 pending = bytearray()
+                cursor = 0
                 async for chunk in response.aiter_raw():
+                    if not chunk:
+                        continue
+                    prev_len = len(pending)
                     pending.extend(chunk)
-                    while match := re.search(rb"\r?\n\r?\n", pending):
-                        frame = bytes(pending[:match.end()])
-                        del pending[:match.end()]
+                    scan_pos = max(cursor, prev_len - 3)
+                    while match := _SSE_FRAME_DELIMITER.search(pending, scan_pos):
+                        end = match.end()
+                        frame = bytes(pending[cursor:end])
+                        cursor = end
+                        scan_pos = end
                         first = frame.partition(b"\n")[0].rstrip(b"\r")
                         hello = first == b"event: hello"
                         if not (greeted and (hello or first.startswith(b"retry:"))):
                             await send({"type": "http.response.body", "body": frame, "more_body": True})
                             greeted |= hello
+                    if cursor == len(pending):
+                        pending.clear()
+                        cursor = 0
+                    elif cursor > 0:
+                        del pending[:cursor]
+                        cursor = 0
             finally:
                 await response.aclose()
 

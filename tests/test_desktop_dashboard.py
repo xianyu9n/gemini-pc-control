@@ -45,6 +45,42 @@ console.log(JSON.stringify({ok:true}));
 """
 
 
+_RESUME_PENDING_SYSTEM = r"""
+let systemFetches = 0;
+const h = createHarness({
+  reply(url, body) {
+    if (url === '/api/dashboard?mode=resume') {
+      return { body: { ...body, system: null, system_pending: true } };
+    }
+    if (url === '/api/system?include_policy=0') {
+      systemFetches++;
+      return { delay: 250 };
+    }
+  },
+});
+await h.advanceTime(10);
+assert(systemFetches === 0, 'boot with inline system should not fetch /api/system immediately');
+
+h.apiState.leases.leases[0].remaining_sec = 123;
+h.apiState.system.cpu.percent = 42.5;
+h.setHidden(true);
+h.setHidden(false);
+await h.advanceTime(150);
+assert(h.calls.some(c => c.url === '/api/dashboard?mode=resume'), 'expected resume snapshot');
+assert(h.el('lease-list').children[0].children[0].textContent.includes('剩余 123s'), 'fast panel not updated immediately');
+assert(systemFetches === 1, 'expected async /api/system?include_policy=0 trigger on system_pending=true');
+assert(!h.el('cpu-value').textContent.includes('42.5%'), 'delayed /api/system should not have resolved yet');
+
+await h.advanceTime(250);
+assert(h.el('cpu-value').textContent.includes('42.5%'), 'async /api/system response did not update system panel');
+console.log(JSON.stringify({ok:true}));
+"""
+
+
 @pytest.mark.parametrize("scenario", ["retry", "unavailable", "success"])
 def test_dashboard_boot_recovery(scenario: str) -> None:
     assert run_dom_scenario(_BOOT, scenario)["ok"] is True
+
+
+def test_dashboard_resume_pending_system_refreshes_async() -> None:
+    assert run_dom_scenario(_RESUME_PENDING_SYSTEM, "resume_pending")["ok"] is True
