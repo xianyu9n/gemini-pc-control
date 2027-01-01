@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import hmac
 import json
 import logging
@@ -30,7 +31,8 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 
 from mcp.server.auth.provider import (
@@ -68,6 +70,10 @@ REPLAY_GRACE_SECONDS = 3600
 #: Maximum number of grace replays allowed for a single rotated refresh token
 #: within REPLAY_GRACE_SECONDS; beyond this cap the token family is revoked.
 MAX_GRACE_REPLAYS = 2
+#: Post-expiry retention window for rotated/expired refresh tokens (seconds).
+#: Bounds on-disk and in-memory token growth on long-running installations
+#: while keeping active and grace-window replay detection intact.
+ROTATED_REFRESH_RETENTION_SECONDS = 86400  # 24 hours after expires_at
 MAX_DCR_CLIENTS = 64
 STALE_DCR_CLIENT_TTL = 3600  # 1 hour without any token -> eligible for eviction at cap
 MAX_ACTIVE_TICKETS = 128
@@ -170,6 +176,7 @@ class OAuthStore:
         code_ttl: int = AUTH_CODE_TTL,
         replay_grace_seconds: int = REPLAY_GRACE_SECONDS,
         max_grace_replays: int = MAX_GRACE_REPLAYS,
+        rotated_refresh_retention: int = ROTATED_REFRESH_RETENTION_SECONDS,
     ) -> None:
         self._path = Path(path).resolve(strict=False)
         self._key = signing_secret.encode("utf-8")
@@ -179,6 +186,7 @@ class OAuthStore:
         self.code_ttl = code_ttl
         self.replay_grace_seconds = max(0, int(replay_grace_seconds))
         self.max_grace_replays = max(0, int(max_grace_replays))
+        self.rotated_refresh_retention = max(0, int(rotated_refresh_retention))
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
         self._generation = 0
@@ -187,6 +195,15 @@ class OAuthStore:
         self._clients: dict[str, dict[str, Any]] = {}
         self._codes: dict[str, CodeRecord] = {}
         self._tokens: dict[str, TokenRecord] = {}
+        # Secondary in-memory indexes (all mutated under self._lock).
+        self._family_tokens: dict[str, set[str]] = {}
+        self._revoked_families: set[str] = set()
+        self._code_expiry_heap: list[tuple[float, str]] = []
+        self._token_expiry_heap: list[tuple[float, str]] = []
+        self._indexed_code_count = 0
+        self._indexed_token_count = 0
+        # Copy-on-write immutable map of active access tokens for lock-free reads.
+        self._active_access_tokens: Mapping[str, TokenRecord] = MappingProxyType({})
         self._load()
 
     # -- persistence -------------------------------------------------------
@@ -221,10 +238,78 @@ class OAuthStore:
                 self._tokens[str(key)] = TokenRecord.model_validate(payload)
             except ValidationError:
                 logger.warning("跳过损坏的 token 记录")
+        self._rebuild_code_heap_locked()
+        self._rebuild_indexes_locked()
         logger.info(
             "已载入 OAuth 存储: %s 个客户端 / %s 个有效 token",
             len(self._clients), self.active_token_count(),
         )
+
+    # -- in-memory secondary indexes & lock-free read map ------------------
+    def _token_prune_at(self, record: TokenRecord) -> float | None:
+        if record.expires_at is None:
+            return None
+        if record.kind == "access":
+            return record.expires_at + 5
+        retention = max(self.rotated_refresh_retention, self.replay_grace_seconds)
+        prune_at = record.expires_at + retention
+        if record.revoked_at is not None and record.reason == "rotated":
+            grace_end = record.revoked_at + self.replay_grace_seconds
+            if grace_end > prune_at:
+                prune_at = grace_end
+        return prune_at
+
+    def _rebuild_code_heap_locked(self) -> None:
+        self._code_expiry_heap = [(code.expires_at + 5, key) for key, code in self._codes.items()]
+        heapq.heapify(self._code_expiry_heap)
+        self._indexed_code_count = len(self._codes)
+
+    def _rebuild_indexes_locked(self) -> None:
+        family_tokens: dict[str, set[str]] = {}
+        revoked_families: set[str] = set()
+        token_heap: list[tuple[float, str]] = []
+        active_access: dict[str, TokenRecord] = {}
+        for key, record in self._tokens.items():
+            family_tokens.setdefault(record.family_id, set()).add(key)
+            if record.revoked_at is not None and record.reason != "rotated":
+                revoked_families.add(record.family_id)
+            prune_at = self._token_prune_at(record)
+            if prune_at is not None:
+                token_heap.append((prune_at, key))
+            if record.kind == "access" and record.revoked_at is None:
+                active_access[key] = record
+        heapq.heapify(token_heap)
+        self._family_tokens = family_tokens
+        self._revoked_families = revoked_families
+        self._token_expiry_heap = token_heap
+        self._indexed_token_count = len(self._tokens)
+        self._active_access_tokens = MappingProxyType(active_access)
+
+    def _index_new_token_locked(self, key: str, record: TokenRecord) -> None:
+        self._family_tokens.setdefault(record.family_id, set()).add(key)
+        if record.revoked_at is not None and record.reason != "rotated":
+            self._revoked_families.add(record.family_id)
+        prune_at = self._token_prune_at(record)
+        if prune_at is not None:
+            heapq.heappush(self._token_expiry_heap, (prune_at, key))
+        self._indexed_token_count += 1
+
+    def _publish_active_access_tokens_locked(
+        self,
+        *,
+        add: tuple[str, TokenRecord] | None = None,
+        remove: Iterable[str] = (),
+    ) -> None:
+        current = self._active_access_tokens
+        to_remove = [k for k in remove if k in current]
+        if add is None and not to_remove:
+            return
+        updated = dict(current)
+        for key in to_remove:
+            updated.pop(key, None)
+        if add is not None:
+            updated[add[0]] = add[1]
+        self._active_access_tokens = MappingProxyType(updated)
 
     def _backup_corrupt(self) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
@@ -418,6 +503,8 @@ class OAuthStore:
         with self._lock:
             self._prune(now)
             self._codes[record.code_hash] = record
+            heapq.heappush(self._code_expiry_heap, (record.expires_at + 5, record.code_hash))
+            self._indexed_code_count += 1
             snapshot = self._capture_snapshot_locked()
         self._persist_snapshot(snapshot)
         return code
@@ -449,6 +536,7 @@ class OAuthStore:
             if record is None:
                 logger.warning("拒绝 authorization_code 兑换: reason=unknown_or_used_code client=%s", code_model.client_id[:12])
                 raise TokenError(error="invalid_grant", error_description="authorization code does not exist")
+            self._indexed_code_count = max(0, self._indexed_code_count - 1)
             if record.expires_at < time.time():
                 snapshot = self._capture_snapshot_locked()
                 logger.warning("拒绝 authorization_code 兑换: reason=code_expired client=%s", code_model.client_id[:12])
@@ -513,7 +601,10 @@ class OAuthStore:
         snapshot = None
         with self._lock:
             self._tokens[access_record.token_hash] = access_record
+            self._index_new_token_locked(access_record.token_hash, access_record)
             self._tokens[refresh_record.token_hash] = refresh_record
+            self._index_new_token_locked(refresh_record.token_hash, refresh_record)
+            self._publish_active_access_tokens_locked(add=(access_record.token_hash, access_record))
             if save:
                 self._prune(now)
                 snapshot = self._capture_snapshot_locked()
@@ -543,12 +634,9 @@ class OAuthStore:
             return False
         # Defense in depth (including legacy persisted stores): never allow grace
         # replay if any token in the same family was explicitly or replay-revoked.
-        return not any(
-            other.family_id == record.family_id
-            and other.revoked_at is not None
-            and other.reason != "rotated"
-            for other in self._tokens.values()
-        )
+        if len(self._tokens) != self._indexed_token_count:
+            self._rebuild_indexes_locked()
+        return record.family_id not in self._revoked_families
 
     def load_refresh_token(self, client_id: str, token: str) -> RefreshToken | None:
         now = int(time.time())
@@ -617,13 +705,18 @@ class OAuthStore:
             )
             if not was_revoked:
                 new_refresh = token.refresh_token or ""
-                self._tokens[digest] = record.model_copy(
+                old_prune_at = self._token_prune_at(record)
+                updated_record = record.model_copy(
                     update={
                         "revoked_at": now,
                         "reason": "rotated",
                         "replaced_by": self._digest(new_refresh),
                     }
                 )
+                self._tokens[digest] = updated_record
+                new_prune_at = self._token_prune_at(updated_record)
+                if new_prune_at is not None and new_prune_at != old_prune_at:
+                    heapq.heappush(self._token_expiry_heap, (new_prune_at, digest))
             else:
                 # Grace re-exchange keeps original revoked_at and replaced_by so the
                 # window never slides and the primary rotation chain stays intact.
@@ -644,50 +737,54 @@ class OAuthStore:
     def load_access_token(self, token: str) -> AccessToken | None:
         now = int(time.time())
         digest = self._digest(token)
-        with self._lock:
+        # Lock-free hot path: read from the copy-on-write active access token map.
+        record = self._active_access_tokens.get(digest)
+        if record is None:
+            # Lock-free miss lookup to preserve exact secret-free 401 diagnostics
+            # (wrong_token_kind / revoked / expired vs unknown_token).
             record = self._tokens.get(digest)
-            if record is None:
-                logger.warning(
-                    "拒绝 access token (401): reason=unknown_token digest=%s whitespace=%s",
-                    digest[:10],
-                    token != token.strip(),
-                )
-                return None
-            if record.kind != "access":
-                logger.warning(
-                    "拒绝 access token (401): reason=wrong_token_kind kind=%s family=%s client=%s",
-                    record.kind,
-                    family_id_short(record.family_id),
-                    record.client_id[:12],
-                )
-                return None
-            if record.revoked_at is not None:
-                logger.warning(
-                    "拒绝 access token (401): reason=revoked rev_reason=%s age=%ss family=%s client=%s",
-                    record.reason,
-                    now - record.revoked_at,
-                    family_id_short(record.family_id),
-                    record.client_id[:12],
-                )
-                return None
-            if record.expires_at is not None and record.expires_at < now:
-                logger.warning(
-                    "拒绝 access token (401): reason=expired expired_ago=%ss issued_at=%s family=%s client=%s",
-                    now - record.expires_at,
-                    record.issued_at,
-                    family_id_short(record.family_id),
-                    record.client_id[:12],
-                )
-                return None
-            return AccessToken(
-                token=token,
-                client_id=record.client_id,
-                scopes=list(record.scopes),
-                expires_at=record.expires_at,
-                resource=record.resource,
-                subject=record.subject,
-                claims={"iss": self.issuer},
+        if record is None:
+            logger.warning(
+                "拒绝 access token (401): reason=unknown_token digest=%s whitespace=%s",
+                digest[:10],
+                token != token.strip(),
             )
+            return None
+        if record.kind != "access":
+            logger.warning(
+                "拒绝 access token (401): reason=wrong_token_kind kind=%s family=%s client=%s",
+                record.kind,
+                family_id_short(record.family_id),
+                record.client_id[:12],
+            )
+            return None
+        if record.revoked_at is not None:
+            logger.warning(
+                "拒绝 access token (401): reason=revoked rev_reason=%s age=%ss family=%s client=%s",
+                record.reason,
+                now - record.revoked_at,
+                family_id_short(record.family_id),
+                record.client_id[:12],
+            )
+            return None
+        if record.expires_at is not None and record.expires_at < now:
+            logger.warning(
+                "拒绝 access token (401): reason=expired expired_ago=%ss issued_at=%s family=%s client=%s",
+                now - record.expires_at,
+                record.issued_at,
+                family_id_short(record.family_id),
+                record.client_id[:12],
+            )
+            return None
+        return AccessToken(
+            token=token,
+            client_id=record.client_id,
+            scopes=list(record.scopes),
+            expires_at=record.expires_at,
+            resource=record.resource,
+            subject=record.subject,
+            claims={"iss": self.issuer},
+        )
 
     def revoke(self, token_model: AccessToken | RefreshToken) -> None:
         with self._lock:
@@ -700,14 +797,35 @@ class OAuthStore:
 
     def _revoke_family(self, family_id: str, *, reason: str, now: int | None = None) -> None:
         now = int(time.time()) if now is None else now
-        for key, record in list(self._tokens.items()):
-            if record.family_id == family_id and (record.revoked_at is None or record.reason == "rotated"):
-                self._tokens[key] = record.model_copy(
+        if len(self._tokens) != self._indexed_token_count:
+            self._rebuild_indexes_locked()
+        if reason != "rotated":
+            self._revoked_families.add(family_id)
+        member_keys = self._family_tokens.get(family_id)
+        if not member_keys:
+            return
+        removed_access: list[str] = []
+        for key in list(member_keys):
+            record = self._tokens.get(key)
+            if record is None:
+                member_keys.discard(key)
+                continue
+            if record.revoked_at is None or record.reason == "rotated":
+                old_prune_at = self._token_prune_at(record)
+                updated = record.model_copy(
                     update={
                         "revoked_at": record.revoked_at if record.revoked_at is not None else now,
                         "reason": reason,
                     }
                 )
+                self._tokens[key] = updated
+                if updated.kind == "access":
+                    removed_access.append(key)
+                new_prune_at = self._token_prune_at(updated)
+                if new_prune_at is not None and new_prune_at != old_prune_at:
+                    heapq.heappush(self._token_expiry_heap, (new_prune_at, key))
+        if removed_access:
+            self._publish_active_access_tokens_locked(remove=removed_access)
 
     def active_token_count(self) -> int:
         now = int(time.time())
@@ -725,19 +843,49 @@ class OAuthStore:
             return self._prune(now)
 
     def _prune(self, now: float | int) -> int:
+        if len(self._codes) != self._indexed_code_count:
+            self._rebuild_code_heap_locked()
+        if len(self._tokens) != self._indexed_token_count:
+            self._rebuild_indexes_locked()
         removed = 0
-        for key, code in list(self._codes.items()):
-            if code.expires_at + 5 < now:
-                del self._codes[key]
-                removed += 1
-        refresh_retention = self.refresh_ttl + 86400
-        for key, record in list(self._tokens.items()):
-            if record.expires_at is None:
+        while self._code_expiry_heap and self._code_expiry_heap[0][0] < now:
+            prune_at, key = heapq.heappop(self._code_expiry_heap)
+            code = self._codes.get(key)
+            if code is None:
                 continue
-            retention = 5 if record.kind == "access" else refresh_retention
-            if record.expires_at + retention < now:
-                del self._tokens[key]
+            current_prune_at = code.expires_at + 5
+            if current_prune_at < now:
+                del self._codes[key]
+                self._indexed_code_count = max(0, self._indexed_code_count - 1)
                 removed += 1
+            elif current_prune_at != prune_at:
+                heapq.heappush(self._code_expiry_heap, (current_prune_at, key))
+
+        removed_access: list[str] = []
+        while self._token_expiry_heap and self._token_expiry_heap[0][0] < now:
+            prune_at, key = heapq.heappop(self._token_expiry_heap)
+            record = self._tokens.get(key)
+            if record is None:
+                continue
+            token_prune_at = self._token_prune_at(record)
+            if token_prune_at is None:
+                continue
+            if token_prune_at < now:
+                del self._tokens[key]
+                self._indexed_token_count = max(0, self._indexed_token_count - 1)
+                family_members = self._family_tokens.get(record.family_id)
+                if family_members is not None:
+                    family_members.discard(key)
+                    if not family_members:
+                        del self._family_tokens[record.family_id]
+                        self._revoked_families.discard(record.family_id)
+                if record.kind == "access":
+                    removed_access.append(key)
+                removed += 1
+            elif token_prune_at != prune_at:
+                heapq.heappush(self._token_expiry_heap, (token_prune_at, key))
+        if removed_access:
+            self._publish_active_access_tokens_locked(remove=removed_access)
         return removed
 
 
