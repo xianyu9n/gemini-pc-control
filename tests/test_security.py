@@ -4181,3 +4181,51 @@ def test_summarize_action_with_parsed_command_redacts_inline_secrets_without_rep
         assert secret not in summary.summary, (cmd, summary)
         assert "with spaces" not in summary.summary, (cmd, summary)
         assert extra_calls == 0, (cmd, extra_calls)
+
+
+def test_find_files0_from_blocked_from_readonly_and_tmp_delete(
+    tmp_path: Path,
+    settings: Settings,
+    store: StateStore,
+) -> None:
+    from src.security.command_classifier import classify_command
+
+    ws = Path(settings.default_workspaces[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / ".ai" / "tmp" / "scratch").mkdir(parents=True, exist_ok=True)
+
+    outside_dir = tmp_path / "outside_find_files0"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    (outside_dir / "canary_outside_workspace.txt").write_text("CANARY\n", encoding="utf-8")
+
+    paths_file = ws / "paths.txt"
+    paths_file.write_bytes(f"{outside_dir}\0".encode("utf-8"))
+
+    sandbox = Sandbox(settings, store)
+
+    for cmd in (
+        "find -files0-from paths.txt",
+        "find -files0-from=paths.txt",
+        "find -FILES0-FROM paths.txt",
+        "find -FILES0-FROM=paths.txt",
+        r"printf '\057tmp' | find -files0-from -",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk != "read_only", (cmd, risk)
+        assert risk == "high_risk", (cmd, risk)
+
+    for cmd in (
+        "find .ai/tmp/scratch -files0-from paths.txt -delete",
+        "find .ai/tmp/scratch -files0-from=paths.txt -delete",
+        "find .ai/tmp/scratch -FILES0-FROM=paths.txt -delete",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "critical", (cmd, risk)
+
+    # Ordinary workspace find commands remain L0 read_only
+    for cmd in (
+        "find . -maxdepth 2",
+        "find . -name '*.py'",
+    ):
+        risk, _ = classify_command(cmd, "git_bash", sandbox, cwd=ws)
+        assert risk == "read_only", (cmd, risk)

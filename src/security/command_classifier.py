@@ -58,6 +58,7 @@ _SENSITIVE_PATH_TOKENS = (
 _FIND_FORBIDDEN_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
     "-fls", "-fprint", "-fprint0", "-fprintf", "-follow",
+    "-files0-from",
 })
 _FIND_CRITICAL_FLAGS = frozenset({
     "-exec", "-execdir", "-ok", "-okdir", "-delete",
@@ -705,7 +706,11 @@ def _is_segment_readonly(tokens: list[str], shell: str, sandbox: Sandbox, *, cwd
         except (SecurityError, OSError, ValueError):
             return False
     if cmd == "find":
-        if any(a in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or a.lower() in _FIND_FORBIDDEN_FLAGS for a in args):
+        if any(
+            a in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS
+            or a.lower().split("=", 1)[0] in _FIND_FORBIDDEN_FLAGS
+            for a in args
+        ):
             return False
         return True
     if cmd == "rg":
@@ -1149,7 +1154,8 @@ def _is_safe_find_tmp_delete(rest: list[str], sandbox: Sandbox, *, cwd: Path | N
     has_delete = False
     for tok in rest:
         low = tok.lower()
-        if tok in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or low == "-follow":
+        flag_name = low.split("=", 1)[0]
+        if tok in _FIND_FORBIDDEN_CASE_SENSITIVE_FLAGS or flag_name in {"-follow", "-files0-from"}:
             return False
         if low == "-delete":
             has_delete = True
