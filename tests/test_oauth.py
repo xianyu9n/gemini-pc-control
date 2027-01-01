@@ -21,7 +21,12 @@ from mcp.server.auth.provider import RefreshToken
 from src.config import Settings, StateStore
 from src.main_server import DualPortServer
 from src.mcp_server.server import build_service
-from src.oauth.store import ACCESS_TOKEN_TTL, AttemptLimiter, LocalOwnerProvider, OAuthStore
+from src.oauth.store import (
+    ACCESS_TOKEN_TTL,
+    AttemptLimiter,
+    LocalOwnerProvider,
+    OAuthStore,
+)
 
 REDIRECT_URI = "https://gemini.google.com/callback"
 STATE = "state-xyz"
@@ -742,6 +747,7 @@ def test_store_grace_replay_rejects_legacy_partially_revoked_family(tmp_path) ->
 
     reloaded = OAuthStore(store_path, "f" * 64, "http://127.0.0.1:18765", replay_grace_seconds=3600)
     assert reloaded._tokens[r1_digest].reason == "rotated"
+    assert reloaded._tokens[r1_digest].family_id in reloaded._revoked_families
     assert not reloaded._is_grace_replay(reloaded._tokens[r1_digest], int(time.time()))
 
     with pytest.raises(TokenError) as exc_info:
@@ -899,11 +905,11 @@ def test_store_load_access_token_logs_secret_free_reasons(tmp_path, caplog: pyte
     assert all(bogus not in m and tokens.access_token not in m and tokens.refresh_token not in m for m in messages)
 
 
-def test_store_prune_kind_specific_retention(tmp_path) -> None:
-    """Expired access tokens are pruned after 5s grace while refresh tokens are kept for refresh_ttl + 86400s."""
+def test_store_prune_kind_specific_retention(tmp_path, settings: Settings) -> None:
+    """Access and refresh token history have separate retention deadlines."""
     from src.oauth.models import TokenRecord
 
-    store = OAuthStore(tmp_path / "oauth_store.json", "f" * 64, "http://127.0.0.1:18765")
+    store = OAuthStore(tmp_path / "oauth_store.json", settings.signing_secret, settings.public_base_url)
     now = 1_800_000_000
     refresh_retention = store.refresh_ttl + 86400
 
@@ -947,6 +953,8 @@ def test_store_prune_kind_specific_retention(tmp_path) -> None:
         reason="rotated",
     )
 
+    with store._lock:
+        store._rebuild_indexes_locked()
     removed = store.sweep(now=now)
     assert removed == 2
     assert "acc_expired_old" not in store._tokens
@@ -954,6 +962,169 @@ def test_store_prune_kind_specific_retention(tmp_path) -> None:
     assert "acc_expired_grace" in store._tokens
     assert "acc_active" in store._tokens
     assert "ref_rotated_recent" in store._tokens
+    # Pruned family is also cleaned from secondary indexes.
+    assert "fam2" not in store._family_tokens
+    assert "fam2" not in store._revoked_families
+
+
+@pytest.mark.parametrize("ttl_days", [3, 30])
+def test_rotated_history_survives_reload_until_original_deadline(tmp_path, settings: Settings, ttl_days: int) -> None:
+    from src.oauth.models import TokenRecord
+
+    day = 86400
+    start = 1_800_000_000
+    ttl = ttl_days * day
+    path = tmp_path / "oauth_store.json"
+    first = TokenRecord(
+        token_hash="previous", kind="refresh", client_id="cid", family_id="family",
+        issued_at=start, expires_at=start + ttl, revoked_at=start + 2 * day, reason="rotated",
+    )
+    current = TokenRecord(
+        token_hash="current", kind="refresh", client_id="cid", family_id="family",
+        issued_at=start + 2 * day, expires_at=start + 2 * day + ttl,
+    )
+    path.write_text(json.dumps({"tokens": {t.token_hash: t.model_dump() for t in (first, current)}}), encoding="utf-8")
+    store = OAuthStore(path, settings.signing_secret, settings.public_base_url, refresh_ttl=ttl)
+
+    # The previous record still identifies the family while its successor is active.
+    assert store.sweep(now=start + ttl + day + 1) == 0
+    assert store._family_tokens["family"] == {"previous", "current"}
+    deadline = start + 2 * ttl + day
+    assert store.sweep(now=deadline) == 0
+    assert store.sweep(now=deadline + 1) == 1
+    assert store._family_tokens["family"] == {"current"}
+    assert store.sweep(now=deadline + 2 * day + 1) == 1
+    assert not store._family_tokens and not store._revoked_families
+
+
+async def test_load_access_token_is_lock_free_on_event_loop(settings: Settings, tmp_path) -> None:
+    """LocalOwnerProvider.load_access_token must not block on store._lock held by a worker thread."""
+    import threading
+
+    store = OAuthStore(tmp_path / "oauth_store.json", settings.signing_secret, settings.public_base_url)
+    provider = LocalOwnerProvider(settings, store)
+    code = store.issue_authorization_code(
+        "lockfree-cid", ["mcp"], "chal", REDIRECT_URI, True, settings.resource_url
+    )
+    loaded = store.load_authorization_code("lockfree-cid", code)
+    assert loaded is not None
+    tokens = store.exchange_authorization_code(loaded)
+
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_store_lock() -> None:
+        with store._lock:
+            lock_acquired.set()
+            release_lock.wait(timeout=2.0)
+
+    holder = threading.Thread(target=hold_store_lock, daemon=True)
+    holder.start()
+    assert lock_acquired.wait(timeout=1.0)
+    try:
+        t0 = time.perf_counter()
+        verified = await provider.load_access_token(tokens.access_token)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert verified is not None
+        assert verified.client_id == "lockfree-cid"
+        assert elapsed_ms < 5.0, f"load_access_token blocked on store._lock ({elapsed_ms:.2f} ms)"
+    finally:
+        release_lock.set()
+        holder.join(timeout=2.0)
+
+
+async def test_oauth_store_scaling_10k_tokens_regression(settings: Settings, tmp_path) -> None:
+    """At 10,000 rotated refresh tokens, _is_grace_replay, _revoke_family, _prune, and concurrent load_access_token stay sub-ms."""
+    import asyncio
+
+    from mcp.shared.auth import OAuthClientInformationFull
+    from pydantic import AnyUrl
+
+    from src.oauth.models import TokenRecord
+
+    store = OAuthStore(tmp_path / "oauth_store.json", settings.signing_secret, settings.public_base_url)
+    provider = LocalOwnerProvider(settings, store)
+    now = int(time.time())
+
+    # Seed 10,000 rotated refresh tokens across 2,500 families.
+    with store._lock:
+        for i in range(10_000):
+            key = f"rot_{i:05d}"
+            rec = TokenRecord(
+                token_hash=key,
+                kind="refresh",
+                client_id="scale-cid",
+                scopes=["mcp"],
+                expires_at=now + store.refresh_ttl,
+                resource=settings.resource_url,
+                subject="owner",
+                family_id=f"fam_{i // 4:04d}",
+                issued_at=now - 3600,
+                revoked_at=now - 60,
+                reason="rotated",
+            )
+            store._tokens[key] = rec
+            store._index_new_token_locked(key, rec)
+
+    # Issue a live session for concurrent load_access_token & refresh exchange testing.
+    code = store.issue_authorization_code(
+        "scale-cid", ["mcp"], "chal", REDIRECT_URI, True, settings.resource_url
+    )
+    loaded_code = store.load_authorization_code("scale-cid", code)
+    assert loaded_code is not None
+    live_tokens = store.exchange_authorization_code(loaded_code)
+    assert live_tokens.refresh_token is not None
+
+    # 1. Steady-state _prune (0 due records) at 10,000 tokens must be sub-millisecond.
+    with store._lock:
+        t0 = time.perf_counter()
+        for _ in range(50):
+            removed = store._prune(now)
+            assert removed == 0
+        prune_avg_ms = ((time.perf_counter() - t0) * 1000.0) / 50
+    assert prune_avg_ms < 0.5, f"steady-state _prune regressed to {prune_avg_ms:.3f} ms at 10k tokens"
+
+    # 2. _is_grace_replay at 10,000 tokens must be O(1) and sub-millisecond.
+    sample_rotated = store._tokens["rot_00000"]
+    with store._lock:
+        t0 = time.perf_counter()
+        for _ in range(100):
+            assert store._is_grace_replay(sample_rotated, now) is True
+        grace_avg_ms = ((time.perf_counter() - t0) * 1000.0) / 100
+    assert grace_avg_ms < 0.2, f"_is_grace_replay regressed to {grace_avg_ms:.3f} ms at 10k tokens"
+
+    # 3. _revoke_family at 10,000 tokens must iterate only the target family (4 tokens) in < 1 ms.
+    with store._lock:
+        t0 = time.perf_counter()
+        store._revoke_family("fam_0000", reason="revoked", now=now)
+        revoke_ms = (time.perf_counter() - t0) * 1000.0
+        assert store._is_grace_replay(store._tokens["rot_00000"], now) is False
+        assert store._tokens["rot_00003"].reason == "revoked"
+        assert store._tokens["rot_00004"].reason == "rotated"
+    assert revoke_ms < 1.0, f"_revoke_family regressed to {revoke_ms:.3f} ms at 10k tokens"
+
+    # 4. Concurrent event-loop load_access_token during background refresh exchange stays < 1 ms max.
+    client_obj = OAuthClientInformationFull(client_id="scale-cid", redirect_uris=[AnyUrl(REDIRECT_URI)])
+    refresh_model = await provider.load_refresh_token(client_obj, live_tokens.refresh_token)
+    assert refresh_model is not None
+
+    # Warm up once before measuring.
+    assert await provider.load_access_token(live_tokens.access_token) is not None
+
+    exchange_task = asyncio.create_task(provider.exchange_refresh_token(client_obj, refresh_model, ["mcp"]))
+    read_latencies_ms: list[float] = []
+    while not exchange_task.done():
+        t0 = time.perf_counter()
+        verified = await provider.load_access_token(live_tokens.access_token)
+        read_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+        assert verified is not None
+        await asyncio.sleep(0)
+    rotated = await exchange_task
+    assert rotated.access_token != live_tokens.access_token
+    assert read_latencies_ms, "expected load_access_token calls while refresh exchange ran"
+    assert max(read_latencies_ms) < 1.0, (
+        f"concurrent load_access_token max latency regressed to {max(read_latencies_ms):.3f} ms"
+    )
 
 
 def test_store_snapshot_monotonic_ordering_and_compact_json(tmp_path) -> None:
