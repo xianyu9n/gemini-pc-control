@@ -97,7 +97,8 @@ ws.emit("alpha_head", snippet)
 async def test_list_dir_include_metadata_forwarding(mcp: McpEnv) -> None:  # noqa: F811
     pkg = mcp.workspace / "pkg"
     (pkg / "sub").mkdir(parents=True)
-    (pkg / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+    alpha = pkg / "alpha.py"
+    alpha.write_text("x = 1\n", encoding="utf-8", newline="\n")
 
     script = """
 compact = ws.list_dir("pkg", max_depth=2)
@@ -128,7 +129,7 @@ ws.emit("help", help_info)
     assert emitted["detailed_has_dirs"] is False
     by_path = {entry["path"]: entry for entry in emitted["detailed_entries"]}
     assert by_path["alpha.py"]["type"] == "file"
-    assert by_path["alpha.py"]["size"] == 6
+    assert by_path["alpha.py"]["size"] == alpha.stat().st_size == 6
     assert "modified" in by_path["alpha.py"]
     assert by_path["sub"]["type"] == "dir"
     assert "size" not in by_path["sub"]
