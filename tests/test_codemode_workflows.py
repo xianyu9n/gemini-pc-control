@@ -1520,6 +1520,7 @@ async def test_aggregate_dry_run_diffs_budget_across_apply_patch_and_write_text(
         (mcp.workspace / f"f{i}.txt").write_text(
             "".join(f"f{i}_line_{j:02d} = {'x' * 40}\n" for j in range(15)),
             encoding="utf-8",
+            newline="\n",
         )
 
     bridge = WorkspaceBridge(
@@ -1604,7 +1605,7 @@ async def test_apply_patch_near_quota_2mib_succeeds_through_isolated_runner(mcp:
     old_text = "".join(f"line_{i:05d} = {'A' * 65}\n" for i in range(26_000))
     new_text = "".join(f"line_{i:05d} = {'B' * 65}\n" for i in range(26_000))
     target = mcp.workspace / "near_quota_26k.txt"
-    target.write_text(old_text, encoding="utf-8")
+    target.write_text(old_text, encoding="utf-8", newline="\n")
 
     script = (
         "text = ws.read_text('near_quota_26k.txt')\n"
