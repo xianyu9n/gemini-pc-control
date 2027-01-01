@@ -646,14 +646,19 @@ class WorkspaceBridge:
             return self._help(params.get("topic", ""))
         if method == "ws.load_state":
             self._consume_read_quota(method)
-            return self.scratch.load(params.get("key"))
+            return await asyncio.to_thread(self.scratch.load, params.get("key"))
         if method in ("ws.run_check", "ws.save_state"):
             self._assert_write_mode(method, "")
             if self.dry_run:
                 raise self._deny(method, None, "not available in dry_run")
             self._consume_read_quota(method)
             if method == "ws.save_state":
-                return self.scratch.save(params.get("key"), params.get("obj"), params.get("ttl_sec", DEFAULT_TTL))
+                return await asyncio.to_thread(
+                    self.scratch.save,
+                    params.get("key"),
+                    params.get("obj"),
+                    params.get("ttl_sec", DEFAULT_TTL),
+                )
             if len(self.checks) >= 4:
                 raise self._deny(method, None, "at most four checks per run")
             try:

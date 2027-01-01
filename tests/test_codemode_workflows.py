@@ -248,6 +248,215 @@ async def test_scratch_quotas_and_scope(mcp: McpEnv, monkeypatch) -> None:
         session.save("b", [3], 60)
 
 
+class _ScratchSvc:
+    pass
+
+
+async def test_scratch_quota_boundaries_with_overwrites_and_rollback(monkeypatch) -> None:
+    svc = _ScratchSvc()
+    monkeypatch.setattr(scratch, "MAX_KEYS", 3)
+    seed = ScratchSession(svc, "ws", "owner1", "one")
+    seed.save("k1", "v1", 60)
+    seed.save("k2", "v2", 60)
+    seed.save("k3", "v3", 60)
+    seed.commit()
+    store = seed._store
+
+    # Overwriting existing keys at MAX_KEYS succeeds even though conservative bound (3 + 2) > 3.
+    session = ScratchSession(svc, "ws", "owner1", "one")
+    session.save("k1", "updated1", 60)
+    session.save("k2", "updated2", 60)
+    pending_before = dict(session._pending)
+    pending_bytes_before = session._pending_bytes
+    with pytest.raises(ValueError, match="scratch store quota exceeded"):
+        session.save("k4", "new", 60)
+    assert session._pending == pending_before
+    assert session._pending_bytes == pending_bytes_before
+    session.commit()
+    assert len(store._items) == 3
+    assert store._total_bytes == sum(len(v.raw) for v in store._items.values())
+    assert ScratchSession(svc, "ws", "owner1", "one").load("k1") == "updated1"
+
+    # Exact MAX_STORE_BYTES enforcement when pending keys shrink/overwrite existing store keys.
+    svc2 = _ScratchSvc()
+    monkeypatch.setattr(scratch, "MAX_KEYS", 10)
+    monkeypatch.setattr(scratch, "MAX_STORE_BYTES", 20)
+    seed2 = ScratchSession(svc2, "ws", "owner1", "one")
+    seed2.save("a", "12345678", 60)  # 10 bytes
+    seed2.save("b", "12345678", 60)  # 10 bytes
+    seed2.commit()
+    store2 = seed2._store
+    assert store2._total_bytes == 20
+
+    session2 = ScratchSession(svc2, "ws", "owner1", "one")
+    session2.save("a", "1234", 60)  # shrinks a from 10 to 6 -> merged 16 bytes
+    session2.save("c", "12", 60)  # adds 4 bytes -> merged 20 bytes
+    pending2_before = dict(session2._pending)
+    pending2_bytes_before = session2._pending_bytes
+    with pytest.raises(ValueError, match="scratch store quota exceeded"):
+        session2.save("c", "123", 60)  # would make merged 21 bytes
+    assert session2._pending == pending2_before
+    assert session2._pending_bytes == pending2_bytes_before
+    session2.commit()
+    assert store2._total_bytes == 20
+    assert store2._total_bytes == sum(len(v.raw) for v in store2._items.values())
+
+
+@pytest.mark.parametrize("prune_on_save", [False, True])
+async def test_scratch_expired_overwrite_stays_hidden_in_same_session(monkeypatch, prune_on_save) -> None:
+    now = 10.0
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(monotonic=lambda: now))
+    svc = _ScratchSvc()
+    seed = ScratchSession(svc, "ws", "client", "subject")
+    seed.save("name", "old", 600)
+    seed.commit()
+    session = ScratchSession(svc, "ws", "client", "subject")
+    session.save("name", "new", 1)
+    assert session.load("name") == "new"
+    now += 1
+    if prune_on_save:
+        session.save("other", "value", 10)
+    assert [session.load("name") for _ in range(3)] == [None, None, None]
+    assert session._pending_bytes == (7 if prune_on_save else 0)
+    assert seed.load("name") == "old"
+    session.save("name", "fresh", 10)
+    assert session.load("name") == "fresh"
+    session.commit()
+    assert seed.load("name") == "fresh"
+
+
+async def test_scratch_concurrent_commits_recheck_shared_quota(monkeypatch) -> None:
+    monkeypatch.setattr(scratch, "MAX_KEYS", 1)
+    svc = _ScratchSvc()
+    first = ScratchSession(svc, "ws", "client", "subject")
+    second = ScratchSession(svc, "ws", "client", "subject")
+    first.save("one", 1, 60)
+    second.save("two", 2, 60)
+    first.commit()
+    with pytest.raises(ValueError, match="quota exceeded"):
+        second.commit()
+    assert first.load("two") is None
+    assert second.load("two") == 2
+    assert first._store._total_bytes == 1
+
+
+async def test_scratch_expired_store_and_pending_free_quota(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(scratch, "MAX_KEYS", 2)
+    monkeypatch.setattr(scratch, "MAX_STORE_BYTES", 20)
+
+    svc = _ScratchSvc()
+    seed = ScratchSession(svc, "ws", "owner1", "one")
+    seed.save("s1", "12345678", 5)  # 10 bytes, expires at 105.0
+    seed.save("s2", "12345678", 50)  # 10 bytes, expires at 150.0
+    seed.commit()
+
+    session = ScratchSession(svc, "ws", "owner1", "one")
+    with pytest.raises(ValueError, match="scratch store quota exceeded"):
+        session.save("p1", "12", 5)
+
+    # Expire s1 in ScratchStore; quota is freed before error is raised.
+    now[0] = 105.0
+    session.save("p1", "12345678", 5)  # 10 bytes, expires at 110.0
+    with pytest.raises(ValueError, match="scratch store quota exceeded"):
+        session.save("p2", "12", 10)
+
+    # Expire p1 in ScratchSession._pending; quota is freed before error is raised.
+    now[0] = 110.0
+    session.save("p2", "12345678", 10)  # 10 bytes, expires at 120.0
+    session.commit()
+
+    reader = ScratchSession(svc, "ws", "owner1", "one")
+    assert reader.load("s1") is None
+    assert reader.load("p1") is None
+    assert reader.load("s2") == "12345678"
+    assert reader.load("p2") == "12345678"
+    assert reader._store._total_bytes == 20
+
+
+async def test_scratch_repeated_overwrites_compact_heap_and_keep_total_bytes_exact(monkeypatch) -> None:
+    now = [100.0]
+    monkeypatch.setattr(scratch, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    svc = _ScratchSvc()
+    session = ScratchSession(svc, "ws", "owner1", "one")
+    store = session._store
+
+    for i in range(150):
+        now[0] += 0.01
+        session.save("hot", "x" * ((i % 25) + 1), 60)
+        session.commit()
+
+    assert len(store._items) == 1
+    assert len(store._expiry_heap) <= 2 * len(store._items) + 64
+    assert store._total_bytes == sum(len(v.raw) for v in store._items.values())
+
+    for i in range(150):
+        now[0] += 0.01
+        session.save("staged", "y" * ((i % 25) + 1), 60)
+
+    assert len(session._pending) == 1
+    assert len(session._pending_heap) <= 2 * len(session._pending) + 64
+    assert session._pending_bytes == sum(len(v.raw) for v in session._pending.values())
+
+    now[0] += 120.0
+    assert ScratchSession(svc, "ws", "owner1", "one").load("hot") is None
+    assert store._total_bytes == 0
+
+
+async def test_scratch_dispatch_offloads_to_thread_without_stalling_event_loop(mcp: McpEnv) -> None:
+    import threading
+
+    bridge = WorkspaceBridge(
+        mcp.deps,
+        mcp.workspace,
+        access_mode="read_write",
+        client_id="pytest-client",
+        subject="owner",
+    )
+    loop_tid = threading.get_ident()
+    save_tids: list[int] = []
+    load_tids: list[int] = []
+    orig_save = bridge.scratch.save
+    orig_load = bridge.scratch.load
+
+    def tracked_save(*args: Any, **kwargs: Any) -> dict[str, int]:
+        save_tids.append(threading.get_ident())
+        return orig_save(*args, **kwargs)
+
+    def tracked_load(*args: Any, **kwargs: Any) -> Any:
+        load_tids.append(threading.get_ident())
+        return orig_load(*args, **kwargs)
+
+    bridge.scratch.save = tracked_save  # type: ignore[method-assign]
+    bridge.scratch.load = tracked_load  # type: ignore[method-assign]
+
+    payload = {"blob": "x" * 256_000}
+    ticks = 0
+    stop = False
+
+    async def probe() -> None:
+        nonlocal ticks
+        while not stop:
+            await asyncio.sleep(0.002)
+            ticks += 1
+
+    probe_task = asyncio.create_task(probe())
+    await asyncio.sleep(0.004)
+    ticks = 0
+    for _ in range(10):
+        meta = await bridge.dispatch("ws.save_state", {"key": "big", "obj": payload, "ttl_sec": 60})
+        assert meta["bytes"] > 256_000
+        loaded = await bridge.dispatch("ws.load_state", {"key": "big"})
+        assert loaded == payload
+    stop = True
+    await probe_task
+
+    assert save_tids and all(tid != loop_tid for tid in save_tids)
+    assert load_tids and all(tid != loop_tid for tid in load_tids)
+    assert ticks >= 5
+
+
 async def test_checks_require_exact_lease_and_safe_targets(mcp: McpEnv) -> None:
     caps = ("workspace_script", "dev_commands")
     both = _lease(mcp, caps=caps)
