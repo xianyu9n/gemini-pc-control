@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import itertools
 import json
 import logging
 import math
@@ -579,38 +580,72 @@ def _empty_bucket() -> dict[str, int]:
     }
 
 
-def _accumulate_tool_entry(buckets: dict[str, dict[str, int]], entry: Mapping[str, Any]) -> None:
-    if entry.get("event") != "tool_call":
+def _copy_audit_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Isolate the fields used for ring accounting from readers and callbacks."""
+    result = entry.copy()
+    for field in ("detail", "arguments"):
+        if isinstance(entry.get(field), dict):
+            result[field] = entry[field].copy()
+    return result
+
+
+def _adjust_tool_totals(
+    buckets: dict[str, dict[str, int]], call: Mapping[str, Any], delta: int,
+) -> None:
+    tool = call["tool"]
+    if tool not in buckets:
+        buckets[tool] = _empty_bucket()
+    bucket = buckets[tool]
+    bucket["calls"] += delta
+    if bucket["calls"] == 0:
+        del buckets[tool]
         return
+    bucket["error_calls" if call["ok"] is False else "ok_calls"] += delta
+    estimated = bool(call.get("io_estimated"))
+    if estimated:
+        bucket["estimated_calls"] += delta
+    prefix = "estimated_" if estimated else ""
+    for field in ("request_bytes", "response_bytes"):
+        bucket[prefix + field] += delta * call[field]
+    for field in ("est_request_tokens", "est_response_tokens", "est_total_tokens"):
+        bucket[field] += delta * call[field]
+
+
+def _accumulate_tool_entry(
+    buckets: dict[str, dict[str, int]], entry: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    call = _format_recent_tool_call(entry)
+    if call is not None:
+        _adjust_tool_totals(buckets, call, 1)
+    return call
+
+
+def _format_recent_tool_call(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    if entry.get("event") != "tool_call":
+        return None
     tool = entry.get("tool")
     if not isinstance(tool, str) or not tool:
-        return
-    bucket = buckets.get(tool)
-    if bucket is None:
-        bucket = _empty_bucket()
-        buckets[tool] = bucket
-    bucket["calls"] += 1
-    if entry.get("ok") is False:
-        bucket["error_calls"] += 1
-    else:
-        bucket["ok_calls"] += 1
-    detail = entry.get("detail")
-    if isinstance(detail, Mapping):
-        req_b = _nonneg_int(detail.get("request_bytes"))
-        res_b = _nonneg_int(detail.get("response_bytes"))
-        req_t = _nonneg_int(detail.get("est_request_tokens"))
-        res_t = _nonneg_int(detail.get("est_response_tokens"))
-        tot_t = _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t)
-        if detail.get("io_estimated"):
-            bucket["estimated_calls"] += 1
-            bucket["estimated_request_bytes"] += req_b
-            bucket["estimated_response_bytes"] += res_b
-        else:
-            bucket["request_bytes"] += req_b
-            bucket["response_bytes"] += res_b
-        bucket["est_request_tokens"] += req_t
-        bucket["est_response_tokens"] += res_t
-        bucket["est_total_tokens"] += tot_t
+        return None
+    raw_detail = entry.get("detail")
+    detail: Mapping[str, Any] = raw_detail if isinstance(raw_detail, Mapping) else {}
+    req_b = _nonneg_int(detail.get("request_bytes"))
+    res_b = _nonneg_int(detail.get("response_bytes"))
+    req_t = _nonneg_int(detail.get("est_request_tokens"))
+    res_t = _nonneg_int(detail.get("est_response_tokens"))
+    tot_t = _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t)
+    return {
+        "ts": entry.get("ts"),
+        "tool": tool,
+        "category": "codemode" if tool in CODEMODE_TOOLS else "regular",
+        "ok": entry.get("ok"),
+        "duration_ms": entry.get("duration_ms"),
+        **({"io_estimated": True} if detail.get("io_estimated") else {}),
+        "request_bytes": req_b,
+        "response_bytes": res_b,
+        "est_request_tokens": req_t,
+        "est_response_tokens": res_t,
+        "est_total_tokens": tot_t,
+    }
 
 
 def _summarize_buckets(buckets: Mapping[str, Mapping[str, int]]) -> dict[str, Any]:
@@ -744,6 +779,8 @@ class AuditLog:
         self._ring: deque[dict[str, Any]] = deque(maxlen=self._max_tail)
         self._session_started_at = _now_iso()
         self._session_tools: dict[str, dict[str, int]] = {}
+        self._ring_tools: dict[str, dict[str, int]] = {}
+        self._recent_tool_calls: deque[dict[str, Any]] = deque(maxlen=self._max_tail)
         self._token_stats_cache: dict[tuple[int, int], dict[str, Any]] = {}
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.touch(exist_ok=True)
@@ -786,6 +823,9 @@ class AuditLog:
                 continue
             if isinstance(entry, dict):
                 self._ring.append(entry)
+                formatted = _accumulate_tool_entry(self._ring_tools, entry)
+                if formatted is not None:
+                    self._recent_tool_calls.append(formatted)
 
     @property
     def path(self) -> Path:
@@ -1051,7 +1091,14 @@ class AuditLog:
         with self._lock:
             evicted = self._ring[0] if len(self._ring) == self._ring.maxlen else None
             self._ring.append(entry)
-            _accumulate_tool_entry(self._session_tools, entry)
+            if evicted is not None and evicted.get("event") == "tool_call":
+                tool = evicted.get("tool")
+                if isinstance(tool, str) and tool:
+                    _adjust_tool_totals(self._ring_tools, self._recent_tool_calls.popleft(), -1)
+            formatted_recent = _accumulate_tool_entry(self._ring_tools, entry)
+            if formatted_recent is not None:
+                _adjust_tool_totals(self._session_tools, formatted_recent, 1)
+                self._recent_tool_calls.append(formatted_recent)
             if event == "tool_call" or (evicted is not None and evicted.get("event") == "tool_call"):
                 self._tool_call_version += 1
                 self._token_stats_cache.clear()
@@ -1069,10 +1116,10 @@ class AuditLog:
             self._enqueue_with_backpressure(encoded)
         for listener in listeners:
             try:
-                listener(entry)
+                listener(_copy_audit_entry(entry))
             except Exception:  # pragma: no cover - UI listener failure
                 logger.exception("审计日志监听器执行失败")
-        return entry
+        return _copy_audit_entry(entry)
 
     def tool_call(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return self.record("tool_call", *args, **kwargs)
@@ -1086,7 +1133,7 @@ class AuditLog:
         with self._lock:
             if not self._ring:
                 return []
-            return list(self._ring)[-limit:]
+            return [_copy_audit_entry(entry) for entry in itertools.islice(self._ring, max(0, len(self._ring) - limit), None)]
 
     def token_stats(self, recent_limit: int = 40) -> dict[str, Any]:
         """Aggregate estimated tool I/O token metrics for the current session and recent ring."""
@@ -1097,50 +1144,17 @@ class AuditLog:
             if cached is not None:
                 return _clone_token_stats(cached)
             session_snapshot = {tool: dict(stats) for tool, stats in self._session_tools.items()}
-            ring_entries = list(self._ring)
+            ring_snapshot = {tool: dict(stats) for tool, stats in self._ring_tools.items()}
+            recent_calls = list(itertools.islice(reversed(self._recent_tool_calls), clamped_limit))
 
-        ring_buckets: dict[str, dict[str, int]] = {}
-        recent_entries: deque[dict[str, Any]] = deque(maxlen=clamped_limit)
-        for entry in ring_entries:
-            if entry.get("event") != "tool_call":
-                continue
-            _accumulate_tool_entry(ring_buckets, entry)
-            tool = entry.get("tool")
-            if isinstance(tool, str) and tool:
-                recent_entries.append(entry)
-
-        recent_calls: list[dict[str, Any]] = []
-        for entry in recent_entries:
-            tool = entry["tool"]
-            raw_detail = entry.get("detail")
-            detail: Mapping[str, Any] = raw_detail if isinstance(raw_detail, Mapping) else {}
-            req_b = _nonneg_int(detail.get("request_bytes"))
-            res_b = _nonneg_int(detail.get("response_bytes"))
-            req_t = _nonneg_int(detail.get("est_request_tokens"))
-            res_t = _nonneg_int(detail.get("est_response_tokens"))
-            tot_t = _nonneg_int(detail.get("est_total_tokens")) or (req_t + res_t)
-            recent_calls.append(
-                {
-                    "ts": entry.get("ts"),
-                    "tool": tool,
-                    "category": "codemode" if tool in CODEMODE_TOOLS else "regular",
-                    "ok": entry.get("ok"),
-                    "duration_ms": entry.get("duration_ms"),
-                    **({"io_estimated": True} if detail.get("io_estimated") else {}),
-                    "request_bytes": req_b,
-                    "response_bytes": res_b,
-                    "est_request_tokens": req_t,
-                    "est_response_tokens": res_t,
-                    "est_total_tokens": tot_t,
-                }
-            )
+        recent_calls.reverse()
 
         payload: dict[str, Any] = {
             "estimator": ESTIMATOR_VERSION,
             "session_started_at": self._session_started_at,
             "ring_capacity": self._max_tail,
             "session": _summarize_buckets(session_snapshot),
-            "ring": _summarize_buckets(ring_buckets),
+            "ring": _summarize_buckets(ring_snapshot),
             "recent": recent_calls,
         }
         with self._lock:
