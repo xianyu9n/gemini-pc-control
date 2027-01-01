@@ -40,7 +40,7 @@ def _tree(ws: Path, deps: ToolDeps, cfg: Workload) -> dict[str, Any]:
     for _ in range(cfg.samples):
         listing, duration = measured(lambda: tools_fs.list_directory(deps, str(root), 8, 1000))
         listings.append(duration)
-        listed += sum(e["type"] == "file" for e in listing["entries"])
+        listed += sum(not name.endswith("/") for names in listing["dirs"].values() for name in names)
         search, duration = measured(lambda: tools_fs.search_files(deps, "never_report_ignored", str(root)))
         if search["count"] != 0 or not search["scanned_files"]:
             raise RuntimeError("synthetic tree traversal missed the expected workload")

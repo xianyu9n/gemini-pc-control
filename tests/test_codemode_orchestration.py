@@ -94,6 +94,47 @@ ws.emit("alpha_head", snippet)
     assert audits[0]["detail"]["ops_count"]["read"] == 4
 
 
+async def test_list_dir_include_metadata_forwarding(mcp: McpEnv) -> None:  # noqa: F811
+    pkg = mcp.workspace / "pkg"
+    (pkg / "sub").mkdir(parents=True)
+    (pkg / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+
+    script = """
+compact = ws.list_dir("pkg", max_depth=2)
+detailed = ws.list_dir("pkg", max_depth=2, include_metadata=True)
+help_info = ws.help("list_dir")
+ws.emit("compact_dirs", compact.get("dirs"))
+ws.emit("compact_has_entries", "entries" in compact)
+ws.emit("detailed_entries", detailed.get("entries"))
+ws.emit("detailed_has_dirs", "dirs" in detailed)
+ws.emit("help", help_info)
+"""
+    res = await call_tool(
+        mcp,
+        "run_workspace_script",
+        {
+            "workspace_root": str(mcp.workspace),
+            "access_mode": "read_only",
+            "intent_summary": "验证 ws.list_dir 分组输出与 include_metadata 透传",
+            "script": script,
+        },
+    )
+    assert res["isError"] is False, text_of(res)
+    payload = json.loads(text_of(res))
+    assert payload["ok"] is True
+    emitted = payload["emitted"]
+    assert emitted["compact_has_entries"] is False
+    assert emitted["compact_dirs"] == {"": ["alpha.py", "sub/"]}
+    assert emitted["detailed_has_dirs"] is False
+    by_path = {entry["path"]: entry for entry in emitted["detailed_entries"]}
+    assert by_path["alpha.py"]["type"] == "file"
+    assert by_path["alpha.py"]["size"] == 6
+    assert "modified" in by_path["alpha.py"]
+    assert by_path["sub"]["type"] == "dir"
+    assert "size" not in by_path["sub"]
+    assert "include_metadata=False" in emitted["help"]["list_dir"]
+
+
 def test_op_glob_output_parity_root_and_nested_zero_relpath(
     mcp: McpEnv, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:

@@ -1179,7 +1179,11 @@ def test_traversals_block_symlinks_and_reparse_points_to_secrets_and_outside(
     deps = service.deps
     bridge = WorkspaceBridge(deps, ws, access_mode="read_only")
 
-    listed = {e["path"] for e in tools_fs.list_directory(deps, str(ws))["entries"]}
+    listed = {
+        (f"{parent}/{name}" if parent else name).rstrip("/")
+        for parent, names in tools_fs.list_directory(deps, str(ws))["dirs"].items()
+        for name in names
+    }
     assert listed == {"ok.txt", ".env.example"}
 
     searched = {m["relative"] for m in tools_fs.search_files(deps, "NEEDLE_TOKEN", str(ws))["matches"]}

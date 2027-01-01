@@ -139,7 +139,13 @@ def _atomic_write_text(
 # ---------------------------------------------------------------------------
 # Implementations (synchronous; run in a worker thread by the wrappers)
 # ---------------------------------------------------------------------------
-def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: int = 200) -> dict[str, Any]:
+def list_directory(
+    deps: ToolDeps,
+    path: str,
+    max_depth: int = 3,
+    max_entries: int = 200,
+    include_metadata: bool = False,
+) -> dict[str, Any]:
     root = deps.sandbox.check_read(path)
     if not root.exists():
         raise ToolError("目录不存在: " + str(root))
@@ -148,6 +154,8 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
     max_depth = max(0, min(int(max_depth), 10))
     max_entries = max(1, min(int(max_entries), 1000))
     entries: list[dict[str, Any]] = []
+    dirs: dict[str, list[str]] = {}
+    count = 0
     warnings: list[str] = []
     truncated = False
 
@@ -160,35 +168,45 @@ def list_directory(deps: ToolDeps, path: str, max_depth: int = 3, max_entries: i
         except OSError as exc:
             warnings.append(str(exc))
             continue
+        parent_rel = "" if current == root else os.path.relpath(current, root).replace(os.sep, "/")
+        children: list[str] = []
         for item in items:
-            if len(entries) >= max_entries:
+            if count >= max_entries:
                 truncated = True
                 break
             try:
                 st = item.stat(follow_symlinks=False)
                 if _is_reparse_or_symlink(item.path, st=st) or deps.sandbox.is_protected_resolved(item.path):
                     continue
-                relative = os.path.relpath(item.path, root).replace(os.sep, "/")
                 is_dir = stat_mod.S_ISDIR(st.st_mode)
-                entry: dict[str, Any] = {
-                    "path": relative,
-                    "type": "dir" if is_dir else "file",
-                    "size": None if is_dir else st.st_size,
-                    "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime)),
-                }
-                entries.append(entry)
+                if include_metadata:
+                    relative = item.name if not parent_rel else f"{parent_rel}/{item.name}"
+                    entry: dict[str, Any] = {
+                        "path": relative,
+                        "type": "dir" if is_dir else "file",
+                        "modified": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime)),
+                    }
+                    if not is_dir:
+                        entry["size"] = st.st_size
+                    entries.append(entry)
+                else:
+                    children.append(f"{item.name}/" if is_dir else item.name)
+                count += 1
                 if is_dir and item.name not in SKIP_DIRS and depth < max_depth:
                     queue.append((Path(item.path), depth + 1))
             except OSError as exc:
                 warnings.append(item.path + ": " + str(exc))
-    return {
+        if not include_metadata and children:
+            dirs[parent_rel] = children
+    payload: dict[str, Any] = {
         "root": str(root),
-        "entries": entries,
-        "count": len(entries),
+        "entries" if include_metadata else "dirs": entries if include_metadata else dirs,
+        "count": count,
         "truncated": truncated,
         "max_depth": max_depth,
         "warnings": warnings[:10],
     }
+    return payload
 
 
 def _decode_text(raw: bytes, encodings: tuple[str, ...] = ("utf-8-sig", "utf-8", "gbk")) -> str:
@@ -1039,12 +1057,22 @@ def register(server: MCPServer, deps: ToolDeps) -> None:
             openWorldHint=False,
         ),
     )
-    async def tool_list_directory(path: str, max_depth: int = 3, max_entries: int = 200) -> TextContent:
-        """列出目录树（自动跳过 .git / node_modules / .venv / __pycache__ 与符号链接/联接点）。"""
-        arguments = {"path": path, "max_depth": max_depth, "max_entries": max_entries}
+    async def tool_list_directory(
+        path: str,
+        max_depth: int = 3,
+        max_entries: int = 200,
+        include_metadata: bool = False,
+    ) -> TextContent:
+        """列出目录树（跳过 .git/node_modules/.venv/__pycache__ 与符号链接；默认按目录分组，include_metadata=True 返回大小与修改时间）。"""
+        arguments = {
+            "path": path,
+            "max_depth": max_depth,
+            "max_entries": max_entries,
+            "include_metadata": include_metadata,
+        }
         return compact_json_text(await deps.guard.run(
             "list_directory", arguments, "read_only",
-            lambda: asyncio.to_thread(list_directory, deps, path, max_depth, max_entries),
+            lambda: asyncio.to_thread(list_directory, deps, path, max_depth, max_entries, include_metadata),
         ))
 
     @server.tool(

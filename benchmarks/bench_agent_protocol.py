@@ -233,7 +233,7 @@ async def _eval_payload_efficiency(rpc: _McpRpcClient, ws: Path, files: dict[str
     list_resp, _, list_tok = await rpc.tool_call("list_directory", {"path": str(ws), "max_depth": 4, "max_entries": 200})
     _, list_text = _extract_tool_text(list_resp)
     list_obj = json.loads(list_text)
-    list_entries = max(1, len(list_obj.get("entries", [])))
+    list_entries = max(1, int(list_obj.get("count", 0)))
     samples["list_directory"] = {
         "response_bytes": len(list_text.encode("utf-8")),
         "est_tokens": list_tok,

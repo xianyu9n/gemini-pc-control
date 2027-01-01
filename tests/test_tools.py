@@ -416,9 +416,96 @@ async def test_list_directory_skips_heavy_dirs(mcp: McpEnv) -> None:
     (root / "code").mkdir(exist_ok=True)
     (root / "code" / "x.txt").write_text("x", encoding="utf-8")
     payload = json.loads(text_of(await call_tool(mcp, "list_directory", {"path": str(root)})))
-    paths = [entry["path"] for entry in payload["entries"]]
+    paths = [
+        (f"{parent}/{name}" if parent else name).rstrip("/")
+        for parent, names in payload["dirs"].items()
+        for name in names
+    ]
     assert "code/x.txt" in paths
     assert not any(path.startswith(".git/") or path.startswith("node_modules/") for path in paths)
+
+
+async def test_list_directory_grouped_default_and_metadata_opt_in(mcp: McpEnv) -> None:
+    root = mcp.workspace
+    (root / "B_file.txt").write_text("hello", encoding="utf-8")
+    (root / "a_file.txt").write_text("world!", encoding="utf-8")
+    (root / "sub").mkdir()
+    (root / "sub" / "nested.py").write_text("print(1)\n", encoding="utf-8")
+    (root / "empty_dir").mkdir()
+
+    # Default mode: compact grouped dirs map without metadata
+    default_payload = json.loads(text_of(await call_tool(mcp, "list_directory", {"path": str(root)})))
+    assert "dirs" in default_payload
+    assert "entries" not in default_payload
+    assert default_payload["count"] == 5
+    assert default_payload["truncated"] is False
+    assert default_payload["dirs"][""] == ["a_file.txt", "B_file.txt", "empty_dir/", "sub/"]
+    assert default_payload["dirs"]["sub"] == ["nested.py"]
+    assert "empty_dir" not in default_payload["dirs"]
+
+    # Opt-in metadata mode: entries list with modified and size for files only
+    meta_payload = json.loads(
+        text_of(await call_tool(mcp, "list_directory", {"path": str(root), "include_metadata": True}))
+    )
+    assert "entries" in meta_payload
+    assert "dirs" not in meta_payload
+    assert meta_payload["count"] == 5
+    by_path = {entry["path"]: entry for entry in meta_payload["entries"]}
+    assert set(by_path) == {"a_file.txt", "B_file.txt", "empty_dir", "sub", "sub/nested.py"}
+    assert by_path["a_file.txt"]["type"] == "file"
+    assert by_path["a_file.txt"]["size"] == 6
+    assert "modified" in by_path["a_file.txt"]
+    assert by_path["empty_dir"]["type"] == "dir"
+    assert "size" not in by_path["empty_dir"]
+    assert "modified" in by_path["empty_dir"]
+    assert by_path["sub"]["type"] == "dir"
+    assert "size" not in by_path["sub"]
+
+
+async def test_list_directory_empty_root_and_truncation(mcp: McpEnv) -> None:
+    empty_root = mcp.workspace / "empty_root"
+    empty_root.mkdir()
+    empty_payload = json.loads(text_of(await call_tool(mcp, "list_directory", {"path": str(empty_root)})))
+    assert empty_payload["dirs"] == {}
+    assert empty_payload["count"] == 0
+    assert empty_payload["truncated"] is False
+
+    # Build a multi-directory tree to test deterministic BFS mid-directory truncation
+    tree = mcp.workspace / "trunc_tree"
+    (tree / "d1").mkdir(parents=True)
+    (tree / "d2").mkdir(parents=True)
+    (tree / "a.txt").write_text("a", encoding="utf-8")
+    (tree / "d1" / "f1.txt").write_text("1", encoding="utf-8")
+    (tree / "d1" / "f2.txt").write_text("2", encoding="utf-8")
+    (tree / "d2" / "f3.txt").write_text("3", encoding="utf-8")
+
+    trunc_payload = json.loads(
+        text_of(await call_tool(mcp, "list_directory", {"path": str(tree), "max_entries": 4}))
+    )
+    assert trunc_payload["truncated"] is True
+    assert trunc_payload["count"] == 4
+    assert sum(len(names) for names in trunc_payload["dirs"].values()) == 4
+    assert trunc_payload["dirs"] == {"": ["a.txt", "d1/", "d2/"], "d1": ["f1.txt"]}
+
+
+async def test_list_directory_payload_byte_budget_regression(mcp: McpEnv) -> None:
+    root = mcp.workspace / "budget_tree"
+    for pkg_idx in range(4):
+        pkg_dir = root / "packages" / f"pkg_{pkg_idx}"
+        pkg_dir.mkdir(parents=True)
+        for file_idx in range(15):
+            (pkg_dir / f"module_{file_idx:02d}.py").write_text(f"VALUE = {file_idx}\n", encoding="utf-8")
+
+    default_text = text_of(await call_tool(mcp, "list_directory", {"path": str(root), "max_depth": 4}))
+    meta_text = text_of(
+        await call_tool(mcp, "list_directory", {"path": str(root), "max_depth": 4, "include_metadata": True})
+    )
+    default_bytes = len(default_text.encode("utf-8"))
+    meta_bytes = len(meta_text.encode("utf-8"))
+    assert default_bytes < 1600, f"Compact list_directory payload regressed to {default_bytes} bytes"
+    assert default_bytes < meta_bytes * 0.25, (
+        f"Expected >75% byte reduction, got default={default_bytes}B vs meta={meta_bytes}B"
+    )
 
 
 async def test_sandbox_escape_is_tool_error(mcp: McpEnv) -> None:
