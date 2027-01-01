@@ -1328,6 +1328,93 @@ async def test_image_tools_omit_duplicate_base64_reduces_payload_size(
         mcp.deps.approvals.revoke_lease(lease.lease_id)
 
 
+async def test_take_screenshot_uses_bilinear_resize_and_single_pass_jpeg(
+    mcp: McpEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import mss
+
+    from src.mcp_server import tools_system
+
+    width, height = 1920, 1080
+    bgra = PILImage.new("RGB", (width, height), color=(30, 115, 204)).tobytes("raw", "BGRX")
+
+    class _FakeGrab:
+        size = (width, height)
+
+        def __init__(self, data: bytes) -> None:
+            self.bgra = data
+
+    class _FakeMSS:
+        monitors = [{"left": 0, "top": 0, "width": width, "height": height}]
+
+        def __enter__(self) -> "_FakeMSS":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def grab(self, monitor: dict[str, int]) -> _FakeGrab:
+            return _FakeGrab(bgra)
+
+    resize_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    save_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    orig_resize = PILImage.Image.resize
+    orig_save = PILImage.Image.save
+
+    def _wrapped_resize(self: PILImage.Image, *args: Any, **kwargs: Any) -> PILImage.Image:
+        resize_calls.append((args, kwargs))
+        return orig_resize(self, *args, **kwargs)
+
+    def _wrapped_save(self: PILImage.Image, *args: Any, **kwargs: Any) -> None:
+        save_calls.append((args, kwargs))
+        orig_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(mss, "MSS", _FakeMSS)
+    monkeypatch.setattr(PILImage.Image, "resize", _wrapped_resize)
+    monkeypatch.setattr(PILImage.Image, "save", _wrapped_save)
+
+    # 1. Downscale path (1920 > 1280): uses BILINEAR and optimize=False.
+    blocks = tools_system.take_screenshot(mcp.deps, monitor=0, max_width=1280, quality=75)
+    assert len(resize_calls) == 1
+    resize_args, resize_kwargs = resize_calls[0]
+    resample = resize_kwargs.get("resample", resize_args[1] if len(resize_args) > 1 else None)
+    assert resample == PILImage.Resampling.BILINEAR
+    assert len(save_calls) == 1
+    assert save_calls[0][1].get("format") == "JPEG"
+    assert save_calls[0][1].get("optimize") is False
+
+    raw = blocks[0].data
+    assert isinstance(raw, bytes)
+    decoded = PILImage.open(io.BytesIO(raw))
+    assert decoded.format == "JPEG"
+    assert decoded.size == (1280, 720)
+    meta = json.loads(blocks[1].text)
+    assert meta["width"] == 1280
+    assert meta["height"] == 720
+    assert meta["bytes"] == len(raw)
+    assert meta["sha256"] == hashlib.sha256(raw).hexdigest()
+
+    # 2. No-resize path (width <= max_width): skips resize and still uses optimize=False.
+    resize_calls.clear()
+    save_calls.clear()
+    native_blocks = tools_system.take_screenshot(mcp.deps, monitor=0, max_width=1920, quality=75)
+    assert resize_calls == []
+    assert len(save_calls) == 1
+    assert save_calls[0][1].get("format") == "JPEG"
+    assert save_calls[0][1].get("optimize") is False
+
+    native_raw = native_blocks[0].data
+    assert isinstance(native_raw, bytes)
+    native_decoded = PILImage.open(io.BytesIO(native_raw))
+    assert native_decoded.format == "JPEG"
+    assert native_decoded.size == (1920, 1080)
+    native_meta = json.loads(native_blocks[1].text)
+    assert native_meta["width"] == 1920
+    assert native_meta["height"] == 1080
+    assert native_meta["bytes"] == len(native_raw)
+    assert native_meta["sha256"] == hashlib.sha256(native_raw).hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Engineering-guarded auto execution (L0/L1/L2) + Audit summary
 # ---------------------------------------------------------------------------
