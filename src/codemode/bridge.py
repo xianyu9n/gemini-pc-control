@@ -16,11 +16,15 @@ import asyncio
 import difflib
 import fnmatch
 import hashlib
+import ntpath
 import os
+import re
 import stat as stat_mod
 import time
 from collections import deque
-from pathlib import Path, PurePosixPath
+from collections.abc import Callable
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..mcp_server.proc import (
@@ -440,62 +444,94 @@ def _normalize_glob_pattern(pattern: str) -> str:
 _GLOB_WILDCARD_CHARS = frozenset("*?[")
 
 
-def _is_literal_relative_dir(dir_pat: str) -> bool:
-    if not dir_pat or dir_pat.startswith("/") or "//" in dir_pat:
-        return False
-    if any(ch in _GLOB_WILDCARD_CHARS for ch in dir_pat):
-        return False
-    return all(seg not in (".", "..") for seg in dir_pat.split("/"))
+@lru_cache(maxsize=256)
+def _compile_glob_matcher(pat: str, case_insensitive: bool) -> Callable[[str], bool]:
+    """Compile once per traversal, preserving fnmatch and relative suffix semantics."""
+    if not pat:
+        return lambda _: True
+
+    def compile_part(pattern: str) -> re.Pattern[str]:
+        return re.compile(fnmatch.translate(pattern))
+
+    # fnmatch uses host case rules. Keep the original spelling for the POSIX fallback.
+    def normalize(path: str) -> str:
+        if not case_insensitive:
+            return path
+        if path.isascii():
+            return path.lower()
+        return ntpath.normcase(path).replace("\\", "/")
+
+    folded = normalize(pat)
+    anchored = folded.startswith("/")
+    tail = folded.removeprefix("**/")
+    if anchored or ("/" not in tail and tail.startswith("*")):
+        match = compile_part(folded[1:] if anchored else tail).match
+
+        def match_path(rel: str) -> bool:
+            return match(normalize(rel)) is not None
+
+        return match_path
+
+    full = compile_part(folded).match
+    if "/" not in tail:
+        basename = compile_part(tail).match
+        allow_full = "*" in tail
+
+        def match_name(rel: str) -> bool:
+            path = normalize(rel)
+            return basename(path, path.rfind("/") + 1) is not None or (allow_full and full(path) is not None)
+
+        return match_name
+
+    without_globstar = compile_part(tail).match if tail != folded else None
+    directory, _, leaf = pat.rpartition("/")
+    filename = compile_part(normalize(leaf)).match if leaf and leaf != "**" else None
+    if (
+        filename is not None and "//" not in directory
+        and all(part not in (".", "..") for part in directory.split("/"))
+        and not _GLOB_WILDCARD_CHARS.intersection(directory)
+    ):
+        parent = directory.lower() if case_insensitive else directory
+        suffix = "/" + parent
+
+        def match_literal_parent(rel: str) -> bool:
+            path = normalize(rel)
+            if full(path) is not None:
+                return True
+            if filename(path, path.rfind("/") + 1) is None:
+                return False
+            # The legacy parent comparison uses str.lower, including for Unicode.
+            prefix = rel.rpartition("/")[0]
+            if case_insensitive:
+                prefix = prefix.lower()
+            return prefix == parent or prefix.endswith(suffix)
+
+        return match_literal_parent
+
+    # Match each POSIX component separately, so wildcards never consume a slash
+    # on the suffix path. Regex endpos anchors each match without path objects.
+    parts = tuple(compile_part(p).match for p in reversed(pat.split("/")) if p and p != ".")
+
+    def match_relative(rel: str) -> bool:
+        path = normalize(rel)
+        if full(path) is not None or (without_globstar is not None and without_globstar(path) is not None):
+            return True
+        if filename is not None and filename(path, path.rfind("/") + 1) is None:
+            return False
+        end = len(rel)
+        for part in parts:
+            start = rel.rfind("/", 0, end) + 1
+            if end <= start or part(rel, start, end) is None:
+                return False
+            end = start - 1
+        return bool(parts)
+
+    return match_relative
 
 
 def _matches_glob(rel_posix: str, pattern: str, *, normalized: bool = False) -> bool:
     pat = pattern if normalized else _normalize_glob_pattern(pattern)
-    if not pat:
-        return True
-    if pat.startswith("/"):
-        return fnmatch.fnmatch(rel_posix, pat[1:])
-    if "/" not in pat:
-        if pat.startswith("*"):
-            return fnmatch.fnmatch(rel_posix, pat)
-        slash = rel_posix.rfind("/")
-        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-        if fnmatch.fnmatch(name, pat):
-            return True
-        return fnmatch.fnmatch(rel_posix, pat) if "*" in pat else False
-    if pat.startswith("**/"):
-        rest = pat[3:]
-        if "/" not in rest:
-            if rest.startswith("*"):
-                return fnmatch.fnmatch(rel_posix, rest)
-            slash = rel_posix.rfind("/")
-            name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-            if fnmatch.fnmatch(name, rest):
-                return True
-            return fnmatch.fnmatch(rel_posix, pat) if "*" in rest else False
-    if fnmatch.fnmatch(rel_posix, pat):
-        return True
-    if pat.startswith("**/") and fnmatch.fnmatch(rel_posix, pat[3:]):
-        return True
-    last_slash = pat.rfind("/")
-    last_pat = pat[last_slash + 1 :]
-    if last_pat and last_pat != "**":
-        slash = rel_posix.rfind("/")
-        name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
-        if not fnmatch.fnmatch(name, last_pat):
-            return False
-        dir_pat = pat[:last_slash]
-        if _is_literal_relative_dir(dir_pat):
-            parent = rel_posix[:slash] if slash != -1 else ""
-            if os.name == "nt":
-                parent, dir_pat = parent.lower(), dir_pat.lower()
-            return parent == dir_pat or parent.endswith(f"/{dir_pat}")
-    # Also support PurePosixPath.match for multi-segment relative patterns like "sub/*.py"
-    try:
-        if PurePosixPath(rel_posix).match(pat):
-            return True
-    except ValueError:
-        pass
-    return False
+    return _compile_glob_matcher(pat, os.name == "nt")(rel_posix)
 
 
 class WorkspaceBridge:
@@ -862,6 +898,7 @@ class WorkspaceBridge:
         start = self._glob_start(root, pattern)
         if start is None:
             return matches
+        matcher = _compile_glob_matcher(pattern, os.name == "nt")
         prefix = "" if start == root else start.relative_to(root).as_posix() + "/"
         queue = deque([(start, prefix, ws_root_prefix + prefix)])
         preferred = os.path.normcase(pattern) if "/" in pattern and not pattern.startswith("/") else ""
@@ -896,7 +933,7 @@ class WorkspaceBridge:
                     else:
                         scanned += 1
                         rel = f"{root_prefix}{item.name}"
-                        if not _matches_glob(rel, pattern, normalized=True):
+                        if not matcher(rel):
                             continue
                         st = item.stat(follow_symlinks=False)
                         if (
@@ -957,6 +994,7 @@ class WorkspaceBridge:
         max_results = max(1, min(int(params.get("max_results", 200)), 500))
         raw_glob = params.get("file_glob")
         file_glob = (_normalize_glob_pattern(str(raw_glob)) or None) if raw_glob else None
+        glob_matcher = _compile_glob_matcher(file_glob, os.name == "nt") if file_glob else None
 
         needle = ""
         regex: SafeRegexPattern | None = None
@@ -997,9 +1035,9 @@ class WorkspaceBridge:
                 return
             if ws_rel is None:
                 ws_rel = _normalize_rel(file_path, self.workspace_root)
-            if not glob_checked and file_glob:
-                name = file_path.name if file_glob.startswith("/") else ws_rel
-                if not _matches_glob(name, file_glob, normalized=True):
+            if not glob_checked and glob_matcher is not None:
+                name = file_path.name if file_glob and file_glob.startswith("/") else ws_rel
+                if not glob_matcher(name):
                     return
             if st is None:
                 try:
@@ -1241,7 +1279,7 @@ class WorkspaceBridge:
                             continue
                         queue.append((Path(item.path), f"{ws_rel}/"))
                     else:
-                        if file_glob and not _matches_glob(ws_rel[match_offset:], file_glob, normalized=True):
+                        if glob_matcher is not None and not glob_matcher(ws_rel[match_offset:]):
                             continue
                         st = item.stat(follow_symlinks=False)
                         if _is_reparse_or_symlink(item.path, st=st) or self.deps.sandbox.is_protected_resolved(item.path):

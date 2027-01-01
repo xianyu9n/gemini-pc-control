@@ -240,7 +240,8 @@ def test_codemode_grep_prefilter_regex_anchors_and_crlf(settings: Settings, stor
 def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
     settings: Settings, store: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from src.codemode import bridge as bridge_mod
+    from pathlib import PurePosixPath
+
     from src.codemode.bridge import WorkspaceBridge, _matches_glob
 
     ws = Path(settings.default_workspaces[0]).resolve()
@@ -272,14 +273,14 @@ def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
 
     # Verify _matches_glob avoids PurePosixPath allocations for common globs
     pure_posix_calls = 0
-    orig_pure_posix = bridge_mod.PurePosixPath
+    orig_new = PurePosixPath.__new__
 
-    def spy_pure_posix(*args: object, **kwargs: object) -> object:
+    def spy_pure_posix(cls, *args, **kwargs):
         nonlocal pure_posix_calls
         pure_posix_calls += 1
-        return orig_pure_posix(*args, **kwargs)  # type: ignore[arg-type]
+        return orig_new(cls, *args, **kwargs)
 
-    monkeypatch.setattr(bridge_mod, "PurePosixPath", spy_pure_posix)
+    monkeypatch.setattr(PurePosixPath, "__new__", staticmethod(spy_pure_posix))
     assert _matches_glob("pkg/sub/deep.py", "**/*.py") is True
     assert _matches_glob("pkg/sub/notes.md", "**/*.py") is False
     assert _matches_glob("root.py", "**/*.py") is True
@@ -294,6 +295,19 @@ def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
     assert _matches_glob("target_pkg/sub/deep.py", "target_pkg/sub/*.py") is True
     assert _matches_glob("other_pkg/sub/deep.py", "target_pkg/sub/*.py") is False
     assert _matches_glob("target_pkg/sub/nested/test_a.py", "target_pkg/sub/test_*.py") is False
+    # Wildcard directory patterns must also avoid PurePosixPath allocations
+    assert _matches_glob("src/pkg/mod.py", "src/**/*.py") is True
+    assert _matches_glob("src/pkg/sub/mod.py", "src/**/*.py") is True
+    assert _matches_glob("a/src/pkg/mod.py", "src/**/*.py") is True
+    assert _matches_glob("src/a.py", "src/**/*.py") is False
+    assert _matches_glob("a/src/pkg/sub/a.py", "src/**/*.py") is False
+    assert _matches_glob("other/pkg/mod.py", "src/**/*.py") is False
+    assert _matches_glob("tests/unit/test_alpha.py", "tests/**/test_*.py") is True
+    assert _matches_glob("tests/unit/helper.py", "tests/**/test_*.py") is False
+    assert _matches_glob("other/unit/test_alpha.py", "tests/**/test_*.py") is False
+    assert _matches_glob("src/pkg_01/mod.py", "src/pkg_0*/*.py") is True
+    assert _matches_glob("src/pkg_10/mod.py", "src/pkg_0*/*.py") is False
+    assert _matches_glob("other/src/pkg_02/mod.py", "src/pkg_0*/*.py") is True
     assert pure_posix_calls == 0
 
     # Verify single-stat per scanned file and zero file stats for non-matching file_glob
@@ -366,6 +380,177 @@ def test_codemode_grep_file_glob_nested_single_file_and_stat_counts(
     res_single_miss = bridge._op_grep({"pattern": "NEEDLE_GLOB_TEST", "path": "pkg/sub/deep.py", "file_glob": "*.rs"})
     assert res_single_miss == []
     assert path_stat_calls <= 2  # root.exists() + root.is_file(), NOT _scan_file's file_path.stat()
+
+
+def test_matches_glob_precompiled_parity_with_fnmatch_and_pure_posix_path() -> None:
+    import fnmatch
+    import ntpath
+    from pathlib import PurePosixPath
+
+    from src.codemode.bridge import _compile_glob_matcher, _matches_glob, _normalize_glob_pattern
+
+    def _ref_fnmatch(name: str, pat: str, *, case_insensitive: bool) -> bool:
+        if case_insensitive:
+            return fnmatch.fnmatchcase(ntpath.normcase(name), ntpath.normcase(pat))
+        return fnmatch.fnmatchcase(name, pat)
+
+    def _ref_matches(rel_posix: str, pattern: str, *, case_insensitive: bool) -> bool:
+        pat = _normalize_glob_pattern(pattern)
+        if not pat:
+            return True
+        if pat.startswith("/"):
+            return _ref_fnmatch(rel_posix, pat[1:], case_insensitive=case_insensitive)
+        if "/" not in pat:
+            if pat.startswith("*"):
+                return _ref_fnmatch(rel_posix, pat, case_insensitive=case_insensitive)
+            slash = rel_posix.rfind("/")
+            name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
+            if _ref_fnmatch(name, pat, case_insensitive=case_insensitive):
+                return True
+            return _ref_fnmatch(rel_posix, pat, case_insensitive=case_insensitive) if "*" in pat else False
+        if pat.startswith("**/"):
+            rest = pat[3:]
+            if "/" not in rest:
+                if rest.startswith("*"):
+                    return _ref_fnmatch(rel_posix, rest, case_insensitive=case_insensitive)
+                slash = rel_posix.rfind("/")
+                name = rel_posix[slash + 1 :] if slash != -1 else rel_posix
+                if _ref_fnmatch(name, rest, case_insensitive=case_insensitive):
+                    return True
+                return _ref_fnmatch(rel_posix, pat, case_insensitive=case_insensitive) if "*" in rest else False
+        if _ref_fnmatch(rel_posix, pat, case_insensitive=case_insensitive):
+            return True
+        if pat.startswith("**/") and _ref_fnmatch(rel_posix, pat[3:], case_insensitive=case_insensitive):
+            return True
+        # The legacy literal-parent shortcut follows host case rules even for a suffix.
+        directory, _, leaf = pat.rpartition("/")
+        if leaf and leaf != "**":
+            parent, _, name = rel_posix.rpartition("/")
+            if not _ref_fnmatch(name, leaf, case_insensitive=case_insensitive):
+                return False
+            if "//" not in directory and all(part not in (".", "..") for part in directory.split("/")) and not any(
+                c in directory for c in "*?["
+            ):
+                if case_insensitive:
+                    directory, parent = directory.lower(), parent.lower()
+                return parent == directory or parent.endswith("/" + directory)
+        try:
+            return PurePosixPath(rel_posix).match(pat)
+        except ValueError:
+            return False
+
+    patterns = [
+        "",
+        "   ",
+        "/",
+        "/*.py",
+        "/src/*.py",
+        "/src/pkg_0*/*.py",
+        "*.py",
+        "deep.py",
+        "mod_*.py",
+        "**/*.py",
+        "**/test_*.py",
+        "**/deep.py",
+        "**/",
+        "src/**/*.py",
+        "tests/**/test_*.py",
+        "src/pkg_0*/*.py",
+        "sub/*.py",
+        "SUB/*.py",
+        "pkg/sub/B.py",
+        "sub/a.py/",
+        "sub//a.py",
+        "*/.",
+        "*/[!a]",
+        "[a-z]",
+        "?",
+        "./sub/a.py",
+        "sub/./a.py",
+        ".",
+        "./",
+        "./.",
+        "*/a.py",
+        ".env*",
+        "dir/.env*",
+        "a/[a-z].py",
+        "a/[!x]/c.py",
+        "a/[!a-z]/c.py",
+        "a/[!-a]/c.py",
+        "a/[!]a]/c.py",
+        "a/[.-0].py",
+        "a/[z-a].py",
+        "a/[!z-a].py",
+        "a/[b.py",
+        "a/test_?.py",
+        "Src/**/*.PY",
+    ]
+    paths = [
+        "",
+        "a.py",
+        "deep.py",
+        "mod_01.py",
+        "test_a.py",
+        "src/a.py",
+        "src/pkg/a.py",
+        "src/pkg/sub/a.py",
+        "a/src/pkg/a.py",
+        "a/src/pkg/sub/a.py",
+        "SRC/pkg/a.PY",
+        "x/SRC/pkg/a.py",
+        "x/Src/pkg/a.PY",
+        "tests/unit/test_1.py",
+        "tests/unit/sub/test_1.py",
+        "other/tests/unit/test_1.py",
+        "other/tests/unit/sub/test_1.py",
+        "src/pkg_01/a.py",
+        "src/pkg_01/sub/a.py",
+        "src/pkg_10/a.py",
+        "other/src/pkg_01/a.py",
+        "sub/a.py",
+        "pkg/sub/a.py",
+        "pkg/SUB/a.py",
+        "src/sub/B.py",
+        "other/Pkg/sUb/b.PY",
+        "other/Pkg/A",
+        "sub/\u0130",
+        "sub/\u212a",
+        ".env",
+        ".env.local",
+        "dir/.env.local",
+        "nested/dir/.env.prod",
+        "a/b.py",
+        "a/0.py",
+        "a/c.py",
+        "a/b/c.py",
+        "a/x/c.py",
+        "a/9/c.py",
+        "a/-/c.py",
+        "a/]/c.py",
+        "a/[b.py",
+        "a/test_1.py",
+        "a/test_12.py",
+        "x/a/b/c.py",
+        "x/a/x/c.py",
+        "x/a/]/c.py",
+        "x/a/-/c.py",
+        "x/a/[b.py",
+        "x/a/0.py",
+    ]
+
+    for case_insensitive in (False, True):
+        for pattern in patterns:
+            norm = _normalize_glob_pattern(pattern)
+            matcher = _compile_glob_matcher(norm, case_insensitive)
+            for rel_posix in paths:
+                expected = _ref_matches(rel_posix, pattern, case_insensitive=case_insensitive)
+                actual = matcher(rel_posix)
+                assert actual is expected, (
+                    f"Mismatch for rel={rel_posix!r}, pattern={pattern!r}, "
+                    f"case_insensitive={case_insensitive}: got {actual!r}, expected {expected!r}"
+                )
+                if case_insensitive == (os.name == "nt"):
+                    assert _matches_glob(rel_posix, pattern) is expected
 
 
 async def test_run_process_bounds_huge_stdout() -> None:
